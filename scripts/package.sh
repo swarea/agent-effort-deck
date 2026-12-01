@@ -39,6 +39,11 @@ else
   name=aed-$version-$commit-$target
 fi
 
+# Static musl targets link with Rust's bundled linker, so cross-building
+# them needs no system toolchain.
+case $target in
+  aarch64-unknown-linux-musl) export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld ;;
+esac
 cargo build --release --locked --target "$target"
 exe=aed
 case $target in *windows*) exe=aed.exe ;; esac

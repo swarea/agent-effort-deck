@@ -46,6 +46,7 @@ confirmation is missing.
 | Terminals with the kitty keyboard protocol | Tested (repeat and release events) |
 | Terminals without it | Tested (70 ms repeat heuristic) |
 | Static Linux archive (`x86_64-unknown-linux-musl`) | Tested by `scripts/package.sh`: runs outside the checkout with an empty environment |
+| Static Linux archive (`aarch64-unknown-linux-musl`) | Cross-built and packaged; not run |
 | macOS, native Windows | Not verified |
 
 Whether a held key in a particular outer terminal arrives as repeat events
