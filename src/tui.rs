@@ -430,8 +430,10 @@ fn instrument(
     let efforts = &deck.tier().efforts;
     let firebox = firebox(gauge.instrument);
     let extra = usize::from(firebox.is_some());
-    if height >= 15 + extra && width >= 25 && efforts.len() <= height - 9 - extra {
-        let rows = (height - 7 - extra).clamp(8, 22);
+    // The gauge needs a row per effort label and a little room to move.
+    let gauge_rows = height.saturating_sub(7 + extra);
+    if width >= 25 && gauge_rows >= (efforts.len() + 1).max(5) {
+        let rows = gauge_rows.min(22);
         let gauge_width = if width >= 39 { 13 } else { 8 };
         let mut labels = vec![None; rows];
         for (i, label) in efforts.iter().enumerate() {
@@ -884,7 +886,7 @@ fn layout(
         let shortcuts = if agent.is_some() {
             format!("Space {verb}   Tab View   Ctrl+C Quit")
         } else {
-            format!("Q Quit   ·   Space or click to {verb}")
+            format!("Space or click: {verb}   Q Quit")
         };
         frame.lines.push(Line::new(Tone::Quiet, shortcuts));
     }

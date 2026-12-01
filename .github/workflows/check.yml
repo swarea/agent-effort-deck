@@ -16,10 +16,6 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - run: rustup toolchain install 1.88.0 --profile minimal --component rustfmt,clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo +1.88.0 fmt --check
-      - run: cargo +1.88.0 clippy --locked --all-targets -- -D warnings
-      - run: cargo +1.88.0 test --locked
-      - run: cargo +1.88.0 build --locked
-      - run: python3 tests/session.py
+      - run: bash scripts/check.sh
         env:
-          AED_TEST_BIN: target/debug/aed
+          RUSTUP_TOOLCHAIN: 1.88.0
