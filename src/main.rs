@@ -63,8 +63,12 @@ struct Options {
     idle_drain_percent: Option<f64>,
     /// Resume a recorded session: by ID, or the latest here.
     resume: Option<Option<String>>,
-    /// Timing or tier flags were given, which a resumed session keeps.
+    /// Timing flags were given, which a resumed session keeps.
     policy_flags: bool,
+    /// A resumed instrument's stored supply.
+    instrument_state: Option<instrument::Instrument>,
+    /// Holds a resumed session open against a second AED.
+    lock: Option<store::Lock>,
     events: Option<PathBuf>,
     reduced_motion: bool,
     no_mouse: bool,
@@ -81,6 +85,8 @@ fn parse_options(args: &[String], live: bool) -> Result<Options> {
         idle_drain_percent: None,
         resume: None,
         policy_flags: false,
+        instrument_state: None,
+        lock: None,
         events: None,
         reduced_motion: false,
         no_mouse: false,
@@ -90,7 +96,7 @@ fn parse_options(args: &[String], live: bool) -> Result<Options> {
     while let Some(arg) = args.next() {
         if matches!(
             arg.as_str(),
-            "--cycle" | "--stroke" | "--grace" | "--initial" | "--tiers" | "--idle-drain"
+            "--cycle" | "--stroke" | "--grace" | "--initial" | "--idle-drain"
         ) {
             options.policy_flags = true;
         }
@@ -273,7 +279,7 @@ fn run() -> Result<i32> {
         (Some(host), Some(id)) => {
             ensure!(
                 !options.policy_flags,
-                "a resumed session keeps its tiers, timing and idle drain"
+                "a resumed session keeps its timing and idle drain"
             );
             let cwd = std::env::current_dir()?;
             let name = match host {
@@ -288,6 +294,8 @@ fn run() -> Result<i32> {
                 record.cwd.display()
             );
             options.idle_drain_percent = Some(record.idle_drain_percent);
+            options.lock = Some(store::Lock::acquire(name, &record.native_id)?);
+            options.instrument_state = record.instrument_state.clone();
             options.instrument = options
                 .instrument
                 .or_else(|| instrument::Kind::parse(&record.instrument));

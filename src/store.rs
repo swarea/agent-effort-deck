@@ -4,6 +4,7 @@
 //! session ID, working directory, tiers, policy and the deck's position.
 
 use crate::engine::{Saved, Tier, Tuning};
+use crate::instrument::Instrument;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -25,6 +26,9 @@ pub struct Record {
     pub host_version: Option<String>,
     pub cwd: PathBuf,
     pub instrument: String,
+    /// The instrument's stored supply, such as fuel or a wound spring.
+    #[serde(default)]
+    pub instrument_state: Option<Instrument>,
     pub tiers: Vec<Tier>,
     pub tuning: Tuning,
     pub idle_drain_percent: f64,
@@ -119,6 +123,66 @@ pub fn find(host: &str, session_id: Option<&str>, cwd: &Path) -> Result<Record> 
     }
 }
 
+/// Marks a session as open in this process, so a second AED cannot drive
+/// the same native session. A lock left by a process that no longer runs is
+/// replaced.
+pub struct Lock {
+    path: PathBuf,
+}
+
+impl Lock {
+    pub fn acquire(host: &str, native_id: &str) -> Result<Self> {
+        Self::acquire_in(&dir()?, host, native_id)
+    }
+
+    fn acquire_in(dir: &Path, host: &str, native_id: &str) -> Result<Self> {
+        fs::create_dir_all(dir)?;
+        let path = dir.join(file_name(host, native_id)?.replace(".json", ".lock"));
+        for _ in 0..2 {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    write!(file, "{}", std::process::id())?;
+                    return Ok(Self { path });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let holder = fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|text| text.trim().parse::<u32>().ok());
+                    if let Some(pid) = holder.filter(|pid| running(*pid)) {
+                        bail!("this session is already open in another AED (process {pid})");
+                    }
+                    let _ = fs::remove_file(&path);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        bail!("could not lock {}", path.display())
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn running(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: Signal 0 only checks that the process exists.
+        unsafe { libc::kill(pid as i32, 0) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
 /// A random version-4 UUID for a new native session.
 pub fn new_session_id() -> Result<String> {
     let mut bytes = [0u8; 16];
@@ -164,5 +228,20 @@ mod tests {
         assert_eq!(&id[14..15], "4");
         assert!(file_name("claude", &id).is_ok());
         assert!(file_name("claude", "../escape").is_err());
+    }
+
+    #[test]
+    fn a_session_opens_once_and_a_dead_holder_is_replaced() {
+        let dir = std::env::temp_dir().join(format!("aed-lock-{}", new_session_id().unwrap()));
+        let held = Lock::acquire_in(&dir, "claude", "one").unwrap();
+        let error = Lock::acquire_in(&dir, "claude", "one").err().unwrap();
+        assert!(error.to_string().contains("already open"), "{error}");
+        drop(held);
+        // A lock naming a process that no longer runs is stale.
+        fs::write(dir.join("claude-one.lock"), "4194304").unwrap();
+        let again = Lock::acquire_in(&dir, "claude", "one").unwrap();
+        drop(again);
+        assert!(!dir.join("claude-one.lock").exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

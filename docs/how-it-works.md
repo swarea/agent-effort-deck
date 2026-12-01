@@ -136,11 +136,24 @@ reviewed by the user.
 
 Both hosts keep the conversation in their own session storage. After a
 session's first turn, AED records its native ID, working directory, tiers,
-timing, instrument and exact deck position in
-`$XDG_STATE_HOME/aed/sessions/<host>-<id>.json`, updated as it changes.
-`--resume` restores that deck and refuses new tiers or timing, so resuming
-never refills it. Deck time does not pass while AED is closed. A critical
-state resumes with the seconds it had left.
+timing, the exact deck position and the instrument with its stored supply
+(fuel and unlit logs, or a wound spring) in
+`$XDG_STATE_HOME/aed/sessions/<host>-<id>.json`. The record is rewritten
+atomically as it changes.
+
+`--resume` restores the deck and the instrument, so resuming never refills
+either. Deck and instrument time do not pass while AED is closed, and a
+critical state resumes with the seconds it had left. Choosing a different
+instrument on resume starts that one empty; the previous instrument's
+supply stays behind. Timing cannot change on resume. The tiers cannot
+either while the host still offers them; if the host has dropped a
+recorded model or changed its effort levels, `--tiers` chooses new ones and
+the deck keeps its tier position and charge, with the effort recomputed
+from the bottom of the new tier.
+
+An open session holds a lock file beside its record, so a second AED
+refuses to open it. A lock left by a process that no longer runs is
+replaced.
 
 ## The boundary
 

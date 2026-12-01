@@ -513,13 +513,19 @@ class SessionTests(unittest.TestCase):
         record = json.loads(record_path.read_text())
         record["deck"].update(charge_percent=40.0, effort=0)
         record_path.write_text(json.dumps(record))
-        refused = subprocess.run([BIN, "run", "claude", "--resume", "--tiers", "big"],
-                                 env={**os.environ, **self.env}, capture_output=True, text=True)
-        self.assertIn("keeps its tiers", refused.stderr)
+        # The host still offers the recorded tiers, so they cannot be replaced.
+        refused = self.open("run", "claude", "--resume", "--tiers", "big",
+                            env={**self.env, "AED_TEST_SESSION": session_id})
+        refused.expect("keeps its tiers while Claude Code still offers them")
+        refused.finish(1, restored=False)
         resume_events = Path(self.tmp, "resume.jsonl")
         terminal = self.open("run", "claude", "--resume", "--events", str(resume_events),
                              env={**self.env, "AED_TEST_SESSION": session_id})
         terminal.expect("LIVE · CLAUDE CODE")
+        # A second AED may not drive the same session.
+        second = subprocess.run([BIN, "run", "claude", "--resume", session_id],
+                                env={**os.environ, **self.env}, capture_output=True, text=True)
+        self.assertIn("already open in another AED", second.stderr)
         terminal.send(b"\x03")
         terminal.finish(130)
         first = json.loads(resume_events.read_text().splitlines()[0])

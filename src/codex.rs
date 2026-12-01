@@ -263,12 +263,12 @@ impl Live {
         let models = server.models()?;
         let deck = match resume {
             Some(record) => {
-                let names: Vec<_> = record.tiers.iter().map(|tier| tier.model.clone()).collect();
-                ensure!(
-                    select_tiers(&models, &names)? == record.tiers,
-                    "Codex no longer offers the recorded tiers with the same efforts"
-                );
-                Deck::restore(record.tiers.clone(), record.tuning, record.deck)?
+                let recorded: Vec<_> = record.tiers.iter().map(|tier| tier.model.clone()).collect();
+                let offered =
+                    select_tiers(&models, &recorded).is_ok_and(|tiers| tiers == record.tiers);
+                crate::session::resumed_deck(record, "Codex", offered, names, |names| {
+                    select_tiers(&models, names)
+                })?
             }
             None => Deck::new(select_tiers(&models, names)?, tuning)?,
         };

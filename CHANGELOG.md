@@ -16,8 +16,10 @@ The first version, not yet released.
 - `aed run claude` governs a Claude Code session from the agent's next
   model call, including inside a running turn. `aed run codex` governs a
   Codex thread from its next turn.
-- Sessions continue with their exact deck: `aed run claude --resume`,
-  `aed run codex --resume`, `aed sessions`.
+- Sessions continue with their exact deck and the instrument's stored
+  fuel or spring: `aed run claude --resume`, `aed run codex --resume`,
+  `aed sessions`. If the host has dropped a recorded model, `--tiers`
+  chooses new ones without refilling the deck.
 - The agent can read the deck and ask the operator for resources. A
   request never adds charge. Claude Code tells the agent when its tier
   changes or a critical period begins.

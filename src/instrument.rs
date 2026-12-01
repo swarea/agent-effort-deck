@@ -1,7 +1,7 @@
 //! Operator instruments: how an operator's actions become charge over time.
 
 use crate::engine::{Deck, Tuning};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 /// Charge in one log.
@@ -44,7 +44,7 @@ pub enum Response {
     Full,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "instrument", rename_all = "snake_case")]
 pub enum Instrument {
     /// Each stroke supplies its charge at once.
@@ -329,6 +329,27 @@ mod tests {
             assert_eq!(target, steady.0);
             assert!((charge - steady.1).abs() < 0.5, "{charge} vs {}", steady.1);
         }
+    }
+
+    #[test]
+    fn stored_supply_survives_a_session_record() {
+        let mut deck = deck();
+        let mut stove = Instrument::new(Kind::Stove, Tuning::default());
+        stove.actuate(&mut deck);
+        stove.advance(&mut deck, Duration::from_secs(5));
+        stove.actuate(&mut deck);
+        stove.advance(&mut deck, Duration::from_secs(1));
+        let text = serde_json::to_string(&stove).unwrap();
+        let back: Instrument = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, stove);
+        let Instrument::Stove { kindling, .. } = &back else {
+            unreachable!()
+        };
+        assert_eq!(
+            kindling.len(),
+            1,
+            "an unlit log keeps its remaining ignition time"
+        );
     }
 
     #[test]

@@ -169,6 +169,20 @@ impl Deck {
         Ok(deck)
     }
 
+    /// Places a saved deck onto new tiers after the host's catalog changed:
+    /// the same position, charge and condition, with the effort recomputed
+    /// for the new tier from below, so nothing is refilled.
+    pub fn rebase(tiers: Vec<Tier>, tuning: Tuning, saved: Saved) -> Result<Self> {
+        let mut deck = Self::new(tiers, tuning)?;
+        deck.index = saved.tier.min(deck.tiers.len() - 1);
+        deck.charge = saved.charge_percent.clamp(0.0, 100.0);
+        deck.condition = saved.condition;
+        deck.effort = 0;
+        deck.surplus = 0.0;
+        deck.update_effort();
+        Ok(deck)
+    }
+
     pub fn save(&self) -> Saved {
         Saved {
             tier: self.index,
@@ -402,6 +416,22 @@ mod tests {
         copy.supply(1.0);
         assert_eq!(copy.target().model, "Opus");
         assert!(copy.rank() > deck.rank());
+    }
+
+    #[test]
+    fn rebasing_keeps_position_and_charge_without_refilling() {
+        let mut deck = new();
+        advance(&mut deck, 23.0 + 12.0);
+        let saved = deck.save();
+        assert_eq!((saved.tier, saved.condition), (1, Condition::Available));
+        let tiers = vec![
+            Tier::new("A", &["low", "high"]),
+            Tier::new("B", &["low", "medium", "high"]),
+        ];
+        let rebased = Deck::rebase(tiers, deck.tuning(), saved).unwrap();
+        assert_eq!(rebased.target().model, "B");
+        assert_eq!(rebased.snapshot().charge_percent, saved.charge_percent);
+        assert_eq!(rebased.target().effort, "medium");
     }
 
     #[test]

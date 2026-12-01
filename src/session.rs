@@ -76,8 +76,13 @@ impl Pipe {
                         Err(anyhow!("{name} protocol message exceeds 8 MiB"))
                     }
                     Ok(_) if line.iter().all(u8::is_ascii_whitespace) => continue,
-                    Ok(_) => serde_json::from_slice(&line)
-                        .with_context(|| format!("invalid {name} protocol message")),
+                    // A host prints plain text, such as "No conversation found", when
+                    // it fails before its protocol starts; that text is the useful part.
+                    Ok(_) => serde_json::from_slice(&line).map_err(|_| {
+                        let text = String::from_utf8_lossy(&line);
+                        let text: String = text.trim().chars().take(300).collect();
+                        anyhow!("{name}: {text}")
+                    }),
                     Err(error) => Err(error.into()),
                 };
                 let stop = message.is_err();
@@ -395,6 +400,36 @@ impl Session {
             },
             _ => (false, "AED tool unavailable.".into()),
         }
+    }
+}
+
+/// The deck for a resumed session. While the host still offers the recorded
+/// tiers they stay; when it no longer does, the operator chooses new ones
+/// with `--tiers` and the deck keeps its position and charge on them.
+pub fn resumed_deck(
+    record: &crate::store::Record,
+    host: &str,
+    still_offered: bool,
+    names: &[String],
+    select: impl FnOnce(&[String]) -> Result<Vec<crate::engine::Tier>>,
+) -> Result<Deck> {
+    match (still_offered, names.is_empty()) {
+        (true, true) => Deck::restore(record.tiers.clone(), record.tuning, record.deck),
+        (true, false) => Err(anyhow!(
+            "a resumed session keeps its tiers while {host} still offers them"
+        )),
+        (false, true) => {
+            let models: Vec<_> = record
+                .tiers
+                .iter()
+                .map(|tier| tier.model.as_str())
+                .collect();
+            Err(anyhow!(
+                "{host} no longer offers the recorded tiers ({}) with the same effort levels; resume with --tiers to choose new ones",
+                models.join(", ")
+            ))
+        }
+        (false, false) => Deck::rebase(select(names)?, record.tuning, record.deck),
     }
 }
 

@@ -194,17 +194,15 @@ impl Live {
             .context("Claude Code returned an unreadable model catalog")?;
         let deck = match resume {
             Some(record) => {
-                for tier in &record.tiers {
-                    let offered = models.iter().find(|model| model.id() == tier.model);
-                    ensure!(
-                        offered
-                            .is_some_and(|model| model.supported_effort_levels.as_ref()
-                                == Some(&tier.efforts)),
-                        "Claude Code no longer offers {} with the recorded effort levels",
-                        tier.model
-                    );
-                }
-                Deck::restore(record.tiers.clone(), record.tuning, record.deck)?
+                let offered = record.tiers.iter().all(|tier| {
+                    models.iter().any(|model| {
+                        model.id() == tier.model
+                            && model.supported_effort_levels.as_ref() == Some(&tier.efforts)
+                    })
+                });
+                crate::session::resumed_deck(record, "Claude Code", offered, names, |names| {
+                    select_tiers(&models, names)
+                })?
             }
             None => Deck::new(select_tiers(&models, names)?, tuning)?,
         };

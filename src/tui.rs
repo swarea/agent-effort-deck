@@ -999,7 +999,22 @@ pub fn run(
         return Ok(code);
     }
     let mut screen = Screen::open(!options.no_mouse)?;
-    let mut instrument = Instrument::new(options.instrument.unwrap_or(Kind::Pump), deck.tuning());
+    let kind = options.instrument.unwrap_or(Kind::Pump);
+    // A resumed instrument keeps its fuel or spring; another one starts empty.
+    let mut instrument = match options.instrument_state.clone() {
+        Some(state) if state.kind() == kind => state,
+        _ => Instrument::new(kind, deck.tuning()),
+    };
+    if let (Some(state), Some(agent)) = (&options.instrument_state, agent.as_deref_mut())
+        && state.kind() != kind
+        && state.load() > 0.0
+    {
+        agent.ui_mut().notice = format!(
+            "The {}'s stored supply stays with it; the {} starts empty.",
+            state.name().to_ascii_lowercase(),
+            instrument.name().to_ascii_lowercase()
+        );
+    }
     let idle_drain = options
         .idle_drain_percent
         .unwrap_or(crate::DEFAULT_IDLE_DRAIN)
@@ -1008,7 +1023,7 @@ pub fn run(
         exact_keys: screen.exact_keys,
         ..View::default()
     };
-    let mut keeper = Keeper::new()?;
+    let mut keeper = Keeper::new(options.lock)?;
     let start = Instant::now();
     let mut clock = start;
     let mut recording = log.map(|file| Recording {
@@ -1117,14 +1132,16 @@ struct Keeper {
     cwd: std::path::PathBuf,
     last: Option<(Instant, Value)>,
     failed: bool,
+    lock: Option<store::Lock>,
 }
 
 impl Keeper {
-    fn new() -> Result<Self> {
+    fn new(lock: Option<store::Lock>) -> Result<Self> {
         Ok(Self {
             cwd: std::env::current_dir()?,
             last: None,
             failed: false,
+            lock,
         })
     }
 
@@ -1140,6 +1157,9 @@ impl Keeper {
         let Some(native_id) = state.native_id else {
             return;
         };
+        if self.lock.is_none() {
+            self.lock = store::Lock::acquire(state.host, &native_id).ok();
+        }
         let record = store::Record {
             version: 1,
             host: state.host.into(),
@@ -1147,6 +1167,7 @@ impl Keeper {
             host_version: state.host_version,
             cwd: self.cwd.clone(),
             instrument: instrument.name().to_ascii_lowercase(),
+            instrument_state: Some(instrument.clone()),
             tiers: deck.tiers().to_vec(),
             tuning: deck.tuning(),
             idle_drain_percent: idle_drain * 100.0,
