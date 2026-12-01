@@ -98,6 +98,8 @@ pub struct Saved {
 /// With the default pump this is three strokes at full charge.
 pub const PROMOTION_SURPLUS: f64 = 18.0;
 pub const PROMOTION_FLOOR: f64 = 95.0;
+/// Charge that ends a critical or exhausted state: one default pump stroke.
+pub const RECOVERY_PERCENT: f64 = 5.0;
 const HYSTERESIS: f64 = 2.0;
 
 pub struct Deck {
@@ -254,8 +256,12 @@ impl Deck {
             }
         }
         self.charge = (self.charge + percent).min(100.0);
-        self.condition = Condition::Available;
-        self.update_effort();
+        // Out of charge, the deck recovers only on a meaningful amount, so a
+        // trickle below the drain rate cannot restart the grace period forever.
+        if self.condition == Condition::Available || self.charge >= RECOVERY_PERCENT - 1e-9 {
+            self.condition = Condition::Available;
+            self.update_effort();
+        }
     }
 
     fn switch(&mut self, index: usize) {
@@ -396,6 +402,26 @@ mod tests {
         copy.supply(1.0);
         assert_eq!(copy.target().model, "Opus");
         assert!(copy.rank() > deck.rank());
+    }
+
+    #[test]
+    fn a_trickle_does_not_hold_off_the_downgrade() {
+        let mut deck = new();
+        advance(&mut deck, 20.0);
+        assert!(matches!(deck.condition, Condition::Critical { .. }));
+        // A slow source keeps supplying a little; the grace period still runs out.
+        for _ in 0..31 {
+            deck.supply(0.1);
+            advance(&mut deck, 0.1);
+        }
+        assert_eq!(deck.target().model, "Sonnet");
+        let mut deck = new();
+        advance(&mut deck, 21.0);
+        deck.supply(3.0);
+        assert!(matches!(deck.condition, Condition::Critical { .. }));
+        deck.supply(2.0);
+        assert_eq!(deck.condition, Condition::Available);
+        assert_eq!(deck.target().model, "Opus");
     }
 
     #[test]
