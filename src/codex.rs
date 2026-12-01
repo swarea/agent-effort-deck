@@ -4,6 +4,7 @@ use crate::{
         Activity, Agent, Approval, Boundary, HostState, INSTRUCTIONS, Pipe, REQUEST_DESCRIPTION,
         RPC_TIMEOUT, STATUS_DESCRIPTION, Session, Usage, empty_schema, request_schema,
     },
+    store::Record,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -243,24 +244,52 @@ pub struct Live {
     reroute: Option<String>,
     ui: Session,
     interrupt_id: Option<u64>,
+    /// Codex has saved at least one turn of this thread.
+    resumable: bool,
 }
 
 impl Live {
-    pub fn start(names: &[String], tuning: crate::engine::Tuning) -> Result<(Self, Deck)> {
+    /// Starts a new saved thread, or resumes a recorded one with its deck.
+    pub fn start(
+        names: &[String],
+        tuning: crate::engine::Tuning,
+        resume: Option<&Record>,
+    ) -> Result<(Self, Deck)> {
         let mut server = Server::connect()?;
-        let deck = Deck::new(select_tiers(&server.models()?, names)?, tuning)?;
+        let models = server.models()?;
+        let deck = match resume {
+            Some(record) => {
+                let names: Vec<_> = record.tiers.iter().map(|tier| tier.model.clone()).collect();
+                ensure!(
+                    select_tiers(&models, &names)? == record.tiers,
+                    "Codex no longer offers the recorded tiers with the same efforts"
+                );
+                Deck::restore(record.tiers.clone(), record.tuning, record.deck)?
+            }
+            None => Deck::new(select_tiers(&models, names)?, tuning)?,
+        };
         let target = deck.target();
         let cwd = std::env::current_dir()?;
-        let result = server.rpc(
-            "thread/start",
-            json!({
-                "model":target.model, "config":{"model_reasoning_effort":target.effort},
-                "cwd":cwd.to_str().context("Codex requires a UTF-8 working directory")?,
-                "ephemeral":true, "sandbox":"workspace-write", "approvalPolicy":"on-request",
-                "approvalsReviewer":"user", "allowProviderModelFallback":false,
-                "developerInstructions":INSTRUCTIONS, "dynamicTools":tool_specifications()
-            }),
-        )?;
+        let mut params = json!({
+            "model":target.model, "config":{"model_reasoning_effort":target.effort},
+            "cwd":cwd.to_str().context("Codex requires a UTF-8 working directory")?,
+            "sandbox":"workspace-write", "approvalPolicy":"on-request",
+            "approvalsReviewer":"user", "developerInstructions":INSTRUCTIONS,
+        });
+        // Codex stores a thread's dynamic tools with the thread, so a resumed
+        // thread keeps AED's tools.
+        let result = match resume {
+            Some(record) => {
+                params["threadId"] = json!(record.session_id);
+                server.rpc("thread/resume", params)?
+            }
+            None => {
+                params["ephemeral"] = json!(false);
+                params["allowProviderModelFallback"] = json!(false);
+                params["dynamicTools"] = tool_specifications();
+                server.rpc("thread/start", params)?
+            }
+        };
         let configured = capability(&result, "reasoningEffort")?;
         ensure!(
             configured == target,
@@ -291,6 +320,7 @@ impl Live {
                 reroute: None,
                 ui: Session::default(),
                 interrupt_id: None,
+                resumable: resume.is_some(),
             },
             deck,
         ))
@@ -474,6 +504,7 @@ impl Live {
                         .context("missing Codex turn ID")?
                         .to_owned();
                     self.turn_settings = Some(target.clone());
+                    self.resumable = true;
                     self.ui.begin_turn();
                     self.phase = Phase::Running { turn_id };
                 }
@@ -590,7 +621,7 @@ impl Agent for Live {
             activity: self.activity(),
             observed_mismatch: false,
             last_switch: None,
-            session_id: None,
+            session_id: self.resumable.then(|| self.thread_id.clone()),
         }
     }
 

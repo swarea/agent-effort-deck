@@ -597,8 +597,20 @@ fn response(
         (Boundary::NextModelCall, None) => " · Applies at next model call".into(),
     };
     frame.lines.push(Line::new(
-        Tone::Quiet,
-        format!("{state}{}", clean(&settings_note).replace('\n', " ")),
+        if host.observed_mismatch {
+            Tone::Warning
+        } else {
+            Tone::Quiet
+        },
+        format!(
+            "{state}{}{}",
+            clean(&settings_note).replace('\n', " "),
+            if host.observed_mismatch {
+                " ≠ host settings"
+            } else {
+                ""
+            }
+        ),
     ));
     let mut footer = Vec::new();
     if !agent.ui().notice.is_empty() {
@@ -954,7 +966,7 @@ pub fn run(
         exact_keys: screen.exact_keys,
         ..View::default()
     };
-    let mut keeper = Keeper::new(&options)?;
+    let mut keeper = Keeper::new()?;
     let start = Instant::now();
     let mut clock = start;
     let mut recording = log.map(|file| Recording {
@@ -1067,7 +1079,7 @@ struct Keeper {
 }
 
 impl Keeper {
-    fn new(_options: &Options) -> Result<Self> {
+    fn new() -> Result<Self> {
         Ok(Self {
             cwd: std::env::current_dir()?,
             last: None,

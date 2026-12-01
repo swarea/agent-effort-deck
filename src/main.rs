@@ -23,7 +23,7 @@ Usage
   aed demo --json [OPTIONS]        Print the initial simulation state
   aed models [claude|codex] [--json]  List a host's model catalog (default: codex)
   aed run claude [OPTIONS]         Open a managed Claude Code session
-  aed run codex [OPTIONS]          Open a new managed Codex thread
+  aed run codex [OPTIONS]          Open a managed Codex thread
   aed sessions [--json]            List resumable managed sessions
 
 Options
@@ -38,8 +38,8 @@ Options
   --stroke PERCENT        Charge per pump stroke (default: 6)
   --grace SECONDS         Zero-charge grace period (default: 10)
   --initial PERCENT       Initial charge (default: 100)
-  --resume [SESSION]      Resume a managed Claude Code session with its deck,
-                          by ID or the latest in this directory
+  --resume [SESSION]      Resume a managed session with its deck, by ID or
+                          the latest for this host in this directory
   --events PATH           Write a new local JSON Lines file of resource and host events
   --reduced-motion        Remove the instrument animation
   --no-mouse              Use keyboard controls and keep terminal mouse selection
@@ -267,13 +267,17 @@ fn run() -> Result<i32> {
     }
     let record = match (&host, &options.resume) {
         (_, None) => None,
-        (Some(Host::Claude), Some(id)) => {
+        (Some(host), Some(id)) => {
             ensure!(
                 !options.policy_flags,
                 "a resumed session keeps its tiers, timing and idle drain"
             );
             let cwd = std::env::current_dir()?;
-            let record = store::find("claude", id.as_deref(), &cwd)?;
+            let name = match host {
+                Host::Claude => "claude",
+                Host::Codex => "codex",
+            };
+            let record = store::find(name, id.as_deref(), &cwd)?;
             ensure!(
                 record.cwd == cwd,
                 "session {} belongs to {}; resume it from there",
@@ -286,7 +290,7 @@ fn run() -> Result<i32> {
                 .or_else(|| instrument::Kind::parse(&record.instrument));
             Some(record)
         }
-        _ => bail!("--resume applies to aed run claude"),
+        (None, Some(_)) => bail!("--resume applies to aed run claude|codex"),
     };
     ensure!(
         io::stdin().is_terminal() && io::stdout().is_terminal(),
@@ -300,7 +304,8 @@ fn run() -> Result<i32> {
             (deck, Some(Box::new(agent)))
         }
         Some(Host::Codex) => {
-            let (agent, deck) = codex::Live::start(&options.tiers, options.tuning)?;
+            let (agent, deck) =
+                codex::Live::start(&options.tiers, options.tuning, record.as_ref())?;
             (deck, Some(Box::new(agent)))
         }
         None => (Deck::demo(options.tuning)?, None),

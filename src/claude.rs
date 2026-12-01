@@ -11,8 +11,7 @@ use crate::{
     engine::{Capability, Condition, Deck, Tier, Tuning},
     session::{
         Activity, Agent, Approval, Boundary, HostState, INSTRUCTIONS, Pipe, REQUEST_DESCRIPTION,
-        RPC_TIMEOUT, STATUS_DESCRIPTION, Session, SwitchCost, Usage, add_usage, empty_schema,
-        request_schema,
+        RPC_TIMEOUT, STATUS_DESCRIPTION, Session, SwitchCost, Usage, empty_schema, request_schema,
     },
     store::Record,
 };
@@ -86,6 +85,9 @@ pub struct Live {
     observed_mismatch: bool,
     /// The host has saved at least one turn of this session.
     resumable: bool,
+    /// The tier and critical episode the agent was last told about.
+    told_model: String,
+    told_critical: bool,
     ui: Session,
 }
 
@@ -155,11 +157,16 @@ impl Live {
             calls_since_confirm: 0,
             observed_mismatch: false,
             resumable: resumed,
+            told_model: String::new(),
+            told_critical: false,
             ui: Session::default(),
         };
         let id = live.control(json!({
             "subtype":"initialize",
-            "hooks":{"PreModelSwitch":[{"hookCallbackIds":["aed_model_switch"],"onFailure":"block"}]},
+            "hooks":{
+                "PreModelSwitch":[{"hookCallbackIds":["aed_model_switch"],"onFailure":"block"}],
+                "PostToolUse":[{"hookCallbackIds":["aed_transition"]}]
+            },
             "sdkMcpServers":["aed"]
         }))?;
         let reply = live.wait_reply(&id, "initialize")?;
@@ -216,6 +223,7 @@ impl Live {
         );
         live.ui.rejected = false;
         live.ui.notice.clear();
+        live.told_model = target.model;
         Ok((live, deck))
     }
 
@@ -401,15 +409,10 @@ impl Live {
                     if new_call {
                         self.last_message = id;
                         self.calls_since_confirm += 1;
-                        let usage = &reply["usage"];
-                        let call = Usage {
-                            input: usage["input_tokens"].as_u64().unwrap_or(0),
-                            cache_read: usage["cache_read_input_tokens"].as_u64().unwrap_or(0),
-                            cache_write: usage["cache_creation_input_tokens"].as_u64().unwrap_or(0),
-                            output: usage["output_tokens"].as_u64().unwrap_or(0),
-                        };
-                        self.ui.last_call = Some(call);
-                        add_usage(&mut self.ui.turn_usage, call);
+                    }
+                    // Later messages of a response carry its fuller usage.
+                    if reply["usage"].is_object() {
+                        self.ui.last_call = Some(usage(&reply["usage"]));
                     }
                     // The first response after a confirmation may have started before it.
                     let settled = self.config.is_none() && self.calls_since_confirm >= 2;
@@ -434,6 +437,9 @@ impl Live {
             }
             Some("result") if self.running => {
                 self.running = false;
+                if message["usage"].is_object() {
+                    self.ui.turn_usage = Some(usage(&message["usage"]));
+                }
                 self.ui.approvals.clear();
                 let subtype = message["subtype"].as_str().unwrap_or("unknown");
                 let interrupted = self.interrupt_id.take().is_some();
@@ -498,6 +504,15 @@ impl Live {
                     "permissionDecisionReason":"Agent Effort Deck governs the model for this session."}}),
                 )
             }
+            Some("hook_callback") if request["callback_id"] == "aed_transition" => {
+                let context = deck.and_then(|deck| self.transition_note(deck));
+                let response = match context {
+                    Some(text) => json!({"hookSpecificOutput":{
+                        "hookEventName":"PostToolUse","additionalContext":text}}),
+                    None => json!({}),
+                };
+                self.reply(id, response)
+            }
             Some("mcp_message") if request["server_name"] == "aed" => {
                 let response = self.mcp(&request["message"], deck);
                 self.reply(id, json!({"mcp_response":response}))
@@ -538,6 +553,40 @@ impl Live {
                 Ok(())
             }
             _ => self.refuse(id, "AED does not handle this request"),
+        }
+    }
+
+    /// A short note for the agent after a tool call, only when its tier
+    /// changed or a critical period began since it was last told.
+    fn transition_note(&mut self, deck: &Deck) -> Option<String> {
+        let state = deck.snapshot();
+        if state.target.model != self.told_model {
+            let note = format!(
+                "AED: the operator's deck moved from {} to {} / {}. Your next model call runs on it. aed_status has details.",
+                self.told_model, state.target.model, state.target.effort
+            );
+            self.told_model = state.target.model;
+            self.told_critical = false;
+            return Some(note);
+        }
+        match state.condition {
+            Condition::Critical { seconds_left } if !self.told_critical => {
+                self.told_critical = true;
+                let next = deck
+                    .tiers()
+                    .get(state.tier)
+                    .map_or("exhaustion, which blocks new turns".to_owned(), |tier| {
+                        tier.model.clone()
+                    });
+                Some(format!(
+                    "AED: charge is at zero. Without operator recovery the deck moves to {next} in about {seconds_left:.0}s. aed_request_resources can ask the operator."
+                ))
+            }
+            Condition::Available => {
+                self.told_critical = false;
+                None
+            }
+            _ => None,
         }
     }
 
@@ -715,6 +764,16 @@ impl Agent for Live {
             self.ui.notice = "Interrupt requested.".into();
         }
         Ok(())
+    }
+}
+
+fn usage(value: &Value) -> Usage {
+    let count = |field: &str| value[field].as_u64().unwrap_or(0);
+    Usage {
+        input: count("input_tokens"),
+        cache_read: count("cache_read_input_tokens"),
+        cache_write: count("cache_creation_input_tokens"),
+        output: count("output_tokens"),
     }
 }
 

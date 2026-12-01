@@ -59,8 +59,20 @@ def fixture():
     assert catalog["params"]["cursor"] == "page-2"
     result(catalog, data=[model_b], nextCursor=None)
 
+    if os.getenv("AED_TEST_CODEX_RESUME"):
+        resume = next_request("thread/resume")
+        assert resume["params"]["threadId"] == "thread-1", resume
+        assert (resume["params"]["model"], resume["params"]["config"]) == (
+            "model-b", {"model_reasoning_effort": "extra"}), resume
+        result(resume, thread={"id": "thread-1"}, model="model-b", reasoningEffort="extra",
+               approvalPolicy="on-request", sandbox={"type": "workspaceWrite"})
+        flags = next_request("experimentalFeature/list")
+        result(flags, data=[{"name": "multi_agent", "enabled": False},
+                            {"name": "multi_agent_v2", "enabled": False}])
+        assert not sys.stdin.read()
+        return
     start = next_request("thread/start")
-    assert start["params"]["ephemeral"]
+    assert start["params"]["ephemeral"] is False
     assert start["params"]["sandbox"] == "workspace-write"
     assert start["params"]["approvalsReviewer"] == "user"
     tools = start["params"]["dynamicTools"]
@@ -173,7 +185,7 @@ def claude_fixture():
 
     init = control("initialize")
     assert init["request"]["sdkMcpServers"] == ["aed"]
-    assert "PreModelSwitch" in init["request"]["hooks"]
+    assert {"PreModelSwitch", "PostToolUse"} <= set(init["request"]["hooks"])
     ok(init, hooks_applied=True, hook_on_failure_supported=True, models=[
         {"value": "big", "resolvedModel": "m-big", "supportedEffortLevels": ["low", "high"]},
         {"value": "small", "resolvedModel": "m-small", "supportedEffortLevels": ["low"]},
@@ -218,6 +230,10 @@ def claude_fixture():
     assert allowed["behavior"] == "allow"
     decision = ask(subtype="can_use_tool", tool_name="Bash", input={"command": "printf fixture-only"})
     assert decision["behavior"] == "deny", decision
+    # No tier change or critical period yet, so the tool result gets no note.
+    note = ask(subtype="hook_callback", callback_id="aed_transition",
+               input={"hook_event_name": "PostToolUse"})
+    assert "hookSpecificOutput" not in note, note
     emit(type="assistant", parent_tool_use_id=None, message={
         "id": "msg-1", "model": "m-served",
         "usage": {"input_tokens": 2, "cache_read_input_tokens": 900,
@@ -428,6 +444,12 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(events[-1]["state"]["strokes"], 0)
         self.assertNotIn("confidential", self.event_path.read_text())
         self.assertNotIn("fixture private reason", self.event_path.read_text())
+        # The thread was saved after its first turn; resuming restores its deck.
+        terminal = self.open("run", "codex", "--resume", "thread-1",
+                             env={**self.env, "AED_TEST_CODEX_RESUME": "1"})
+        terminal.expect("LIVE · CODEX")
+        terminal.send(b"\x03")
+        terminal.finish(130)
 
     def test_host_delegation_refusal_blocks_startup(self):
         terminal = self.open("run", "codex", env={**self.env, "AED_TEST_DELEGATION": "1"})
