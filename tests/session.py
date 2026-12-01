@@ -347,7 +347,9 @@ class SessionTests(unittest.TestCase):
             time.sleep(0.02)
 
     def read_events(self):
-        return [json.loads(row) for row in self.event_path.read_text().splitlines()]
+        """State lines of the event log, without its header."""
+        rows = [json.loads(row) for row in self.event_path.read_text().splitlines()]
+        return [row for row in rows if row.get("event") != "run"]
 
     def test_headless_and_terminal_restore(self):
         output = subprocess.check_output([BIN, "demo", "--initial", "0", "--json"])
@@ -368,6 +370,13 @@ class SessionTests(unittest.TestCase):
         os.kill(terminal.pid, signal.SIGTERM)
         terminal.finish(128 + signal.SIGTERM)
         self.assertEqual(self.read_events()[-1]["state"]["strokes"], 2)
+        # The log opens with a header and scripts/trace.py reads it.
+        header = json.loads(self.event_path.read_text().splitlines()[0])
+        self.assertEqual((header["event"], header["schema"], header["mode"]), ("run", 1, "simulation"))
+        summary = json.loads(subprocess.check_output(
+            [sys.executable, str(Path(__file__).parent.parent / "scripts" / "trace.py"),
+             str(self.event_path), "--json"]))
+        self.assertEqual(summary["operator_actions"], 2)
 
     def test_held_key_is_one_stroke(self):
         terminal = self.open("demo", "--initial", "50", "--cycle", "3600", "--events",
@@ -555,7 +564,7 @@ class SessionTests(unittest.TestCase):
         self.assertIn("already open in another AED", second.stderr)
         terminal.send(b"\x03")
         terminal.finish(130)
-        first = json.loads(resume_events.read_text().splitlines()[0])
+        first = json.loads(resume_events.read_text().splitlines()[1])
         self.assertEqual(first["state"]["target"], {"model": "m-big", "effort": "low"})
         self.assertLessEqual(first["charge_percent"], 40.0)
 

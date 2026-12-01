@@ -46,6 +46,7 @@ Options
   --resume [SESSION]      Resume a managed session with its deck, by ID or
                           the latest for this host in this directory
   --events PATH           Write a new local JSON Lines file of resource and host events
+  --label TEXT            Name the run in the event log's header
   --reduced-motion        Remove the instrument animation
   --no-mouse              Use keyboard controls and keep terminal mouse selection
   -h, --help              Show help
@@ -73,6 +74,8 @@ struct Options {
     /// Holds a resumed session open against a second AED.
     lock: Option<store::Lock>,
     events: Option<PathBuf>,
+    /// A short label for the run, recorded in the event log's header.
+    label: Option<String>,
     reduced_motion: bool,
     no_mouse: bool,
     json: bool,
@@ -87,6 +90,7 @@ fn parse_options(args: &[String], live: bool) -> Result<Options> {
         instrument: None,
         idle_drain_percent: None,
         resume: None,
+        label: None,
         policy_flags: false,
         instrument_state: None,
         lock: None,
@@ -151,6 +155,14 @@ fn parse_options(args: &[String], live: bool) -> Result<Options> {
                 );
             }
             "--events" => options.events = Some(PathBuf::from(value()?)),
+            "--label" => {
+                let label = value()?.trim().to_owned();
+                ensure!(
+                    !label.is_empty() && label.len() <= 120 && !label.chars().any(char::is_control),
+                    "--label takes up to 120 printable characters"
+                );
+                options.label = Some(label);
+            }
             _ => bail!("unknown option {arg}; see aed --help"),
         }
     }
@@ -158,6 +170,10 @@ fn parse_options(args: &[String], live: bool) -> Result<Options> {
     ensure!(
         !(options.json && options.events.is_some()),
         "--events records an interactive session"
+    );
+    ensure!(
+        options.label.is_none() || options.events.is_some(),
+        "--label names an --events log"
     );
     Ok(options)
 }

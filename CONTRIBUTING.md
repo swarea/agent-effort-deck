@@ -49,6 +49,19 @@ usually touches only those:
    [docs/compatibility.md](docs/compatibility.md). Leave earlier live
    entries as they were recorded.
 
+## Experiments
+
+`--events PATH --label TEXT` records a run: a header line (schema, AED
+version, start time, host or simulation, tiers, timing, instrument, label)
+followed by one line per state change. `scripts/trace.py LOG` summarises
+it: operator actions, how long the deck spent at each capability as
+targeted, confirmed by the host and observed in responses, critical and
+exhausted time, how long each change took to be confirmed and then seen in
+a response, and the host's own usage totals. `--svg OUT.svg` draws the
+same run as a self-contained trajectory, and `--json` prints the summary
+for tabulating repeated runs. Keep a task's verification beside its log,
+and compare runs only within one host.
+
 ## Recordings
 
 The recordings in `docs/` are real AED output, rendered from a

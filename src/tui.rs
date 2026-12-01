@@ -980,7 +980,40 @@ struct Recording {
     last: Value,
 }
 
+/// The event log's schema. A reader rejects a higher one; a log without a
+/// header line is schema 0.
+const EVENT_SCHEMA: u32 = 1;
+
 impl Recording {
+    /// The first line: what was run, so a log can be read on its own later.
+    fn header(
+        &mut self,
+        deck: &Deck,
+        instrument: &Instrument,
+        agent: Option<&Live>,
+        idle_drain: f64,
+        options: &Options,
+    ) -> Result<()> {
+        let started = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |time| time.as_millis());
+        let mut line = serde_json::to_vec(&json!({
+            "event": "run",
+            "schema": EVENT_SCHEMA,
+            "aed_version": env!("CARGO_PKG_VERSION"),
+            "started_unix_ms": started,
+            "mode": agent.map_or("simulation", |agent| agent.state(deck).host),
+            "tiers": deck.tiers(),
+            "tuning": deck.tuning(),
+            "idle_drain": idle_drain,
+            "instrument": instrument.name(),
+            "label": options.label,
+        }))?;
+        line.push(b'\n');
+        self.file.write_all(&line)?;
+        Ok(())
+    }
+
     fn write(
         &mut self,
         deck: &Deck,
@@ -1059,14 +1092,21 @@ pub fn run(
         exact_keys: screen.exact_keys,
         ..View::default()
     };
-    let mut keeper = Keeper::new(options.lock)?;
+    let mut options = options;
+    let mut keeper = Keeper::new(options.lock.take())?;
     let start = Instant::now();
     let mut clock = start;
-    let mut recording = log.map(|file| Recording {
-        file,
-        start,
-        last: Value::Null,
-    });
+    let mut recording = log
+        .map(|file| {
+            let mut recording = Recording {
+                file,
+                start,
+                last: Value::Null,
+            };
+            recording.header(&deck, &instrument, agent.as_deref(), idle_drain, &options)?;
+            Ok::<_, anyhow::Error>(recording)
+        })
+        .transpose()?;
     let mut event = None;
     let mut approval_id = None;
     let mut controls = Controls::default();

@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""Summarise an AED event log and draw its trajectory.
+
+usage: trace.py LOG [--json] [--svg OUT.svg]
+
+Each line's state holds until the next line, so every time share below is a
+sum of those intervals. AED writes a line when its state changes, at most
+once per update loop, so latencies are upper bounds at that resolution.
+Usage is reported per host and source under the host's own field names and
+is never added across them. Standard library only.
+"""
+import json
+import sys
+from collections import defaultdict
+from html import escape
+
+SCHEMA = 1
+
+
+def load(path):
+    header, rows = None, []
+    for number, line in enumerate(open(path, encoding="utf-8"), 1):
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            sys.exit(f"{path}:{number}: not JSON")
+        if row.get("event") == "run":
+            if row.get("schema", 0) > SCHEMA:
+                sys.exit(f"{path}: schema {row['schema']} is newer than this script reads")
+            header = row
+        else:
+            # Logs written before the rename call charge "energy".
+            row.setdefault("charge_percent", row.get("energy_percent", 0.0))
+            rows.append(row)
+    if len(rows) < 2:
+        sys.exit(f"{path}: fewer than two state lines")
+    return header, rows
+
+
+def label(capability):
+    if not capability:
+        return "unknown"
+    return f'{capability.get("model", "?")} / {capability.get("effort", "?")}'
+
+
+def host_state(row):
+    agent = row["state"].get("agent") or {}
+    state = agent.get("state") or {}
+    # Logs written before the rename call the confirmed settings "configured".
+    if "configured" in state and "confirmed" not in state:
+        state["confirmed"] = state["configured"]
+    return state
+
+
+def spans(rows):
+    """(start_s, end_s, row) for each line's interval."""
+    for here, after in zip(rows, rows[1:]):
+        yield here["elapsed_ms"] / 1000, after["elapsed_ms"] / 1000, here
+
+
+def summarise(header, rows):
+    start, end = rows[0]["elapsed_ms"] / 1000, rows[-1]["elapsed_ms"] / 1000
+    duration = max(end - start, 1e-9)
+    residency = {"target": defaultdict(float), "confirmed": defaultdict(float),
+                 "observed": defaultdict(float)}
+    phases = defaultdict(lambda: {"seconds": 0.0, "entries": 0, "longest": 0.0})
+    mismatch = 0.0
+    run_phase, run_start = None, start
+    for t0, t1, row in spans(rows):
+        span = t1 - t0
+        residency["target"][label(row["state"]["target"])] += span
+        host = host_state(row)
+        if host:
+            residency["confirmed"][label(host.get("confirmed"))] += span
+            residency["observed"][host.get("observed_model") or "unknown"] += span
+            mismatch += span if host.get("observed_mismatch") else 0
+        phase = row["state"]["phase"]
+        if phase != run_phase:
+            if run_phase in ("critical", "exhausted"):
+                phases[run_phase]["longest"] = max(phases[run_phase]["longest"], t0 - run_start)
+            if phase in ("critical", "exhausted"):
+                phases[phase]["entries"] += 1
+            run_phase, run_start = phase, t0
+        if phase in ("critical", "exhausted"):
+            phases[phase]["seconds"] += span
+    if run_phase in ("critical", "exhausted"):
+        phases[run_phase]["longest"] = max(phases[run_phase]["longest"], end - run_start)
+
+    # A target change is confirmed when the host reports those settings with
+    # nothing pending; a newer target first supersedes it.
+    transitions = []
+    previous = rows[0]["state"]["target"]
+    for index, row in enumerate(rows):
+        target = row["state"]["target"]
+        if target == previous:
+            continue
+        t0 = row["elapsed_ms"] / 1000
+        outcome, latency = "open at end", None
+        for later in rows[index:]:
+            host = host_state(later)
+            if later["state"]["target"] != target:
+                outcome = "superseded"
+                break
+            if host.get("transition_rejected"):
+                outcome = "rejected"
+                break
+            if host and host.get("confirmed") == target and not host.get("pending"):
+                outcome, latency = "confirmed", later["elapsed_ms"] / 1000 - t0
+                break
+        transitions.append({"at": round(t0, 2), "from": label(previous), "to": label(target),
+                            "outcome": outcome, "latency_s": latency and round(latency, 3)})
+        previous = target
+
+    # A confirmed model change is observed when a response reports that model.
+    observed_switches = []
+    last_model = (host_state(rows[0]).get("confirmed") or {}).get("model")
+    for index, row in enumerate(rows):
+        host = host_state(row)
+        model = (host.get("confirmed") or {}).get("model")
+        if not model or model == last_model:
+            continue
+        t0 = row["elapsed_ms"] / 1000
+        seen = next((later["elapsed_ms"] / 1000 - t0 for later in rows[index:]
+                     if host_state(later).get("observed_model") == model), None)
+        observed_switches.append({"at": round(t0, 2), "model": model,
+                                  "activity": host.get("activity"),
+                                  "latency_s": seen and round(seen, 3)})
+        last_model = model
+
+    strokes = rows[-1]["state"].get("strokes", 0) - rows[0]["state"].get("strokes", 0)
+    final = rows[-1]["state"].get("agent") or {}
+    usage = {}
+    for row in rows:
+        total = (row["state"].get("agent") or {}).get("usage_total")
+        if total:
+            host = row["state"].get("mode", "host")
+            usage[f'{host}:{total.get("source", "?")}'] = total
+    share = lambda table: {key: round(value / duration, 4)
+                           for key, value in sorted(table.items(), key=lambda kv: -kv[1])}
+    latencies = sorted(t["latency_s"] for t in transitions if t["latency_s"] is not None)
+    return {
+        "run": header or {"schema": 0},
+        "duration_s": round(duration, 2),
+        "operator_actions": strokes,
+        "operator_actions_per_minute": round(strokes / (duration / 60), 2),
+        "residency_share": {view: share(table) for view, table in residency.items() if table},
+        "observed_mismatch_share": round(mismatch / duration, 4),
+        "phases": {phase: {"seconds": round(v["seconds"], 2), "entries": v["entries"],
+                           "longest_s": round(v["longest"], 2)} for phase, v in phases.items()},
+        "transitions": transitions,
+        "transition_latency_s": {"count": len(latencies),
+                                 "median": latencies[len(latencies) // 2] if latencies else None,
+                                 "max": latencies[-1] if latencies else None},
+        "observed_switches": observed_switches,
+        "usage_total_by_source": usage,
+        "resource_requests": final.get("resource_request_count"),
+        "note": "Shares are of logged time. Latencies are upper bounds at the update-loop resolution.",
+    }
+
+
+def svg(header, rows, summary):
+    width, left, right = 960, 150, 20
+    plot = width - left - right
+    start, end = rows[0]["elapsed_ms"] / 1000, rows[-1]["elapsed_ms"] / 1000
+    span = max(end - start, 1e-9)
+    x = lambda t: left + (t - start) / span * plot
+    tiers = (header or {}).get("tiers") or []
+    efforts = {tier["model"]: tier["efforts"] for tier in tiers}
+    palette = ["#2b8a9e", "#c2763a", "#7a5aa6", "#4f8a3c", "#a8434e", "#5a6f8a"]
+    models = []
+
+    def colour(model):
+        if model not in models:
+            models.append(model)
+        return palette[models.index(model) % len(palette)]
+
+    def shade(capability):
+        model, effort = capability.get("model"), capability.get("effort")
+        levels = efforts.get(model) or [effort]
+        rank = levels.index(effort) if effort in levels else 0
+        return colour(model), 0.35 + 0.65 * (rank + 1) / len(levels)
+
+    out = []
+    lane = lambda y, text: out.append(
+        f'<text x="{left - 8}" y="{y}" text-anchor="end" class="l">{escape(text)}</text>')
+    # Charge, with critical and exhausted periods shaded behind it.
+    top, height = 40, 160
+    for t0, t1, row in spans(rows):
+        if row["state"]["phase"] in ("critical", "exhausted"):
+            out.append(f'<rect x="{x(t0):.1f}" y="{top}" width="{max(x(t1) - x(t0), 0.5):.1f}" '
+                       f'height="{height}" fill="#e06666" opacity="0.18"/>')
+    # Between lines the deck drains linearly, since a change of drain rate is
+    # itself a logged change; while critical or exhausted the charge holds.
+    level = lambda charge: top + height - charge / 100 * height
+    vertices = []
+    for t0, t1, row in spans(rows):
+        vertices.append((x(t0), level(row["charge_percent"])))
+        if row["state"]["phase"] in ("critical", "exhausted"):
+            vertices.append((x(t1), level(row["charge_percent"])))
+    vertices.append((x(end), level(rows[-1]["charge_percent"])))
+    points = " ".join(f"{px:.1f},{py:.1f}" for px, py in vertices)
+    out.append(f'<rect x="{left}" y="{top}" width="{plot}" height="{height}" class="frame"/>')
+    out.append(f'<polyline points="{points}" fill="none" stroke="#1f6f80" stroke-width="1.6"/>')
+    lane(top + 10, "charge 100%")
+    lane(top + height, "0%")
+    # Operator actions as ticks.
+    y = top + height + 18
+    lane(y + 8, "operator actions")
+    for before, after in zip(rows, rows[1:]):
+        if after["state"].get("strokes", 0) > before["state"].get("strokes", 0):
+            out.append(f'<line x1="{x(after["elapsed_ms"] / 1000):.1f}" y1="{y}" '
+                       f'x2="{x(after["elapsed_ms"] / 1000):.1f}" y2="{y + 12}" stroke="#333"/>')
+    # Capability bands: target, confirmed, observed.
+    bands = [("target", lambda row: row["state"]["target"])]
+    if any(host_state(row) for row in rows):
+        bands += [("confirmed", lambda row: host_state(row).get("confirmed")),
+                  ("observed model", lambda row: host_state(row).get("observed_model"))]
+    y += 30
+    for name, pick in bands:
+        lane(y + 12, name)
+        for t0, t1, row in spans(rows):
+            value = pick(row)
+            if not value:
+                continue
+            if isinstance(value, dict):
+                fill, opacity = shade(value)
+                tip = label(value)
+            else:
+                fill, opacity, tip = colour(value), 0.9, value
+            hatch = ' stroke="#000" stroke-dasharray="2,2"' if (
+                name == "confirmed" and host_state(row).get("pending")) else ""
+            out.append(f'<rect x="{x(t0):.1f}" y="{y}" width="{max(x(t1) - x(t0), 0.5):.1f}" '
+                       f'height="18" fill="{fill}" opacity="{opacity:.2f}"{hatch}>'
+                       f'<title>{escape(tip)} · {t0:.1f}–{t1:.1f}s</title></rect>')
+        y += 26
+    for switch in summary["observed_switches"]:
+        if switch["latency_s"] is not None:
+            at = x(switch["at"] + switch["latency_s"])
+            out.append(f'<line x1="{at:.1f}" y1="{top}" x2="{at:.1f}" y2="{y - 8}" '
+                       f'stroke="#555" stroke-dasharray="3,3"><title>observed '
+                       f'{escape(switch["model"])}</title></line>')
+    # Time axis.
+    for second in range(0, int(span) + 1, max(1, round(span / 10))):
+        out.append(f'<text x="{x(start + second):.1f}" y="{y + 10}" text-anchor="middle" class="l">{second}s</text>')
+    legend = "  ".join(f"■ {m}" for m in models)
+    if header:
+        title = (f'AED {header.get("aed_version")} · {header.get("mode")} · '
+                 f'{header.get("instrument")} · {header.get("label") or "unlabelled run"}')
+    else:
+        title = "AED event log without a run header"
+    total_height = y + 40
+    styles = ("<style>.l{font:11px sans-serif;fill:#333}.t{font:13px sans-serif;fill:#111}"
+              ".frame{fill:none;stroke:#bbb}</style>")
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{total_height}" '
+            f'viewBox="0 0 {width} {total_height}"><title>{escape(title)}</title>{styles}'
+            f'<rect width="100%" height="100%" fill="#f7f7f6"/>'
+            f'<text x="{left}" y="22" class="t">{escape(title)}</text>'
+            + "".join(out) +
+            f'<text x="{left}" y="{total_height - 12}" class="l">{escape(legend)}</text></svg>\n')
+
+
+def main(argv):
+    if not argv or argv[0].startswith("-"):
+        sys.exit(__doc__)
+    header, rows = load(argv[0])
+    summary = summarise(header, rows)
+    if "--svg" in argv:
+        out = argv[argv.index("--svg") + 1]
+        with open(out, "w", encoding="utf-8") as file:
+            file.write(svg(header, rows, summary))
+    if "--json" in argv:
+        print(json.dumps(summary, indent=1))
+        return
+    print(f'{summary["duration_s"]} s · {summary["operator_actions"]} operator actions '
+          f'({summary["operator_actions_per_minute"]}/min)')
+    for view, table in summary["residency_share"].items():
+        print(f"{view:>9}: " + ", ".join(f"{k} {v:.0%}" for k, v in table.items()))
+    for phase, value in summary["phases"].items():
+        print(f'{phase:>9}: {value["seconds"]} s over {value["entries"]} entries, longest {value["longest_s"]} s')
+    latency = summary["transition_latency_s"]
+    print(f'transitions: {len(summary["transitions"])}, confirmed {latency["count"]}, '
+          f'median {latency["median"]} s, max {latency["max"]} s')
+    for switch in summary["observed_switches"]:
+        print(f'  confirmed {switch["model"]} at {switch["at"]} s ({switch["activity"]}), '
+              f'observed after {switch["latency_s"]} s')
+    for source, usage in summary["usage_total_by_source"].items():
+        fields = ", ".join(f"{k} {v}" for k, v in usage.items() if k != "source")
+        print(f"  usage {source}: {fields}")
+    print(summary["note"])
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
