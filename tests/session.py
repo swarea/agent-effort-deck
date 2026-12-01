@@ -138,6 +138,8 @@ def fixture():
     assert (turn["params"]["model"], turn["params"]["effort"]) == ("model-b", "extra")
     result(turn, turn={"id": "turn-2"})
     note("model/rerouted", turnId="turn-2", toModel="reported-substitute")
+    note("error", turnId="turn-2", willRetry=False, error={
+        "message": "limit", "codexErrorInfo": "usageLimitExceeded", "additionalDetails": None})
     note("item/completed", turnId="turn-2", item={"type": "agentMessage", "text": "fixture second result"})
     note("turn/completed", turn={"id": "turn-2", "status": "completed"})
     assert not sys.stdin.read()
@@ -235,6 +237,12 @@ def claude_fixture():
     note = ask(subtype="hook_callback", callback_id="aed_transition",
                input={"hook_event_name": "PostToolUse"})
     assert "hookSpecificOutput" not in note, note
+    # The host retries a rate-limited call, then a switch from a fallback.
+    emit(type="system", subtype="api_retry", attempt=1, max_retries=3, retry_delay_ms=500,
+         error_status=429, error="rate_limit")
+    ask(subtype="hook_callback", callback_id="aed_model_switched", input={
+        "hook_event_name": "PostModelSwitch", "from_model": "m-big", "to_model": "m-served",
+        "source": "auto"})
     emit(type="assistant", parent_tool_use_id=None, message={
         "id": "msg-1", "model": "m-served",
         "usage": {"input_tokens": 2, "cache_read_input_tokens": 900,
@@ -496,6 +504,8 @@ class SessionTests(unittest.TestCase):
         self.assertTrue(any(row["state"]["transition_rejected"] for row in phases))
         self.assertEqual(phases[-1]["state"]["turn_settings"], {"model": "model-b", "effort": "extra"})
         self.assertEqual(phases[-1]["state"]["observed_model"], "reported-substitute")
+        self.assertEqual(phases[-1]["state"]["host_issue"],
+                         {"kind": "usage_limit", "native": "usageLimitExceeded", "retrying": False})
         self.assertEqual(phases[-1]["resource_request_count"], 1)
         self.assertEqual(phases[-1]["status_read_count"], 1)
         self.assertEqual(events[-1]["state"]["strokes"], 0)
@@ -538,6 +548,11 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(host["observed_model"], "m-served")
         self.assertEqual(host["blocked_switches"], 1)
         self.assertEqual(host["host_version"], "9.9.9-fixture")
+        self.assertEqual(host["unguarded_switches"], 1)
+        # The rate-limit retry passed once a response arrived.
+        self.assertIsNone(host["host_issue"])
+        self.assertTrue(any((row["state"]["agent"]["state"]["host_issue"] or {}).get("native")
+                            == "rate_limit" for row in events))
         self.assertEqual(host["last_switch"]["to_model"], "m-big")
         # Usage keeps the host's own field names and where it reported them.
         self.assertEqual(events[-1]["state"]["agent"]["usage_latest"], {

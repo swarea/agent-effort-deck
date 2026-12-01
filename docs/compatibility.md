@@ -30,6 +30,8 @@ Each claim below carries the strongest evidence it has reached.
 | Resume with the same deck | Observed | Observed |
 | Host usage kept under its native field names | Observed | Observed |
 | Switch cost reported before a switch | Observed | Not offered |
+| Provider and account problems shown with the host's code | Tested | Tested |
+| Switches the guard did not see reported afterwards | Tested | Not offered |
 
 Versions observed: Claude Code 2.1.330 and 2.1.333, Codex CLI 0.172.0. The
 hosts' protocols are not formally versioned for this use, so a later

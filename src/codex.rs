@@ -1,8 +1,9 @@
 use crate::{
     engine::{Capability, Condition, Deck, Tier},
     session::{
-        Activity, Agent, Approval, Boundary, HostState, INSTRUCTIONS, Pipe, REQUEST_DESCRIPTION,
-        RPC_TIMEOUT, STATUS_DESCRIPTION, Session, Usage, empty_schema, request_schema,
+        Activity, Agent, Approval, Boundary, HostIssue, HostState, INSTRUCTIONS, Pipe,
+        REQUEST_DESCRIPTION, RPC_TIMEOUT, STATUS_DESCRIPTION, Session, Usage, empty_schema,
+        request_schema,
     },
     store::Record,
 };
@@ -248,6 +249,7 @@ pub struct Live {
     reroute: Option<String>,
     ui: Session,
     interrupt_id: Option<u64>,
+    host_issue: Option<HostIssue>,
     /// Codex has saved at least one turn of this thread.
     resumable: bool,
 }
@@ -324,6 +326,7 @@ impl Live {
                 reroute: None,
                 ui: Session::default(),
                 interrupt_id: None,
+                host_issue: None,
                 resumable: resume.is_some(),
             },
             deck,
@@ -418,6 +421,11 @@ impl Live {
         if let Some(id) = message.get("id") {
             return if in_turn {
                 self.handle_request(id, method, params, deck)
+            } else if method.ends_with("/requestApproval") {
+                // An approval for a turn that has ended is cancelled in the
+                // form Codex expects, not refused as an unknown method.
+                self.server
+                    .send(json!({"id":id, "result":{"decision":"cancel"}}))
             } else {
                 self.server.unsupported(id)
             };
@@ -439,6 +447,10 @@ impl Live {
                 self.phase = Phase::Idle;
             }
             "item/agentMessage/delta" if in_turn => {
+                // Output resumed, so a retry the host announced has passed.
+                if self.host_issue.as_ref().is_some_and(|issue| issue.retrying) {
+                    self.host_issue = None;
+                }
                 if let Some(delta) = params["delta"].as_str() {
                     self.ui.append_output(delta);
                 }
@@ -456,6 +468,43 @@ impl Live {
                 let usage = &params["tokenUsage"];
                 self.ui.usage_latest = Usage::native("tokenUsage.last", &usage["last"]);
                 self.ui.usage_total = Usage::native("tokenUsage.total", &usage["total"]);
+            }
+            "error" => {
+                let error = &params["error"];
+                let info = &error["codexErrorInfo"];
+                // Codex sends a code either as a string or as an object keyed by it.
+                let native = info
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| info.as_object()?.keys().next().cloned())
+                    .unwrap_or_else(|| "other".into());
+                let kind = match native.as_str() {
+                    "usageLimitExceeded"
+                    | "sessionBudgetExceeded"
+                    | "apiKeySpendLimitExceeded"
+                    | "projectSpendLimitExceeded"
+                    | "organizationSpendLimitExceeded" => "usage_limit",
+                    "rateLimitExceeded" => "rate_limit",
+                    "serverOverloaded" | "flexUnavailable" | "policyCapacityUnavailable" => {
+                        "overloaded"
+                    }
+                    "unauthorized" => "auth",
+                    "contextWindowExceeded" => "context_limit",
+                    "httpConnectionFailed"
+                    | "responseStreamConnectionFailed"
+                    | "responseStreamDisconnected"
+                    | "responseTooManyFailedAttempts" => "connection",
+                    "internalServerError" => "server_error",
+                    "modelNotFound" => "model_unavailable",
+                    _ => "other",
+                };
+                let issue = HostIssue {
+                    kind,
+                    native,
+                    retrying: params["willRetry"] == true,
+                };
+                self.ui.notice = issue.notice("Codex");
+                self.host_issue = Some(issue);
             }
             "serverRequest/resolved" => self
                 .ui
@@ -558,7 +607,8 @@ impl Live {
                     id: id.clone(),
                     description,
                     can_accept,
-                    input: Value::Null,
+                    // The decisions Codex offered, so a decline uses one of them.
+                    input: params["availableDecisions"].clone(),
                 });
             }
             _ => self.server.unsupported(id)?,
@@ -611,6 +661,8 @@ impl Agent for Live {
             transition_rejected: self.ui.rejected,
             pending: self.turn_settings.as_ref().unwrap_or(&self.confirmed) != &deck.target(),
             blocked_switches: 0,
+            unguarded_switches: 0,
+            host_issue: self.host_issue.clone(),
             activity: self.activity(),
             observed_mismatch: false,
             last_switch: None,
@@ -673,7 +725,21 @@ impl Agent for Live {
                     "This request is missing approval details. Decline it to continue.".into();
                 return Ok(());
             }
-            self.server.send(json!({"id":approval.id, "result":{"decision":if approve {"accept"} else {"decline"}}}))?;
+            let offered = |decision: &str| {
+                approval
+                    .input
+                    .as_array()
+                    .is_none_or(|choices| choices.iter().any(|choice| *choice == decision))
+            };
+            let decision = if approve {
+                "accept"
+            } else if offered("decline") {
+                "decline"
+            } else {
+                "cancel"
+            };
+            self.server
+                .send(json!({"id":approval.id, "result":{"decision":decision}}))?;
             self.ui.approvals.pop_front();
         }
         Ok(())

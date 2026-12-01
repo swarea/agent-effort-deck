@@ -125,15 +125,33 @@ impl Pipe {
 
 impl Drop for Pipe {
     fn drop(&mut self) {
+        // Closing stdin asks the host to finish; it may still be saving the
+        // session or writing a final result. Then ask the process group to
+        // terminate, and kill it only if it is still running.
         self.input.take();
-        for _ in 0..12 {
-            if matches!(self.child.try_wait(), Ok(Some(_))) {
-                return;
+        let exited = |child: &mut Child, wait: Duration| {
+            let deadline = std::time::Instant::now() + wait;
+            while std::time::Instant::now() < deadline {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(25));
             }
-            thread::sleep(Duration::from_millis(25));
+            false
+        };
+        if exited(&mut self.child, Duration::from_millis(1500)) {
+            return;
         }
         #[cfg(unix)]
         // SAFETY: This process group was created solely for this child.
+        unsafe {
+            libc::kill(-(self.child.id() as i32), libc::SIGTERM);
+        }
+        if exited(&mut self.child, Duration::from_millis(1000)) {
+            return;
+        }
+        #[cfg(unix)]
+        // SAFETY: As above.
         unsafe {
             libc::kill(-(self.child.id() as i32), libc::SIGKILL);
         }
@@ -214,6 +232,36 @@ impl Usage {
     }
 }
 
+/// A problem the host reported with the provider or account, kept with the
+/// host's own code. `kind` groups codes for the operator; it is AED's term.
+#[derive(Clone, PartialEq, Debug, Serialize)]
+pub struct HostIssue {
+    pub kind: &'static str,
+    /// The host's own code, such as Codex's `usageLimitExceeded`.
+    pub native: String,
+    /// The host said it is retrying.
+    pub retrying: bool,
+}
+
+impl HostIssue {
+    pub fn notice(&self, host: &str) -> String {
+        let what = match self.kind {
+            "usage_limit" => "Usage limit reached",
+            "rate_limit" => "Rate limited",
+            "overloaded" => "Provider overloaded",
+            "auth" => "Sign-in or authorization failed",
+            "billing" => "Billing or account problem",
+            "context_limit" => "Context window full",
+            "connection" => "Connection to the provider failed",
+            "server_error" => "Provider error",
+            "model_unavailable" => "Model unavailable",
+            _ => "Host error",
+        };
+        let retrying = if self.retrying { "; retrying" } else { "" };
+        format!("{what} ({host}: {}){retrying}.", self.native)
+    }
+}
+
 /// What the host reported about the cost of a model switch before making it.
 #[derive(Clone, PartialEq, Debug, Serialize)]
 pub struct SwitchCost {
@@ -266,6 +314,10 @@ pub struct HostState {
     pub transition_rejected: bool,
     pub pending: bool,
     pub blocked_switches: u64,
+    /// Model switches from another source that the host reported making.
+    pub unguarded_switches: u64,
+    /// The latest provider or account problem the host reported.
+    pub host_issue: Option<HostIssue>,
     /// The host's version as it reported it, once known.
     pub host_version: Option<String>,
     pub activity: Activity,

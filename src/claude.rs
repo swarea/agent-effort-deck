@@ -10,8 +10,9 @@
 use crate::{
     engine::{Capability, Condition, Deck, Tier, Tuning},
     session::{
-        Activity, Agent, Approval, Boundary, HostState, INSTRUCTIONS, Pipe, REQUEST_DESCRIPTION,
-        RPC_TIMEOUT, STATUS_DESCRIPTION, Session, SwitchCost, Usage, empty_schema, request_schema,
+        Activity, Agent, Approval, Boundary, HostIssue, HostState, INSTRUCTIONS, Pipe,
+        REQUEST_DESCRIPTION, RPC_TIMEOUT, STATUS_DESCRIPTION, Session, SwitchCost, Usage,
+        empty_schema, request_schema,
     },
     store::Record,
 };
@@ -89,6 +90,8 @@ pub struct Live {
     told_model: String,
     told_critical: bool,
     host_version: Option<String>,
+    unguarded_switches: u64,
+    host_issue: Option<HostIssue>,
     ui: Session,
 }
 
@@ -161,13 +164,16 @@ impl Live {
             told_model: String::new(),
             told_critical: false,
             host_version: None,
+            unguarded_switches: 0,
+            host_issue: None,
             ui: Session::default(),
         };
         let id = live.control(json!({
             "subtype":"initialize",
             "hooks":{
                 "PreModelSwitch":[{"hookCallbackIds":["aed_model_switch"],"onFailure":"block"}],
-                "PostToolUse":[{"hookCallbackIds":["aed_transition"]}]
+                "PostToolUse":[{"hookCallbackIds":["aed_transition"]}],
+                "PostModelSwitch":[{"hookCallbackIds":["aed_model_switched"]}]
             },
             "sdkMcpServers":["aed"]
         }))?;
@@ -392,6 +398,10 @@ impl Live {
                             bail!("Claude Code left the {tool} delegation tool enabled");
                         }
                     }
+                    Some("api_retry") => {
+                        let native = message["error"].as_str().unwrap_or("unknown");
+                        self.report(native, true);
+                    }
                     Some(subtype) if subtype.starts_with("model_refusal") => {
                         self.ui.notice = "Claude Code reported a model refusal fallback.".into();
                     }
@@ -401,6 +411,14 @@ impl Live {
             }
             Some("assistant") if message["parent_tool_use_id"].is_null() => {
                 let reply = &message["message"];
+                match message["error"].as_str() {
+                    Some(native) => self.report(native, false),
+                    // A response arrived, so an earlier retry has passed.
+                    None if self.host_issue.as_ref().is_some_and(|issue| issue.retrying) => {
+                        self.host_issue = None;
+                    }
+                    None => {}
+                }
                 let id = reply["id"].as_str().map(str::to_owned);
                 // A response arrives as several messages that share its ID.
                 let new_call = id.is_some() && id != self.last_message;
@@ -506,6 +524,20 @@ impl Live {
                     "permissionDecisionReason":"Agent Effort Deck governs the model for this session."}}),
                 )
             }
+            Some("hook_callback") if request["callback_id"] == "aed_model_switched" => {
+                // A switch reported after the fact that AED did not make, such
+                // as a fallback, which the pre-switch guard does not see.
+                let input = &request["input"];
+                if input["source"] != "sdk" {
+                    self.unguarded_switches += 1;
+                    self.ui.notice = format!(
+                        "Claude Code switched to {} ({}).",
+                        input["to_model"].as_str().unwrap_or("another model"),
+                        input["source"].as_str().unwrap_or("host")
+                    );
+                }
+                self.reply(id, json!({}))
+            }
             Some("hook_callback") if request["callback_id"] == "aed_transition" => {
                 let context = deck.and_then(|deck| self.transition_note(deck));
                 let response = match context {
@@ -556,6 +588,28 @@ impl Live {
             }
             _ => self.refuse(id, "AED does not handle this request"),
         }
+    }
+
+    fn report(&mut self, native: &str, retrying: bool) {
+        let kind = match native {
+            "rate_limit" => "rate_limit",
+            "overloaded" => "overloaded",
+            "authentication_failed"
+            | "oauth_org_not_allowed"
+            | "verification_required"
+            | "cloud_credential_error" => "auth",
+            "billing_error" | "account_on_hold" => "billing",
+            "model_not_found" => "model_unavailable",
+            "server_error" => "server_error",
+            _ => "other",
+        };
+        let issue = HostIssue {
+            kind,
+            native: native.to_owned(),
+            retrying,
+        };
+        self.ui.notice = issue.notice("Claude Code");
+        self.host_issue = Some(issue);
     }
 
     /// A short note for the agent after a tool call, only when its tier
@@ -684,6 +738,8 @@ impl Agent for Live {
             transition_rejected: self.ui.rejected,
             pending: self.config.is_some() || self.confirmed != deck.target(),
             blocked_switches: self.blocked_switches,
+            unguarded_switches: self.unguarded_switches,
+            host_issue: self.host_issue.clone(),
             activity: self.activity(),
             observed_mismatch: self.observed_mismatch,
             last_switch: self.last_switch.clone(),

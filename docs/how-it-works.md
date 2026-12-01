@@ -94,6 +94,9 @@ MCP servers. It is the only client on that control channel.
   `/fast`, `/config`, `/ultracode` and `/advisor` are refused in the
   composer. Effort has no switch hook, so AED re-reads the settings after
   every turn and restores the target if they drifted.
+- **Switches that get through.** A `PostModelSwitch` hook reports switches
+  after they happen. One that AED did not make, such as an automatic
+  fallback the pre-switch guard never sees, is counted and shown.
 - **Delegation.** `--disallowedTools Agent,Task,Workflow` removes the tools
   that run work under other settings, and AED closes the session if a turn
   still lists one. AED sets ultracode off with every effort change.
@@ -134,6 +137,21 @@ reviewed by the user.
   string from `initialize`, which AED records unparsed. That string also
   names the operating system and terminal environment, so treat event
   logs and session records as local files.
+
+## Host problems and shutdown
+
+Both hosts report provider and account problems in their own terms: Claude
+Code with an `error` kind on a response and `api_retry` while it retries,
+Codex with an `error` notification carrying `codexErrorInfo` and
+`willRetry`. AED shows the host's code with a plain grouping (usage limit,
+rate limit, overloaded, sign-in, billing, context window, connection,
+provider error, model unavailable), so an outage is not mistaken for the
+agent's behaviour at a lower tier. A retry clears once output resumes.
+
+On exit AED closes the host's input and waits for it to finish, then asks
+its process group to terminate, and kills it only if it is still running.
+Claude Code took about a second to exit after its input closed; ending it
+sooner could cut off its last writes.
 
 ## Continuity
 
