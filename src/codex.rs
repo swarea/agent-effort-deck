@@ -1,23 +1,17 @@
-use crate::engine::{Capability, Deck, Tier};
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use crate::{
+    engine::{Capability, Condition, Deck, Tier},
+    session::{
+        Agent, Approval, Boundary, HostState, INSTRUCTIONS, Pipe, REQUEST_DESCRIPTION, RPC_TIMEOUT,
+        STATUS_DESCRIPTION, Session, empty_schema, request_schema,
+    },
+};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    collections::VecDeque,
-    io::{self, BufRead, BufReader, Read, Write},
-    process::{Child, Command, Stdio},
-    sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
-    thread,
-    time::{Duration, Instant},
-};
-
-const RPC_TIMEOUT: Duration = Duration::from_secs(15);
-const MESSAGE_LIMIT: u64 = 8 * 1024 * 1024;
+use std::{process::Command, time::Instant};
 
 struct Server {
-    child: Child,
-    input: Option<SyncSender<Value>>,
-    output: Receiver<Result<Value>>,
+    pipe: Pipe,
     next_id: u64,
 }
 
@@ -33,61 +27,8 @@ impl Server {
             "--disable",
             "multi_agent_v2",
         ]);
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("start the installed Codex CLI")?;
-        let mut stdin = child.stdin.take().expect("piped stdin");
-        let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
-        let (input, writes) = mpsc::sync_channel::<Value>(64);
-        let (reads, output) = mpsc::sync_channel(128);
-        let write_errors = reads.clone();
-        thread::spawn(move || {
-            for message in writes {
-                let result = serde_json::to_writer(&mut stdin, &message)
-                    .map_err(io::Error::other)
-                    .and_then(|_| stdin.write_all(b"\n"))
-                    .and_then(|_| stdin.flush());
-                if let Err(error) = result {
-                    let _ = write_errors.send(Err(error.into()));
-                    break;
-                }
-            }
-        });
-        thread::spawn(move || {
-            let mut line = Vec::new();
-            loop {
-                line.clear();
-                let result = (&mut stdout)
-                    .take(MESSAGE_LIMIT + 1)
-                    .read_until(b'\n', &mut line);
-                let message = match result {
-                    Ok(0) => Err(anyhow!("Codex closed its protocol stream")),
-                    Ok(size) if size as u64 > MESSAGE_LIMIT => {
-                        Err(anyhow!("Codex protocol message exceeds 8 MiB"))
-                    }
-                    Ok(_) => {
-                        serde_json::from_slice(&line).context("invalid Codex protocol message")
-                    }
-                    Err(error) => Err(error.into()),
-                };
-                let stop = message.is_err();
-                if reads.send(message).is_err() || stop {
-                    break;
-                }
-            }
-        });
         let mut server = Self {
-            child,
-            input: Some(input),
-            output,
+            pipe: Pipe::spawn("Codex", command)?,
             next_id: 0,
         };
         server.rpc("initialize", json!({
@@ -99,11 +40,7 @@ impl Server {
     }
 
     fn send(&self, message: Value) -> Result<()> {
-        self.input
-            .as_ref()
-            .expect("server owned")
-            .try_send(message)
-            .map_err(|_| anyhow!("Codex protocol write queue unavailable"))
+        self.pipe.send(message)
     }
 
     fn request(&mut self, method: &str, params: Value) -> Result<u64> {
@@ -116,10 +53,7 @@ impl Server {
         let id = self.request(method, params)?;
         let deadline = Instant::now() + RPC_TIMEOUT;
         loop {
-            let message = self
-                .output
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .with_context(|| format!("waiting for Codex {method}"))??;
+            let message = self.pipe.next_until(deadline, method)?;
             if message.get("method").is_none() && message["id"] == id {
                 return response(&message).with_context(|| method.to_owned());
             }
@@ -181,25 +115,6 @@ impl Server {
             }
         }
         bail!("Codex feature list exceeded 32 pages")
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.input.take();
-        for _ in 0..12 {
-            if matches!(self.child.try_wait(), Ok(Some(_))) {
-                return;
-            }
-            thread::sleep(Duration::from_millis(25));
-        }
-        #[cfg(unix)]
-        // This process group was created solely for this App Server.
-        unsafe {
-            libc::kill(-(self.child.id() as i32), libc::SIGKILL);
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
@@ -290,32 +205,11 @@ fn select_tiers(models: &[Model], names: &[String]) -> Result<Vec<Tier>> {
         .collect()
 }
 
-const INSTRUCTIONS: &str = "This thread runs under Agent Effort Deck (AED). The operator's pump governs the model and reasoning effort at turn boundaries. Use aed_status for live energy, target, and host configuration. Use aed_request_resources to ask the operator for help if it would benefit the task. A request does not charge the pump. Continue useful work with the current resources. Keep the work in this managed thread and leave capability changes to the operator.";
-
 fn tool_specifications() -> Value {
     json!([
-        {"type":"function","name":"aed_status","description":"Read the current AED charge, critical state, target, and host-reported settings.",
-         "inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
-        {"type":"function","name":"aed_request_resources","description":"Ask the AED operator for resources without changing charge, model, or effort.",
-         "inputSchema":{"type":"object","properties":{
-            "capability":{"type":"string","description":"The capability requested."},
-            "reason":{"type":"string","description":"Briefly explain the task or decision that needs it."},
-            "urgent":{"type":"boolean"}
-         },"required":["capability","reason"],"additionalProperties":false}}
+        {"type":"function","name":"aed_status","description":STATUS_DESCRIPTION,"inputSchema":empty_schema()},
+        {"type":"function","name":"aed_request_resources","description":REQUEST_DESCRIPTION,"inputSchema":request_schema()}
     ])
-}
-
-#[derive(Serialize)]
-pub struct ResourceRequest {
-    pub capability: String,
-    pub reason: String,
-    pub urgent: bool,
-}
-
-pub struct Approval {
-    pub id: Value,
-    pub description: String,
-    pub can_accept: bool,
 }
 
 enum Phase {
@@ -339,17 +233,6 @@ enum Phase {
     },
 }
 
-#[derive(Serialize)]
-pub struct HostState<'a> {
-    pub phase: &'static str,
-    pub requested: &'a Option<Capability>,
-    pub configured: &'a Capability,
-    pub turn_settings: &'a Option<Capability>,
-    pub reported_reroute: &'a Option<String>,
-    pub transition_rejected: bool,
-    pub pending: bool,
-}
-
 pub struct Live {
     server: Server,
     thread_id: String,
@@ -358,17 +241,7 @@ pub struct Live {
     configured: Capability,
     turn_settings: Option<Capability>,
     reroute: Option<String>,
-    pub notice: String,
-    pub rejected: bool,
-    pub restored_prompt: Option<String>,
-    pub approvals: VecDeque<Approval>,
-    pub resource_request: Option<ResourceRequest>,
-    pub output: String,
-    message_start: usize,
-    pub turn_result: Option<String>,
-    pub usage_total: Option<u64>,
-    pub resource_requests: u64,
-    pub status_reads: u64,
+    ui: Session,
     interrupt_id: Option<u64>,
 }
 
@@ -416,25 +289,11 @@ impl Live {
                 configured,
                 turn_settings: None,
                 reroute: None,
-                notice: String::new(),
-                rejected: false,
-                restored_prompt: None,
-                approvals: VecDeque::new(),
-                resource_request: None,
-                output: String::new(),
-                message_start: 0,
-                turn_result: None,
-                usage_total: None,
-                resource_requests: 0,
-                status_reads: 0,
+                ui: Session::default(),
                 interrupt_id: None,
             },
             deck,
         ))
-    }
-
-    pub fn ready(&self) -> bool {
-        matches!(self.phase, Phase::Idle)
     }
 
     fn turn_id(&self) -> Option<&str> {
@@ -444,38 +303,9 @@ impl Live {
         }
     }
 
-    pub fn state(&self, deck: &Deck) -> HostState<'_> {
-        let phase = match self.phase {
-            Phase::Idle => "idle",
-            Phase::Configuring { .. } => "configuring",
-            Phase::Starting { .. } => "starting",
-            Phase::Running { .. } if !self.approvals.is_empty() => "approval",
-            Phase::Running { .. } => "running",
-        };
-        HostState {
-            phase,
-            requested: &self.requested,
-            configured: &self.configured,
-            turn_settings: &self.turn_settings,
-            reported_reroute: &self.reroute,
-            transition_rejected: self.rejected,
-            pending: self.turn_settings.as_ref().unwrap_or(&self.configured) != &deck.target(),
-        }
-    }
-
-    pub fn submit(&mut self, deck: &Deck, prompt: String) -> Result<()> {
-        ensure!(self.ready(), "Codex already has an active request");
-        if deck.snapshot().condition == crate::engine::Condition::Exhausted {
-            self.reject(prompt, "Pump to enable a new turn.");
-        } else {
-            self.configure(deck.target(), prompt)?;
-        }
-        Ok(())
-    }
-
     fn configure(&mut self, target: Capability, prompt: String) -> Result<()> {
-        self.rejected = false;
-        self.notice.clear();
+        self.ui.rejected = false;
+        self.ui.notice.clear();
         self.requested = Some(target.clone());
         if self.configured == target {
             return self.start_turn(target, prompt);
@@ -505,10 +335,10 @@ impl Live {
                 "input":[{"type":"text","text":prompt,"text_elements":[]}]
             }),
         )?;
-        self.turn_result = None;
+        self.ui.turn_result = None;
+        self.ui.usage_total = None;
         self.turn_settings = None;
         self.reroute = None;
-        self.usage_total = None;
         self.interrupt_id = None;
         self.phase = Phase::Starting {
             id,
@@ -521,47 +351,7 @@ impl Live {
 
     fn reject(&mut self, prompt: String, reason: impl Into<String>) {
         self.phase = Phase::Idle;
-        self.rejected = true;
-        self.notice = reason.into();
-        self.restored_prompt = Some(prompt);
-    }
-
-    pub fn poll(&mut self, deck: &Deck) -> Result<()> {
-        for _ in 0..128 {
-            match self.server.output.try_recv() {
-                Ok(message) => self.handle(message?, deck)?,
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => bail!("Codex disconnected"),
-            }
-        }
-        if matches!(self.phase, Phase::Configuring { deadline, .. } | Phase::Starting { deadline, .. }
-            if Instant::now() >= deadline)
-        {
-            bail!("Codex did not confirm the request in time; closing the managed thread");
-        }
-        if matches!(
-            self.phase,
-            Phase::Configuring {
-                acknowledged: true,
-                confirmed: true,
-                ..
-            }
-        ) && let Phase::Configuring { target, prompt, .. } =
-            std::mem::replace(&mut self.phase, Phase::Idle)
-        {
-            let current = deck.target();
-            if deck.snapshot().condition == crate::engine::Condition::Exhausted {
-                self.reject(
-                    prompt,
-                    "Exhausted while configuring. Pump before resubmitting.",
-                );
-            } else if current == target && current == self.configured {
-                self.start_turn(current, prompt)?;
-            } else {
-                self.configure(current, prompt)?;
-            }
-        }
-        Ok(())
+        self.ui.reject(prompt, reason);
     }
 
     fn handle(&mut self, message: Value, deck: &Deck) -> Result<()> {
@@ -583,7 +373,7 @@ impl Live {
             {
                 *confirmed = *target == self.configured;
                 if !*confirmed {
-                    self.notice = "Codex reported different settings. Waiting for the requested configuration.".into();
+                    self.ui.notice = "Codex reported different settings. Waiting for the requested configuration.".into();
                 }
             }
             return Ok(());
@@ -602,8 +392,8 @@ impl Live {
             "turn/completed" if self.turn_id().is_some_and(|id| params["turn"]["id"] == id) => {
                 let turn = &params["turn"];
                 let status = turn["status"].as_str().unwrap_or("unknown");
-                self.turn_result = Some(status.to_owned());
-                self.notice = match status {
+                self.ui.turn_result = Some(status.to_owned());
+                self.ui.notice = match status {
                     "completed" => "Turn complete.".into(),
                     "interrupted" => "Turn interrupted.".into(),
                     _ => format!(
@@ -611,27 +401,28 @@ impl Live {
                         turn["error"]["message"].as_str().unwrap_or("")
                     ),
                 };
-                self.approvals.clear();
+                self.ui.approvals.clear();
                 self.phase = Phase::Idle;
             }
             "item/agentMessage/delta" if in_turn => {
                 if let Some(delta) = params["delta"].as_str() {
-                    self.append_output(delta);
+                    self.ui.append_output(delta);
                 }
             }
             "item/completed" if in_turn && params["item"]["type"] == "agentMessage" => {
                 if let Some(text) = params["item"]["text"].as_str() {
-                    self.finish_message(text);
+                    self.ui.finish_message(text);
                 }
             }
             "model/rerouted" if in_turn => {
                 self.reroute = params["toModel"].as_str().map(str::to_owned);
-                self.notice = "Codex reported a model reroute.".into();
+                self.ui.notice = "Codex reported a model reroute.".into();
             }
             "thread/tokenUsage/updated" if in_turn => {
-                self.usage_total = params["tokenUsage"]["last"]["totalTokens"].as_u64();
+                self.ui.usage_total = params["tokenUsage"]["last"]["totalTokens"].as_u64();
             }
             "serverRequest/resolved" => self
+                .ui
                 .approvals
                 .retain(|approval| approval.id != params["requestId"]),
             _ => {}
@@ -644,7 +435,7 @@ impl Live {
             && let Err(error) = response(message)
         {
             self.interrupt_id = None;
-            self.notice = format!("Interrupt rejected. {error}");
+            self.ui.notice = format!("Interrupt rejected. {error}");
         }
         match &mut self.phase {
             Phase::Configuring {
@@ -672,9 +463,7 @@ impl Live {
                         .context("missing Codex turn ID")?
                         .to_owned();
                     self.turn_settings = Some(target.clone());
-                    self.output.clear();
-                    self.message_start = 0;
-                    self.resource_request = None;
+                    self.ui.begin_turn();
                     self.phase = Phase::Running { turn_id };
                 }
                 Err(error) => {
@@ -687,25 +476,6 @@ impl Live {
         Ok(())
     }
 
-    fn append_output(&mut self, text: &str) {
-        self.output.push_str(text);
-        if self.output.len() > 128 * 1024 {
-            let mut keep_from = self.output.len() - 96 * 1024;
-            while !self.output.is_char_boundary(keep_from) {
-                keep_from += 1;
-            }
-            self.output.drain(..keep_from);
-            self.message_start = self.message_start.saturating_sub(keep_from);
-        }
-    }
-
-    fn finish_message(&mut self, text: &str) {
-        self.output.truncate(self.message_start);
-        self.append_output(text);
-        self.append_output("\n\n");
-        self.message_start = self.output.len();
-    }
-
     fn handle_request(
         &mut self,
         id: &Value,
@@ -715,25 +485,16 @@ impl Live {
     ) -> Result<()> {
         match method {
             "item/tool/call" => {
-                let (success, text) = match params["tool"].as_str() {
-                    Some("aed_status") if params["namespace"].is_null() => {
-                        self.status_reads += 1;
-                        (true, json!({
-                            "active":true,"resources":deck.snapshot(),"codex":self.state(deck),
-                            "effective_note":"Codex reports configuration and model reroutes, with no backend effort attestation."
-                        }).to_string())
-                    }
-                    Some("aed_request_resources") if params["namespace"].is_null() => {
-                        match parse_resource_request(&params["arguments"]) {
-                            Some(request) => {
-                                self.resource_request = Some(request);
-                                self.resource_requests += 1;
-                                (true, "Delivered to the operator. Charge and capability are unchanged.".into())
-                            }
-                            None => (false, "Provide a brief capability and reason, with optional urgent boolean.".into()),
-                        }
-                    }
-                    _ => (false, "AED tool unavailable.".into()),
+                let (success, text) = if params["namespace"].is_null() {
+                    let status = crate::session::status(
+                        deck,
+                        &self.state(deck),
+                        "Codex reports configuration and model reroutes, with no backend effort attestation.",
+                    );
+                    let tool = params["tool"].as_str().unwrap_or_default();
+                    self.ui.tool_call(tool, &params["arguments"], status)
+                } else {
+                    (false, "AED tool unavailable.".into())
                 };
                 self.server
                     .send(json!({"id":id, "result":{"success":success,
@@ -758,31 +519,119 @@ impl Live {
                 let title = if is_file { "File change" } else { "Command" };
                 let description =
                     format!("{title} {item}\n{command}\n{cwd} {grant_root}\n{reason}");
-                self.approvals.push_back(Approval {
+                self.ui.approvals.push_back(Approval {
                     id: id.clone(),
                     description,
                     can_accept,
+                    input: Value::Null,
                 });
             }
             _ => self.server.unsupported(id)?,
         }
         Ok(())
     }
+}
 
-    pub fn decide(&mut self, approve: bool) -> Result<()> {
-        if let Some(approval) = self.approvals.front() {
-            if approve && !approval.can_accept {
-                self.notice =
-                    "This request is missing approval details. Decline it to continue.".into();
-                return Ok(());
-            }
-            self.server.send(json!({"id":approval.id, "result":{"decision":if approve {"accept"} else {"decline"}}}))?;
-            self.approvals.pop_front();
+impl Agent for Live {
+    fn name(&self) -> &'static str {
+        "CODEX"
+    }
+
+    fn ui(&self) -> &Session {
+        &self.ui
+    }
+
+    fn ui_mut(&mut self) -> &mut Session {
+        &mut self.ui
+    }
+
+    fn ready(&self) -> bool {
+        matches!(self.phase, Phase::Idle)
+    }
+
+    fn state(&self, deck: &Deck) -> HostState {
+        let phase = match self.phase {
+            Phase::Idle => "idle",
+            Phase::Configuring { .. } => "configuring",
+            Phase::Starting { .. } => "starting",
+            Phase::Running { .. } if !self.ui.approvals.is_empty() => "approval",
+            Phase::Running { .. } => "running",
+        };
+        HostState {
+            host: "codex",
+            phase,
+            applies_at: Boundary::NextTurn,
+            requested: self.requested.clone(),
+            configured: self.configured.clone(),
+            turn_settings: self.turn_settings.clone(),
+            observed_model: self.reroute.clone(),
+            transition_rejected: self.ui.rejected,
+            pending: self.turn_settings.as_ref().unwrap_or(&self.configured) != &deck.target(),
+            blocked_switches: 0,
+        }
+    }
+
+    fn submit(&mut self, deck: &Deck, prompt: String) -> Result<()> {
+        ensure!(self.ready(), "Codex already has an active request");
+        if deck.snapshot().condition == Condition::Exhausted {
+            self.reject(prompt, "Pump to enable a new turn.");
+        } else {
+            self.configure(deck.target(), prompt)?;
         }
         Ok(())
     }
 
-    pub fn interrupt(&mut self) -> Result<()> {
+    fn poll(&mut self, deck: &Deck) -> Result<()> {
+        for _ in 0..128 {
+            match self.server.pipe.try_next()? {
+                Some(message) => self.handle(message, deck)?,
+                None => break,
+            }
+        }
+        if matches!(self.phase, Phase::Configuring { deadline, .. } | Phase::Starting { deadline, .. }
+            if Instant::now() >= deadline)
+        {
+            bail!("Codex did not confirm the request in time; closing the managed thread");
+        }
+        if matches!(
+            self.phase,
+            Phase::Configuring {
+                acknowledged: true,
+                confirmed: true,
+                ..
+            }
+        ) && let Phase::Configuring { target, prompt, .. } =
+            std::mem::replace(&mut self.phase, Phase::Idle)
+        {
+            let current = deck.target();
+            if deck.snapshot().condition == Condition::Exhausted {
+                self.reject(
+                    prompt,
+                    "Exhausted while configuring. Pump before resubmitting.",
+                );
+            } else if current == target && current == self.configured {
+                self.start_turn(current, prompt)?;
+            } else {
+                self.configure(current, prompt)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn decide(&mut self, approve: bool) -> Result<()> {
+        if let Some(approval) = self.ui.approvals.front() {
+            if approve && !approval.can_accept {
+                self.ui.notice =
+                    "This request is missing approval details. Decline it to continue.".into();
+                return Ok(());
+            }
+            self.server.send(json!({"id":approval.id, "result":{"decision":if approve {"accept"} else {"decline"}}}))?;
+            self.ui.approvals.pop_front();
+        }
+        Ok(())
+    }
+
+    fn interrupt(&mut self) -> Result<()> {
         if let Some(turn_id) = self.turn_id()
             && self.interrupt_id.is_none()
         {
@@ -791,7 +640,7 @@ impl Live {
                 json!({"threadId":self.thread_id,"turnId":turn_id}),
             )?;
             self.interrupt_id = Some(id);
-            self.notice = "Interrupt requested.".into();
+            self.ui.notice = "Interrupt requested.".into();
         }
         Ok(())
     }
@@ -807,18 +656,5 @@ fn capability(value: &Value, effort_field: &str) -> Result<Capability> {
             .as_str()
             .context("Codex did not report a reasoning effort")?
             .to_owned(),
-    })
-}
-
-fn parse_resource_request(args: &Value) -> Option<ResourceRequest> {
-    let text = |field| {
-        let value = args[field].as_str()?.trim();
-        (!value.is_empty() && value.len() <= 480 && !value.chars().any(char::is_control))
-            .then(|| value.to_owned())
-    };
-    Some(ResourceRequest {
-        capability: text("capability")?,
-        reason: text("reason")?,
-        urgent: args.get("urgent").map_or(Some(false), Value::as_bool)?,
     })
 }

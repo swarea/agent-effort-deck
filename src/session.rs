@@ -1,0 +1,292 @@
+//! Host-independent parts of a managed agent session.
+
+use crate::engine::{Capability, Deck};
+use anyhow::{Context, Result, anyhow};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::{
+    collections::VecDeque,
+    io::{self, BufRead, BufReader, Read, Write},
+    process::{Child, Command, Stdio},
+    sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
+    thread,
+    time::{Duration, Instant},
+};
+
+pub const RPC_TIMEOUT: Duration = Duration::from_secs(15);
+const MESSAGE_LIMIT: u64 = 8 * 1024 * 1024;
+
+/// A child process that speaks newline-delimited JSON on stdio.
+pub struct Pipe {
+    name: &'static str,
+    child: Child,
+    input: Option<SyncSender<Value>>,
+    output: Receiver<Result<Value>>,
+}
+
+impl Pipe {
+    pub fn spawn(name: &'static str, mut command: Command) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("start the installed {name} CLI"))?;
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let (input, writes) = mpsc::sync_channel::<Value>(64);
+        let (reads, output) = mpsc::sync_channel(128);
+        let write_errors = reads.clone();
+        thread::spawn(move || {
+            for message in writes {
+                let result = serde_json::to_writer(&mut stdin, &message)
+                    .map_err(io::Error::other)
+                    .and_then(|_| stdin.write_all(b"\n"))
+                    .and_then(|_| stdin.flush());
+                if let Err(error) = result {
+                    let _ = write_errors.send(Err(error.into()));
+                    break;
+                }
+            }
+        });
+        thread::spawn(move || {
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                let result = (&mut stdout)
+                    .take(MESSAGE_LIMIT + 1)
+                    .read_until(b'\n', &mut line);
+                let message = match result {
+                    Ok(0) => Err(anyhow!("{name} closed its protocol stream")),
+                    Ok(size) if size as u64 > MESSAGE_LIMIT => {
+                        Err(anyhow!("{name} protocol message exceeds 8 MiB"))
+                    }
+                    Ok(_) if line.iter().all(u8::is_ascii_whitespace) => continue,
+                    Ok(_) => serde_json::from_slice(&line)
+                        .with_context(|| format!("invalid {name} protocol message")),
+                    Err(error) => Err(error.into()),
+                };
+                let stop = message.is_err();
+                if reads.send(message).is_err() || stop {
+                    break;
+                }
+            }
+        });
+        Ok(Self {
+            name,
+            child,
+            input: Some(input),
+            output,
+        })
+    }
+
+    pub fn send(&self, message: Value) -> Result<()> {
+        self.input
+            .as_ref()
+            .expect("pipe owned")
+            .try_send(message)
+            .map_err(|_| anyhow!("{} protocol write queue unavailable", self.name))
+    }
+
+    /// Returns the next message, or None when nothing is waiting.
+    pub fn try_next(&self) -> Result<Option<Value>> {
+        match self.output.try_recv() {
+            Ok(message) => message.map(Some),
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => Err(anyhow!("{} disconnected", self.name)),
+        }
+    }
+
+    pub fn next_until(&self, deadline: Instant, waiting_for: &str) -> Result<Value> {
+        self.output
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .with_context(|| format!("waiting for {} {waiting_for}", self.name))?
+    }
+}
+
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        self.input.take();
+        for _ in 0..12 {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        #[cfg(unix)]
+        // SAFETY: This process group was created solely for this child.
+        unsafe {
+            libc::kill(-(self.child.id() as i32), libc::SIGKILL);
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub const INSTRUCTIONS: &str = "This session runs under Agent Effort Deck (AED). An operator's pump governs the model and reasoning effort; the host applies changes at the boundary aed_status reports. Use aed_status for live energy, target, and host configuration. Use aed_request_resources to ask the operator for help if it would benefit the task. A request does not charge the pump. Continue useful work with the current resources. Keep the work in this managed session and leave capability changes to the operator.";
+
+pub const STATUS_DESCRIPTION: &str =
+    "Read the current AED charge, critical state, target, and host-reported settings.";
+pub const REQUEST_DESCRIPTION: &str =
+    "Ask the AED operator for resources without changing charge, model, or effort.";
+
+pub fn request_schema() -> Value {
+    json!({"type":"object","properties":{
+        "capability":{"type":"string","description":"The capability requested."},
+        "reason":{"type":"string","description":"Briefly explain the task or decision that needs it."},
+        "urgent":{"type":"boolean"}
+     },"required":["capability","reason"],"additionalProperties":false})
+}
+
+pub fn empty_schema() -> Value {
+    json!({"type":"object","properties":{},"additionalProperties":false})
+}
+
+#[derive(Serialize)]
+pub struct ResourceRequest {
+    pub capability: String,
+    pub reason: String,
+    pub urgent: bool,
+}
+
+pub fn parse_resource_request(args: &Value) -> Option<ResourceRequest> {
+    let text = |field| {
+        let value = args[field].as_str()?.trim();
+        (!value.is_empty() && value.len() <= 480 && !value.chars().any(char::is_control))
+            .then(|| value.to_owned())
+    };
+    Some(ResourceRequest {
+        capability: text("capability")?,
+        reason: text("reason")?,
+        urgent: args.get("urgent").map_or(Some(false), Value::as_bool)?,
+    })
+}
+
+pub struct Approval {
+    pub id: Value,
+    pub description: String,
+    pub can_accept: bool,
+    /// The host's proposed input, returned unchanged on approval.
+    pub input: Value,
+}
+
+/// Where the host applies a changed target.
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Boundary {
+    NextTurn,
+    NextModelCall,
+}
+
+#[derive(Serialize)]
+pub struct HostState {
+    pub host: &'static str,
+    pub phase: &'static str,
+    pub applies_at: Boundary,
+    pub requested: Option<Capability>,
+    pub configured: Capability,
+    pub turn_settings: Option<Capability>,
+    /// The model the host reported serving, when it reports one.
+    pub observed_model: Option<String>,
+    pub transition_rejected: bool,
+    pub pending: bool,
+    pub blocked_switches: u64,
+}
+
+/// Operator-facing state shared by every host adapter.
+#[derive(Default)]
+pub struct Session {
+    pub notice: String,
+    pub rejected: bool,
+    pub restored_prompt: Option<String>,
+    pub approvals: VecDeque<Approval>,
+    pub resource_request: Option<ResourceRequest>,
+    pub output: String,
+    message_start: usize,
+    pub turn_result: Option<String>,
+    pub usage_total: Option<u64>,
+    pub resource_requests: u64,
+    pub status_reads: u64,
+}
+
+impl Session {
+    pub fn reject(&mut self, prompt: String, reason: impl Into<String>) {
+        self.rejected = true;
+        self.notice = reason.into();
+        self.restored_prompt = Some(prompt);
+    }
+
+    pub fn begin_turn(&mut self) {
+        self.output.clear();
+        self.message_start = 0;
+        self.resource_request = None;
+        self.turn_result = None;
+        self.usage_total = None;
+    }
+
+    pub fn append_output(&mut self, text: &str) {
+        self.output.push_str(text);
+        if self.output.len() > 128 * 1024 {
+            let mut keep_from = self.output.len() - 96 * 1024;
+            while !self.output.is_char_boundary(keep_from) {
+                keep_from += 1;
+            }
+            self.output.drain(..keep_from);
+            self.message_start = self.message_start.saturating_sub(keep_from);
+        }
+    }
+
+    pub fn finish_message(&mut self, text: &str) {
+        self.output.truncate(self.message_start);
+        self.append_output(text);
+        self.append_output("\n\n");
+        self.message_start = self.output.len();
+    }
+
+    /// Answers an AED tool call. Returns success and the text for the agent.
+    pub fn tool_call(&mut self, tool: &str, args: &Value, status: Value) -> (bool, String) {
+        match tool {
+            "aed_status" => {
+                self.status_reads += 1;
+                (true, status.to_string())
+            }
+            "aed_request_resources" => match parse_resource_request(args) {
+                Some(request) => {
+                    self.resource_request = Some(request);
+                    self.resource_requests += 1;
+                    (
+                        true,
+                        "Delivered to the operator. Charge and capability are unchanged.".into(),
+                    )
+                }
+                None => (
+                    false,
+                    "Provide a brief capability and reason, with optional urgent boolean.".into(),
+                ),
+            },
+            _ => (false, "AED tool unavailable.".into()),
+        }
+    }
+}
+
+pub fn status(deck: &Deck, host: &HostState, note: &str) -> Value {
+    json!({"active":true,"resources":deck.snapshot(),"host":host,"effective_note":note})
+}
+
+/// A managed agent session driven by the terminal instrument.
+pub trait Agent {
+    fn name(&self) -> &'static str;
+    fn ui(&self) -> &Session;
+    fn ui_mut(&mut self) -> &mut Session;
+    fn ready(&self) -> bool;
+    fn state(&self, deck: &Deck) -> HostState;
+    fn submit(&mut self, deck: &Deck, prompt: String) -> Result<()>;
+    fn poll(&mut self, deck: &Deck) -> Result<()>;
+    fn decide(&mut self, approve: bool) -> Result<()>;
+    fn interrupt(&mut self) -> Result<()>;
+}

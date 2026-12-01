@@ -98,7 +98,7 @@ def fixture():
     status = tool("status", "aed_status", {})["result"]
     assert status["success"]
     status = json.loads(status["contentItems"][0]["text"])
-    assert status["active"] and status["codex"]["turn_settings"]["model"] == "model-a"
+    assert status["active"] and status["host"]["turn_settings"]["model"] == "model-a"
     assert not tool("invalid", "aed_request_resources", {"reason": "malformed"})["result"]["success"]
     assert not tool("mutation", "aed_charge", {})["result"]["success"]
     assert tool("ask", "aed_request_resources", {
@@ -128,6 +128,94 @@ def fixture():
     note("model/rerouted", turnId="turn-2", toModel="reported-substitute")
     note("item/completed", turnId="turn-2", item={"type": "agentMessage", "text": "fixture second result"})
     note("turn/completed", turn={"id": "turn-2", "status": "completed"})
+    assert not sys.stdin.read()
+
+
+def claude_fixture():
+    """A strict stream-json fixture invoked in place of Claude Code."""
+    args = sys.argv[1:]
+    assert args[args.index("--disallowedTools") + 1] == "Agent,Task,Workflow", args
+    assert "--no-session-persistence" in args and "stdio" in args
+    source = iter(sys.stdin)
+    counter = iter(range(1, 100))
+
+    def emit(**fields):
+        print(json.dumps(fields), flush=True)
+
+    def read():
+        return json.loads(next(source))
+
+    def control(subtype):
+        obj = read()
+        assert obj["type"] == "control_request" and obj["request"]["subtype"] == subtype, obj
+        return obj
+
+    def ok(req, **response):
+        emit(type="control_response", response={
+            "subtype": "success", "request_id": req["request_id"], "response": response})
+
+    def ask(**request):
+        request_id = f"cli-{next(counter)}"
+        emit(type="control_request", request_id=request_id, request=request)
+        reply = read()
+        assert reply["type"] == "control_response", reply
+        assert reply["response"]["request_id"] == request_id, reply
+        return reply["response"].get("response", {})
+
+    def switch(to_model, source_kind):
+        return ask(subtype="hook_callback", callback_id="aed_model_switch", input={
+            "hook_event_name": "PreModelSwitch", "from_model": "", "to_model": to_model,
+            "requested_model": to_model, "source": source_kind,
+        })["hookSpecificOutput"]["permissionDecision"]
+
+    def settings(model, effort):
+        ok(control("get_settings"), applied={"model": model, "effort": effort, "ultracode": False})
+
+    init = control("initialize")
+    assert init["request"]["sdkMcpServers"] == ["aed"]
+    assert "PreModelSwitch" in init["request"]["hooks"]
+    ok(init, hooks_applied=True, hook_on_failure_supported=True, models=[
+        {"value": "big", "resolvedModel": "m-big", "supportedEffortLevels": ["low", "high"]},
+        {"value": "small", "resolvedModel": "m-small", "supportedEffortLevels": ["low"]},
+        {"value": "plain", "resolvedModel": "m-plain"},
+    ])
+    req = control("set_model")
+    assert req["request"]["model"] == "m-big"
+    assert switch("m-big", "sdk") == "allow"
+    ok(req, model="m-big")
+    req = control("apply_flag_settings")
+    assert req["request"]["settings"] == {"effortLevel": "high", "ultracode": False}
+    ok(req)
+    settings("m-big", "high")
+
+    turn = read()
+    assert turn["type"] == "user" and turn["message"]["content"] == "first confidential prompt"
+    emit(type="system", subtype="init", model="m-big", tools=["Bash", "mcp__aed__aed_status"])
+    assert switch("m-other", "command") == "deny"
+    listed = ask(subtype="mcp_message", server_name="aed",
+                 message={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    assert {tool["name"] for tool in listed["mcp_response"]["result"]["tools"]} == {
+        "aed_status", "aed_request_resources"}
+    called = ask(subtype="mcp_message", server_name="aed", message={
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "aed_status", "arguments": {}}})
+    status = json.loads(called["mcp_response"]["result"]["content"][0]["text"])
+    assert status["host"]["applies_at"] == "next_model_call", status
+    assert status["host"]["blocked_switches"] == 1, status
+    allowed = ask(subtype="can_use_tool", tool_name="mcp__aed__aed_request_resources", input={})
+    assert allowed["behavior"] == "allow"
+    decision = ask(subtype="can_use_tool", tool_name="Bash", input={"command": "printf fixture-only"})
+    assert decision["behavior"] == "deny", decision
+    emit(type="assistant", parent_tool_use_id=None, message={
+        "model": "m-served", "content": [{"type": "text", "text": "fixture first result"}]})
+    emit(type="result", subtype="success", is_error=False,
+         usage={"input_tokens": 3, "output_tokens": 4})
+    # After the turn AED re-reads the host and restores drifted settings.
+    settings("m-big", "low")
+    req = control("apply_flag_settings")
+    assert req["request"]["settings"]["effortLevel"] == "high"
+    ok(req)
+    settings("m-big", "high")
     assert not sys.stdin.read()
 
 
@@ -202,8 +290,8 @@ class Terminal:
 class SessionTests(unittest.TestCase):
     def setUp(self):
         self.tmp = self.enterContext(tempfile.TemporaryDirectory())
-        fixture_path = Path(self.tmp, "codex")
-        fixture_path.symlink_to(Path(__file__).resolve())
+        for host in ("codex", "claude"):
+            Path(self.tmp, host).symlink_to(Path(__file__).resolve())
         env_path = str(Path(self.tmp)) + ":" + os.environ["PATH"]
         self.env = {"PATH": env_path}
         self.event_path = Path(self.tmp, "events.jsonl")
@@ -236,6 +324,20 @@ class SessionTests(unittest.TestCase):
         terminal.finish(128 + signal.SIGTERM)
         self.assertEqual(self.read_events()[-1]["state"]["strokes"], 2)
 
+    def test_held_key_is_one_stroke(self):
+        terminal = self.open("demo", "--initial", "50", "--cycle", "3600", "--events",
+                             str(self.event_path))
+        terminal.expect("50%")
+        terminal.send(b" " * 12)  # Autorepeat from a held Space.
+        terminal.expect("56%")
+        for _ in range(2):
+            time.sleep(0.15)
+            terminal.send(b" ")
+        terminal.expect("68%")
+        terminal.send(b"q")
+        terminal.finish(0)
+        self.assertEqual(self.read_events()[-1]["state"]["strokes"], 3)
+
     def test_managed_boundary_and_rejected_transition(self):
         terminal = self.open("run", "codex", "--tiers", "model-a,model-b", "--initial",
                              "0", "--grace", "1.5", "--cycle", "30", "--events",
@@ -247,7 +349,7 @@ class SessionTests(unittest.TestCase):
         deadline = time.monotonic() + 4
         while time.monotonic() < deadline:
             rows = self.read_events()
-            if any(row["state"]["codex"]["state"]["pending"] for row in rows):
+            if any(row["state"]["agent"]["state"]["pending"] for row in rows):
                 break
             time.sleep(0.025)
         else:
@@ -261,10 +363,10 @@ class SessionTests(unittest.TestCase):
         terminal.send(b"q")
         terminal.finish(0)
         events = self.read_events()
-        phases = [row["state"]["codex"] for row in events]
+        phases = [row["state"]["agent"] for row in events]
         self.assertTrue(any(row["state"]["transition_rejected"] for row in phases))
         self.assertEqual(phases[-1]["state"]["turn_settings"], {"model": "model-b", "effort": "extra"})
-        self.assertEqual(phases[-1]["state"]["reported_reroute"], "reported-substitute")
+        self.assertEqual(phases[-1]["state"]["observed_model"], "reported-substitute")
         self.assertEqual(phases[-1]["resource_request_count"], 1)
         self.assertEqual(phases[-1]["status_read_count"], 1)
         self.assertEqual(events[-1]["state"]["strokes"], 0)
@@ -277,6 +379,38 @@ class SessionTests(unittest.TestCase):
         terminal.finish(1, restored=False)
         self.assertNotIn(b"\x1b[?1049h", terminal.raw)
 
+    def test_claude_guard_tools_approval_and_drift(self):
+        terminal = self.open("run", "claude", "--tiers", "big,small", "--cycle", "3600",
+                             "--events", str(self.event_path), env=self.env)
+        terminal.expect("LIVE · CLAUDE CODE")
+        terminal.prompt("first confidential prompt")
+        terminal.expect("CLAUDE CODE APPROVAL")
+        terminal.expect("printf fixture-only")
+        terminal.send(b"n")
+        terminal.expect("fixture first result")
+        terminal.expect("drifted")
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            host = self.read_events()[-1]["state"]["agent"]["state"]
+            if host["configured"] == {"model": "m-big", "effort": "high"} and not host["pending"]:
+                break
+            time.sleep(0.05)
+        terminal.send(b"q")
+        terminal.finish(0)
+        host = self.read_events()[-1]["state"]["agent"]["state"]
+        self.assertEqual(host["configured"], {"model": "m-big", "effort": "high"})
+        self.assertEqual(host["observed_model"], "m-served")
+        self.assertEqual(host["blocked_switches"], 1)
+        self.assertNotIn("confidential", self.event_path.read_text())
+
+    def test_claude_capability_commands_stay_with_the_deck(self):
+        terminal = self.open("run", "claude", "--tiers", "big", env=self.env)
+        terminal.expect("LIVE · CLAUDE CODE")
+        terminal.prompt("/effort max")
+        terminal.expect("deck governs model and effort")
+        terminal.send(b"\x03")
+        terminal.finish(130)
+
     def test_disconnect_restores_terminal(self):
         terminal = self.open("run", "codex", env=self.env)
         terminal.expect("LIVE")
@@ -288,5 +422,7 @@ class SessionTests(unittest.TestCase):
 if __name__ == "__main__":
     if Path(sys.argv[0]).name == "codex":
         fixture()
+    elif Path(sys.argv[0]).name == "claude":
+        claude_fixture()
     else:
         unittest.main()

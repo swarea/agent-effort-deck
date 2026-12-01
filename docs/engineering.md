@@ -43,8 +43,8 @@ or framework of our own. The local `aed` name was free on `work-dev`.
 | Surface | Observed or documented boundary | Decision |
 | --- | --- | --- |
 | Codex CLI / App Server 0.172.0 | The installed server generated TypeScript for `model/list`, `thread/settings/update`, `turn/start`, `turn/steer`, dynamic tools, and model reroutes. Native sign-in worked over private stdio. Live changes between turns preserved context. | First managed adapter. Require the settings notification before a changed turn. Keep steering and in-flight model calls outside the pump's control. |
-| Claude Code 2.1.330 | Local help exposes `--model`, `--effort`, stream JSON, settings and explicit resume. RDD's native experiment verified cross-request model/effort changes and context continuity, plus control of eligible `Agent` delegation via `PreToolUse`. Interactive selection, restoration and automatic fallbacks have distinct paths. | Treat CLI resume as an explicit request boundary. A prompt hook alone cannot govern a live native terminal. |
-| Claude Agent SDK 0.3.333 | Inspected the published TypeScript declarations. Streaming queries offer `supportedModels`, `setModel`, and `applyFlagSettings({effortLevel})`. Anthropic documents model changes from the next internal call and effort application by the following turn, with cache-sensitive timing. Subagents retain their own settings. | A promising finer-grained boundary. Runtime timing and host-reported application need a focused SDK experiment with supported API or cloud authentication. |
+| Claude Code 2.1.333 (`claude -p`, stream-json control protocol) | `initialize` returns the catalog with per-model effort lists and registers host hook callbacks and in-process MCP servers. `set_model` and `apply_flag_settings` change the running session. `get_settings.applied` reports the model, effort and ultracode state in force. Each assistant message carries the model that served it. A `PreModelSwitch` hook reports the switch source (`sdk`, `command`, `picker`) and can deny it. Permission prompts arrive as `can_use_tool`. The CLI uses the existing sign-in (`apiKeySource: none` on a subscription login). | Second managed adapter, and the finest boundary AED governs. Apply targets from the next internal model call, confirm with `get_settings`, refuse foreign switches, remove `Agent`, `Task` and `Workflow`, keep capability slash commands out of the composer, and re-read settings after each turn. |
+| Claude Agent SDK 0.3.333 | The published declarations wrap the same CLI control protocol (`setModel`, `applyFlagSettings`, hooks, SDK MCP servers). | AED speaks the protocol directly from Rust. That avoids a Node runtime and keeps the native CLI and its sign-in. |
 | Pi, OpenCode, Herdr and Orca | RDD records native Pi and RPC experiments. OpenCode documents owned SDK sessions and model switching. Herdr and Orca manage terminals and agent lifecycle. | Pi and OpenCode are plausible future adapters. AED treats workspace managers as terminal hosts. |
 
 [Codex App Server](https://developers.openai.com/codex/app-server/) ·
@@ -58,7 +58,35 @@ or framework of our own. The local `aed` name was free on `work-dev`.
 [Herdr](https://herdr.dev/tui/docs/agents/) ·
 [Orca](https://orca.dev/docs/model/agents-sessions)
 
-### What happened live
+### What happened live: Claude Code
+
+A protocol probe and then AED itself ran against Claude Code 2.1.333 on
+WSL2 in an empty scratch directory, with the deck at `sonnet,haiku`,
+30% initial charge, a 40-second cycle and 2 seconds of grace.
+
+- A `/model opus` sent as a prompt reached `PreModelSwitch` with source
+  `command` and was denied. AED-issued switches arrive with source `sdk`.
+  AED now refuses capability commands before they reach the host.
+- A `set_model` sent while a turn was running a sequence of Bash calls
+  took effect at the next model call of the same turn. The response
+  before it reported Haiku, the responses after it Sonnet.
+- In AED's own session the effort target fell from medium to low after
+  4 s and Claude Code confirmed it 0.2 s later. Grace expired at 14 s and
+  the deck moved to `haiku / max`. Claude Code confirmed it at 15 s and
+  the next response in the same turn reported `claude-haiku-5-5`. The
+  agent called `aed_status` once and filed one resource request, neither
+  of which changed charge or strokes.
+- After the operator pumped out of exhaustion, a second turn on Haiku
+  recalled a marker set before the switch.
+
+Prompts and replies stayed out of the event log. The run shows the
+configured settings and the served model. It does not measure task
+quality, cache reuse or effort as executed by the backend; Claude Code
+reports effort as configuration only. A model switch inside a turn can
+forfeit the prompt cache, and `PreModelSwitch` input carries an estimate
+of that cost for later tuning.
+
+### What happened live: Codex
 
 On WSL2, the local Codex catalog advertised ten visible models.
 AED started a single ephemeral thread, using `gpt-6.2-sol / low` for the first
@@ -78,6 +106,27 @@ The 42×28 recording comes from actual AED output in a Linux PTY. A separate
 pumping. The fixture exercises the PTY and Codex wire without model usage.
 
 ## Governing boundary
+
+### Claude Code
+
+AED owns the `claude -p` process and is the only client on its control
+channel. Its `PreModelSwitch` callback allows a switch only when the
+source is `sdk` and AED is applying that model. A failed callback blocks
+the switch. `--disallowedTools Agent,Task,Workflow` removes delegation;
+AED closes the session if a turn's tool list still contains one. AED sets
+`ultracode` off with every effort change and refuses a session that
+reports it on. Effort has no switch hook, so AED re-reads
+`get_settings` after every turn, reports drift and restores the target.
+The AED MCP tools are served in-process and pre-approved. Other tools ask
+the operator through `can_use_tool`, and the user's existing permission
+rules still apply.
+
+The session uses the user's own settings, hooks and MCP servers, and
+`--no-session-persistence`. A shell command can still start another
+`claude` process or reach the API with the same credentials; that work
+is outside the managed session.
+
+### Codex
 
 AED is the sole client of a private stdio App Server and is the only component
 that issues model and effort commands to it. The operator enters work through
@@ -118,7 +167,9 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-Fixtures cover paginated discovery, missing delegation authority, request
+Fixtures cover the Claude Code switch guard, settings sequencing, the
+in-process AED tools, approvals, drift restoration and capability
+commands, as well as paginated Codex discovery, missing delegation authority, request
 rejection and retry, target changes during a pending approval, resource
 request isolation, reroute reporting, credential-free JSON, mouse and key
 input, resizing, signals, protocol disconnects and terminal restoration.
@@ -126,6 +177,13 @@ The deterministic engine tests check independent ranges, hysteresis, grace,
 recovery, promotion and exhaustion. Interactive and live behavior was
 verified on WSL2/Linux. macOS and Windows terminal behavior remains
 unverified.
+
+Terminal key autorepeat arrives as presses 25–50 ms apart, which would
+let a held Space fill the gauge in about a second. Without the kitty
+keyboard protocol a terminal cannot mark repeats, so AED ignores a press
+that follows the previous one within 70 ms. A hold supplies one stroke,
+and taps up to about 14 per second each count. Mouse clicks are distinct
+events.
 
 A 90-second range and six-point strokes imply one stroke per 5.4 seconds
 to sustain charge. That is an initial tuning choice. Capture an

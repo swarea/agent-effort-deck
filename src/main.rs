@@ -1,5 +1,7 @@
+mod claude;
 mod codex;
 mod engine;
+mod session;
 mod tui;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -17,11 +19,14 @@ Agent Effort Deck • Govern agent capability with a terminal pump
 Usage
   aed [demo] [OPTIONS]             Open the credential-free pump
   aed demo --json [OPTIONS]        Print the initial simulation state
-  aed models [--json]              List the installed Codex host's model catalog
+  aed models [claude|codex] [--json]  List a host's model catalog (default: codex)
+  aed run claude [OPTIONS]         Open a new managed Claude Code session
   aed run codex [OPTIONS]          Open a new managed Codex thread
 
 Options
-  --tiers MODEL,MODEL,...  Codex tiers, in descending order (default: host default only)
+  --tiers MODEL,MODEL,...  Host model tiers, in descending order
+                          (Claude Code default: opus,sonnet,haiku;
+                           Codex default: the host default model only)
   --cycle SECONDS         Time to drain a full tier (default: 90)
   --stroke PERCENT        Charge per stroke (default: 6)
   --grace SECONDS         Zero-charge grace period (default: 10)
@@ -32,8 +37,13 @@ Options
   -h, --help              Show help
   -V, --version           Show version
 
-Space pumps. Enter opens the Codex prompt. Tab switches between pump and response.
+Space pumps. Enter opens the agent prompt. Tab switches between pump and response.
 ";
+
+enum Host {
+    Claude,
+    Codex,
+}
 
 #[derive(Default)]
 struct Options {
@@ -99,40 +109,74 @@ fn run() -> Result<i32> {
         println!("aed {}", env!("CARGO_PKG_VERSION"));
         return Ok(0);
     }
-    let live = match args.first().map(String::as_str) {
+    let host = match args.first().map(String::as_str) {
         Some("demo") => {
             args.remove(0);
-            false
+            None
         }
-        Some("run") if args.get(1).is_some_and(|agent| agent == "codex") => {
+        Some("run") => {
+            let host = match args.get(1).map(String::as_str) {
+                Some("claude") => Host::Claude,
+                Some("codex") => Host::Codex,
+                _ => bail!("usage: aed run claude|codex [OPTIONS]"),
+            };
             args.drain(..2);
-            true
+            Some(host)
         }
         Some("models") => {
-            let machine = args.get(1).is_some_and(|arg| arg == "--json");
+            args.remove(0);
+            let claude = args.first().is_some_and(|arg| arg == "claude");
+            if matches!(args.first().map(String::as_str), Some("claude" | "codex")) {
+                args.remove(0);
+            }
+            let machine = matches!(args.as_slice(), [arg] if arg == "--json");
             ensure!(
-                args.len() == if machine { 2 } else { 1 },
-                "usage: aed models [--json]"
+                args.is_empty() || machine,
+                "usage: aed models [claude|codex] [--json]"
             );
-            let models = codex::models()?;
-            if machine {
-                println!("{}", serde_json::to_string_pretty(&models)?);
-            } else {
-                for model in models {
-                    let efforts: Vec<_> = model
-                        .supported_reasoning_efforts
-                        .iter()
-                        .map(|entry| entry.reasoning_effort.as_str())
-                        .collect();
-                    println!("{}  {}", model.model, efforts.join("  "));
+            let rows: Vec<(String, Vec<String>)> = if claude {
+                let models = claude::models()?;
+                if machine {
+                    println!("{}", serde_json::to_string_pretty(&models)?);
+                    return Ok(0);
                 }
+                models
+                    .into_iter()
+                    .map(|model| {
+                        let name = match &model.resolved_model {
+                            Some(id) if *id != model.value => format!("{} ({id})", model.value),
+                            _ => model.value,
+                        };
+                        (name, model.supported_effort_levels.unwrap_or_default())
+                    })
+                    .collect()
+            } else {
+                let models = codex::models()?;
+                if machine {
+                    println!("{}", serde_json::to_string_pretty(&models)?);
+                    return Ok(0);
+                }
+                models
+                    .into_iter()
+                    .map(|model| {
+                        let efforts = model
+                            .supported_reasoning_efforts
+                            .into_iter()
+                            .map(|entry| entry.reasoning_effort)
+                            .collect();
+                        (model.model, efforts)
+                    })
+                    .collect()
+            };
+            for (model, efforts) in rows {
+                println!("{model}  {}", efforts.join("  "));
             }
             return Ok(0);
         }
         Some(arg) if !arg.starts_with('-') => bail!("unknown command; see aed --help"),
-        _ => false,
+        _ => None,
     };
-    let options = parse_options(&args, live)?;
+    let options = parse_options(&args, host.is_some())?;
     if options.json {
         let deck = Deck::demo(options.tuning)?;
         println!(
@@ -148,11 +192,16 @@ fn run() -> Result<i32> {
         "interactive AED requires a terminal; try aed demo --json"
     );
     let mut signals = tui::Signals::new()?;
-    let (deck, agent) = if live {
-        let (agent, deck) = codex::Live::start(&options.tiers, options.tuning)?;
-        (deck, Some(agent))
-    } else {
-        (Deck::demo(options.tuning)?, None)
+    let (deck, agent): (Deck, Option<Box<dyn session::Agent>>) = match host {
+        Some(Host::Claude) => {
+            let (agent, deck) = claude::Live::start(&options.tiers, options.tuning)?;
+            (deck, Some(Box::new(agent)))
+        }
+        Some(Host::Codex) => {
+            let (agent, deck) = codex::Live::start(&options.tiers, options.tuning)?;
+            (deck, Some(Box::new(agent)))
+        }
+        None => (Deck::demo(options.tuning)?, None),
     };
     let log = options
         .events

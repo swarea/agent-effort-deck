@@ -1,6 +1,6 @@
+use crate::session::{Agent, Boundary};
 use crate::{
     Options,
-    codex::Live,
     engine::{Condition, Deck, PROMOTION_STROKES, Pump, effort_threshold},
 };
 use anyhow::{Result, ensure};
@@ -25,6 +25,8 @@ use std::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+
+type Live = dyn Agent;
 
 #[cfg(unix)]
 pub struct Signals {
@@ -289,6 +291,7 @@ struct View {
     scroll: usize,
     approval_scroll: usize,
     last_stroke: Option<Instant>,
+    last_key: Option<Instant>,
     model_change: Option<(Instant, String)>,
     strokes: u64,
 }
@@ -454,16 +457,17 @@ fn instrument(deck: &Deck, view: &View, width: usize, height: usize, animate: bo
 
 fn host_label(agent: &Live, deck: &Deck) -> Line {
     let host = agent.state(deck);
-    let settings = host.turn_settings.as_ref().unwrap_or(host.configured);
+    // A next-model-call host runs the confirmed configuration from its next call.
+    let turn = match host.applies_at {
+        Boundary::NextTurn => host.turn_settings.as_ref(),
+        Boundary::NextModelCall => None,
+    };
+    let settings = turn.unwrap_or(&host.configured);
     let mut line = Line::new(
         Tone::Bright,
         format!(
             "{}  {} / {}",
-            if host.turn_settings.is_some() {
-                "TURN"
-            } else {
-                "HOST"
-            },
+            if turn.is_some() { "TURN" } else { "HOST" },
             clean(&settings.model).replace('\n', " "),
             clean(&settings.effort).replace('\n', " ")
         ),
@@ -488,32 +492,38 @@ fn response(
         "configuring" => "Confirming settings",
         "starting" => "Starting turn",
         "running" => "Turn in progress",
-        _ if host.transition_rejected => "Transition rejected",
+        _ if host.transition_rejected => "Request rejected",
         _ => "Ready for prompt",
     };
-    let settings_note = if let Some(model) = host.reported_reroute {
-        format!(" · Host rerouted to {model}")
-    } else {
-        " · Backend settings unverified".into()
+    let settings_note = match (host.applies_at, &host.observed_model) {
+        (Boundary::NextTurn, Some(model)) => format!(" · Host rerouted to {model}"),
+        (Boundary::NextTurn, None) => " · Backend settings unverified".into(),
+        (Boundary::NextModelCall, Some(model)) => format!(" · Served by {model}"),
+        (Boundary::NextModelCall, None) => " · Applies at next model call".into(),
     };
     frame.lines.push(Line::new(
         Tone::Quiet,
         format!("{state}{}", clean(&settings_note).replace('\n', " ")),
     ));
     let mut footer = Vec::new();
-    if !agent.notice.is_empty() {
-        footer.extend(wrap(&agent.notice, width).into_iter().take(3).map(|row| {
-            Line::new(
-                if agent.rejected {
-                    Tone::Warning
-                } else {
-                    Tone::Accent
-                },
-                row,
-            )
-        }));
+    if !agent.ui().notice.is_empty() {
+        footer.extend(
+            wrap(&agent.ui().notice, width)
+                .into_iter()
+                .take(3)
+                .map(|row| {
+                    Line::new(
+                        if agent.ui().rejected {
+                            Tone::Warning
+                        } else {
+                            Tone::Accent
+                        },
+                        row,
+                    )
+                }),
+        );
     }
-    if let Some(request) = &agent.resource_request {
+    if let Some(request) = &agent.ui().resource_request {
         let text = format!(
             "{} REQUEST  {} · {}",
             if request.urgent { "URGENT" } else { "POWER" },
@@ -563,7 +573,7 @@ fn response(
     let keep_footer = (height - 2).min(footer.len());
     let output_rows = height - 2 - keep_footer;
     if output_rows > 0 {
-        let rows = wrap(&agent.output, width);
+        let rows = wrap(&agent.ui().output, width);
         let scroll = view.scroll.min(rows.len().saturating_sub(output_rows));
         let end = rows.len().saturating_sub(scroll);
         let start = end.saturating_sub(output_rows);
@@ -587,7 +597,7 @@ fn approval(
     width: usize,
     height: usize,
 ) {
-    let Some(approval) = agent.approvals.front() else {
+    let Some(approval) = agent.ui().approvals.front() else {
         return;
     };
     let resource = deck.snapshot();
@@ -601,7 +611,7 @@ fn approval(
         }
         Condition::Exhausted => (Tone::Warning, "EXHAUSTED".into()),
     };
-    let mut title = Line::new(Tone::Accent, "CODEX APPROVAL");
+    let mut title = Line::new(Tone::Accent, format!("{} APPROVAL", agent.name()));
     title.add(tone, format!("  ·  {status}"));
     frame.lines.push(title);
     let rows = wrap(&approval.description, width);
@@ -622,10 +632,11 @@ fn approval(
             .lines
             .push(Line::new(Tone::Quiet, "PgDn/PgUp Review   N Decline"));
     }
-    if !agent.notice.is_empty() {
-        frame
-            .lines
-            .push(Line::new(Tone::Quiet, wrap(&agent.notice, width).remove(0)));
+    if !agent.ui().notice.is_empty() {
+        frame.lines.push(Line::new(
+            Tone::Quiet,
+            wrap(&agent.ui().notice, width).remove(0),
+        ));
     }
 }
 
@@ -662,18 +673,14 @@ fn layout(
         };
         frame.lines.push(Line::new(tone, status));
     } else {
-        header(
-            &mut frame,
-            if agent.is_some() {
-                "LIVE · CODEX"
-            } else {
-                "SIMULATION"
-            },
-            width,
+        let mode = agent.map_or_else(
+            || "SIMULATION".to_owned(),
+            |agent| format!("LIVE · {}", agent.name()),
         );
+        header(&mut frame, &mode, width);
         let room = height - 3;
         let side_by_side = agent.is_some() && width >= 86;
-        if let Some(agent) = agent.filter(|agent| !agent.approvals.is_empty()) {
+        if let Some(agent) = agent.filter(|agent| !agent.ui().approvals.is_empty()) {
             approval(&mut frame, agent, deck, view, width, room);
         } else if let Some(agent) =
             agent.filter(|_| view.response_view || (view.composing && !side_by_side))
@@ -771,13 +778,13 @@ impl Recording {
             Condition::Exhausted => "exhausted",
         };
         let state = json!({
-            "mode": if agent.is_some() { "codex" } else { "simulation" },
+            "mode": agent.map_or("simulation", |agent| agent.state(deck).host),
             "target":snapshot.target, "phase":phase, "strokes":view.strokes,
             "promotion_strokes":snapshot.promotion_strokes,
-            "codex":agent.map(|agent| json!({
-                "state":agent.state(deck), "turn_result":agent.turn_result,
-                "usage_last":agent.usage_total, "resource_request_count":agent.resource_requests,
-                "status_read_count":agent.status_reads,
+            "agent":agent.map(|agent| json!({
+                "state":agent.state(deck), "turn_result":agent.ui().turn_result,
+                "usage_last":agent.ui().usage_total, "resource_request_count":agent.ui().resource_requests,
+                "status_read_count":agent.ui().status_reads,
             }))
         });
         if end || state != self.last {
@@ -799,7 +806,7 @@ impl Recording {
 
 pub fn run(
     mut deck: Deck,
-    mut agent: Option<Live>,
+    mut agent: Option<Box<Live>>,
     options: Options,
     log: Option<File>,
     signals: &mut Signals,
@@ -830,11 +837,15 @@ pub fn run(
         }
         if let Some(agent) = &mut agent {
             agent.poll(&deck)?;
-            if let Some(draft) = agent.restored_prompt.take() {
+            if let Some(draft) = agent.ui_mut().restored_prompt.take() {
                 view.draft = draft;
                 view.composing = true;
             }
-            let id = agent.approvals.front().map(|approval| approval.id.clone());
+            let id = agent
+                .ui()
+                .approvals
+                .front()
+                .map(|approval| approval.id.clone());
             if id != approval_id {
                 view.approval_scroll = 0;
                 approval_id = id;
@@ -856,18 +867,18 @@ pub fn run(
             last_model.clone_from(next);
         }
         if let Some(recording) = &mut recording {
-            recording.write(&deck, agent.as_ref(), &view, false)?;
+            recording.write(&deck, agent.as_deref(), &view, false)?;
         }
         let animate = !options.reduced_motion
             && view
                 .last_stroke
                 .is_some_and(|stroke| stroke.elapsed() < Duration::from_millis(165));
-        let frame = layout(&deck, agent.as_ref(), &view, size, animate);
+        let frame = layout(&deck, agent.as_deref(), &view, size, animate);
         screen.draw(size, frame.lines)?;
         controls = frame.controls;
         let interval = if animate {
             40
-        } else if agent.as_ref().is_some_and(|agent| !agent.ready()) {
+        } else if agent.as_deref().is_some_and(|agent| !agent.ready()) {
             55
         } else {
             125
@@ -877,7 +888,7 @@ pub fn run(
         }
     };
     if let Some(recording) = &mut recording {
-        recording.write(&deck, agent.as_ref(), &view, true)?;
+        recording.write(&deck, agent.as_deref(), &view, true)?;
     }
     drop(screen);
     Ok(code)
@@ -887,7 +898,7 @@ fn dispatch(
     input: Event,
     deck: &mut Deck,
     pump: &Pump,
-    agent: &mut Option<Live>,
+    agent: &mut Option<Box<Live>>,
     view: &mut View,
     controls: &Controls,
 ) -> Result<Option<i32>> {
@@ -902,7 +913,11 @@ fn dispatch(
         return Ok(None);
     }
     if let Event::Paste(text) = input {
-        if view.composing && agent.as_ref().is_some_and(|live| live.approvals.is_empty()) {
+        if view.composing
+            && agent
+                .as_deref()
+                .is_some_and(|live| live.ui().approvals.is_empty())
+        {
             let text = clean(&text.replace("\r\n", "\n").replace('\r', "\n"));
             let mut end = (32_768 - view.draft.len()).min(text.len());
             while !text.is_char_boundary(end) {
@@ -922,12 +937,16 @@ fn dispatch(
         return Ok(Some(130));
     }
     if key.code == KeyCode::F(2) {
-        stroke(deck, pump, view);
+        key_stroke(deck, pump, view);
         return Ok(None);
     }
-    if let Some(live) = agent.as_mut().filter(|live| !live.approvals.is_empty()) {
+    if let Some(live) = agent
+        .as_deref_mut()
+        .filter(|live| !live.ui().approvals.is_empty())
+    {
         let visible = controls.approval.as_ref().filter(|(id, _)| {
-            live.approvals
+            live.ui()
+                .approvals
                 .front()
                 .is_some_and(|approval| approval.id == *id)
         });
@@ -939,7 +958,7 @@ fn dispatch(
             KeyCode::Esc => live.interrupt()?,
             KeyCode::PageUp => view.approval_scroll = view.approval_scroll.saturating_sub(1),
             KeyCode::PageDown => view.approval_scroll = view.approval_scroll.saturating_add(1),
-            KeyCode::Char(' ') => stroke(deck, pump, view),
+            KeyCode::Char(' ') => key_stroke(deck, pump, view),
             _ => {}
         }
         return Ok(None);
@@ -975,12 +994,14 @@ fn dispatch(
         return Ok(None);
     }
     match key.code {
-        KeyCode::Char(' ') => stroke(deck, pump, view),
+        KeyCode::Char(' ') => key_stroke(deck, pump, view),
         KeyCode::Char('q') => return Ok(Some(0)),
         KeyCode::Esc if agent.is_none() => return Ok(Some(0)),
-        KeyCode::Esc => agent.as_mut().expect("live session").interrupt()?,
+        KeyCode::Esc => agent.as_deref_mut().expect("live session").interrupt()?,
         KeyCode::Tab if agent.is_some() => view.response_view = !view.response_view,
-        KeyCode::Enter if agent.as_ref().is_some_and(Live::ready) => view.composing = true,
+        KeyCode::Enter if agent.as_deref().is_some_and(|live| live.ready()) => {
+            view.composing = true
+        }
         KeyCode::PageUp => view.scroll = view.scroll.saturating_add(5),
         KeyCode::PageDown => view.scroll = view.scroll.saturating_sub(5),
         KeyCode::End => view.scroll = 0,
@@ -989,8 +1010,42 @@ fn dispatch(
     Ok(None)
 }
 
+/// Terminal autorepeat sends presses about 25–50 ms apart, faster than a
+/// person taps. A held key therefore supplies one stroke.
+const REPEAT_WINDOW: Duration = Duration::from_millis(70);
+
+fn is_repeat(last: Option<Instant>, now: Instant) -> bool {
+    last.is_some_and(|last| now.saturating_duration_since(last) < REPEAT_WINDOW)
+}
+
+fn key_stroke(deck: &mut Deck, pump: &Pump, view: &mut View) {
+    let now = Instant::now();
+    let repeat = is_repeat(view.last_key, now);
+    view.last_key = Some(now);
+    if !repeat {
+        stroke(deck, pump, view);
+    }
+}
+
 fn stroke(deck: &mut Deck, pump: &Pump, view: &mut View) {
     pump.stroke(deck);
     view.last_stroke = Some(Instant::now());
     view.strokes += 1;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn autorepeat_is_one_stroke_and_taps_count() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert!(!is_repeat(None, at(0)));
+        // A hold: every press arrives inside the window of the previous one.
+        assert!(is_repeat(Some(at(0)), at(33)));
+        assert!(is_repeat(Some(at(500)), at(533)));
+        // Deliberate taps at up to about 14 per second each count.
+        assert!(!is_repeat(Some(at(0)), at(75)));
+    }
 }

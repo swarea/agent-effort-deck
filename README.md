@@ -21,6 +21,30 @@ critical state quickly, try `aed demo --initial 10 --cycle 15 --grace 5`.
 The gauge adapts to a narrow or short pane. Use `--reduced-motion`,
 `--no-mouse`, or `NO_COLOR=1` for terminal preferences.
 
+## Run with Claude Code
+
+```sh
+aed models claude
+aed run claude
+aed run claude --tiers sonnet,haiku --events ./aed-experiment.jsonl
+```
+
+The default tiers are `opus,sonnet,haiku`, each with the effort levels
+Claude Code reports for it. AED starts the installed `claude` CLI in
+headless stream-json mode with your existing sign-in and settings. The
+session runs in the current directory and is not saved for resume.
+This path was exercised with Claude Code 2.1.333 on WSL2.
+
+Claude Code applies a new target from the agent's **next model call**,
+including inside a running turn. When the deck downgrades during a long
+tool-using turn, the following response comes from the lower tier. The
+session readout shows the configuration Claude Code confirmed and the
+model that served the latest response. AED refuses model switches it did
+not issue, keeps `/model`, `/effort`, `/fast` and similar commands out of
+the composer, removes the delegation tools, and re-reads the host settings
+after each turn so drift is reported and restored. Tool approvals appear
+in AED; press **Y** to allow once or **N** to decline.
+
 ## Run with Codex
 
 ```sh
@@ -34,17 +58,17 @@ for your experiment. Without `--tiers`, AED uses the host's default model
 as a single tier. AED uses the installed Codex CLI and its existing sign-in.
 The managed path was exercised with Codex CLI 0.172.0 on WSL2.
 
-Press **Enter** to compose and **Enter** again to send. Use **Tab** for the
+In both hosts, press **Enter** to compose and **Enter** again to send. Use **Tab** for the
 response view, **PgUp/PgDn** to read back, and **F2** to pump while typing.
 **Esc** leaves the composer or interrupts an active turn. **Ctrl+C** closes
 the session. The agent can read the gauge and send a power request. Charge
 comes from the operator.
 
-The gauge shows the target. The session readout shows the confirmed host
-configuration and the settings selected for the current or last turn. AED
-applies changes at the next submitted turn and leaves a running turn in
-place. The host can report a model reroute. Backend execution details are
-otherwise unverified.
+The gauge shows the target. With Codex, the session readout shows the
+confirmed host configuration and the settings selected for the current or
+last turn. AED applies Codex changes at the next submitted turn and leaves
+a running turn in place. Codex can report a model reroute. Backend
+execution details are otherwise unverified.
 
 ## Operating rules
 
@@ -59,16 +83,18 @@ otherwise unverified.
 - After a downgrade, three strokes that reach full charge while in the
   top 5% promote one tier. Dropping below 95% clears the promotion count.
   Use `aed --help` to tune the timing and stroke size.
+- A held key supplies one stroke. Terminal autorepeat arrives faster than
+  a person taps, so pumping takes distinct presses or clicks.
 
-AED owns an isolated App Server connection and a fresh, in-memory thread.
+For Codex, AED owns an isolated App Server connection and a fresh, in-memory thread.
 It disables and checks Codex's native delegation flags. The first client
 supports ordinary one-time command approvals. Other approval prompts may
 require the native client. Existing Codex sessions and host configuration
 remain available for ordinary use. A process with independent shell or API
 access can start work outside AED's authority.
 
-Use `aed demo --json` for a headless starting snapshot, `aed models --json`
-for the host catalog, or `--events PATH` for a new local JSON Lines file of
+Use `aed demo --json` for a headless starting snapshot, `aed models
+[claude|codex] --json` for a host catalog, or `--events PATH` for a new local JSON Lines file of
 turn and resource transitions. Virtual charge represents the control
 policy. It has no physical or cognitive unit.
 
