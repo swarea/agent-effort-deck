@@ -4,8 +4,10 @@
 
 The first version, not yet released.
 
-- Two instruments. The **pump** supplies charge with each stroke. The
-  **stove** burns logs down over time from a three-log firebox.
+- Three instruments. The **pump** supplies charge with each stroke. The
+  **stove** burns logs down over time from a three-log firebox. The
+  **clockwork** stores winding in a spring and releases it at a steady
+  rate.
 - Each model tier has its own full range and its own effort levels. At
   zero charge a grace period gives the operator time to recover before the
   deck enters the next tier. Charge supplied beyond full promotes back up.

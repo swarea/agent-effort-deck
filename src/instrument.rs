@@ -12,11 +12,18 @@ pub const FIREBOX_PERCENT: f64 = 3.0 * LOG_PERCENT;
 pub const IGNITION_SECONDS: f64 = 3.0;
 /// Burning fuel releases charge with this time constant, as a share of the cycle.
 const BURN_SHARE_OF_CYCLE: f64 = 25.0 / 90.0;
+/// Charge the clockwork's spring can store.
+pub const SPRING_PERCENT: f64 = 120.0;
+/// Charge one turn adds to a slack spring; a tighter spring takes less.
+const TURN_PERCENT: f64 = 8.0;
+/// The governor releases the spring at this share of the working drain rate.
+const GOVERNOR_SHARE: f64 = 0.9;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Pump,
     Stove,
+    Clockwork,
 }
 
 impl Kind {
@@ -24,6 +31,7 @@ impl Kind {
         match name {
             "pump" => Some(Self::Pump),
             "stove" => Some(Self::Stove),
+            "clockwork" => Some(Self::Clockwork),
             _ => None,
         }
     }
@@ -50,6 +58,13 @@ pub enum Instrument {
         /// Charge released by the last advance, per second.
         output_per_second: f64,
     },
+    /// Winding stores charge in a spring; a governor releases it at a
+    /// constant rate.
+    Clockwork {
+        stored_percent: f64,
+        release_per_second: f64,
+        output_per_second: f64,
+    },
 }
 
 impl Instrument {
@@ -64,6 +79,11 @@ impl Instrument {
                 burn_seconds: tuning.cycle_seconds * BURN_SHARE_OF_CYCLE,
                 output_per_second: 0.0,
             },
+            Kind::Clockwork => Self::Clockwork {
+                stored_percent: 0.0,
+                release_per_second: 100.0 / tuning.cycle_seconds * GOVERNOR_SHARE,
+                output_per_second: 0.0,
+            },
         }
     }
 
@@ -71,6 +91,7 @@ impl Instrument {
         match self {
             Self::Pump { .. } => Kind::Pump,
             Self::Stove { .. } => Kind::Stove,
+            Self::Clockwork { .. } => Kind::Clockwork,
         }
     }
 
@@ -78,6 +99,7 @@ impl Instrument {
         match self {
             Self::Pump { .. } => "PUMP",
             Self::Stove { .. } => "STOVE",
+            Self::Clockwork { .. } => "CLOCKWORK",
         }
     }
 
@@ -86,6 +108,7 @@ impl Instrument {
         match self {
             Self::Pump { .. } => "PUMP",
             Self::Stove { .. } => "ADD LOG",
+            Self::Clockwork { .. } => "WIND",
         }
     }
 
@@ -107,11 +130,36 @@ impl Instrument {
                 kindling.push(IGNITION_SECONDS);
                 Response::Accepted
             }
+            Self::Clockwork { stored_percent, .. } => {
+                let slack = 1.0 - *stored_percent / SPRING_PERCENT;
+                if slack < 0.01 {
+                    return Response::Full;
+                }
+                *stored_percent = (*stored_percent + TURN_PERCENT * slack).min(SPRING_PERCENT);
+                Response::Accepted
+            }
         }
     }
 
     /// Advances the instrument in real time and supplies what it released.
     pub fn advance(&mut self, deck: &mut Deck, elapsed: Duration) {
+        if let Self::Clockwork {
+            stored_percent,
+            release_per_second,
+            output_per_second,
+        } = self
+        {
+            let seconds = elapsed.as_secs_f64();
+            let released = stored_percent.min(*release_per_second * seconds);
+            *stored_percent -= released;
+            if seconds > 0.0 {
+                *output_per_second = released / seconds;
+            }
+            if released > 0.0 {
+                deck.supply(released);
+            }
+            return;
+        }
         let Self::Stove {
             fuel_percent,
             kindling,
@@ -159,6 +207,20 @@ impl Instrument {
                 kindling,
                 ..
             } => (fuel_percent + kindling.len() as f64 * LOG_PERCENT) / FIREBOX_PERCENT,
+            Self::Clockwork { stored_percent, .. } => stored_percent / SPRING_PERCENT,
+        }
+    }
+
+    /// Charge the instrument is releasing now, per second.
+    pub fn output_per_second(&self) -> f64 {
+        match self {
+            Self::Pump { .. } => 0.0,
+            Self::Stove {
+                output_per_second, ..
+            }
+            | Self::Clockwork {
+                output_per_second, ..
+            } => *output_per_second,
         }
     }
 }
@@ -190,6 +252,33 @@ mod tests {
         assert!(deck.snapshot().charge_percent > 60.0);
         assert!(stove.load() < 0.5);
         assert_eq!(stove.actuate(&mut deck), Response::Accepted);
+    }
+
+    #[test]
+    fn winding_gets_harder_and_the_spring_runs_down_evenly() {
+        let tuning = Tuning::default();
+        let mut clock = Instrument::new(Kind::Clockwork, tuning);
+        let mut deck = deck();
+        clock.actuate(&mut deck);
+        let first = clock.load();
+        for _ in 0..20 {
+            clock.actuate(&mut deck);
+        }
+        let before = clock.load();
+        clock.actuate(&mut deck);
+        assert!(
+            clock.load() - before < first,
+            "a tight spring takes less per turn"
+        );
+        // The release is flat: equal spans release equal charge.
+        let start = deck.snapshot().charge_percent;
+        clock.advance(&mut deck, Duration::from_secs(10));
+        let one = deck.snapshot().charge_percent - start;
+        clock.advance(&mut deck, Duration::from_secs(10));
+        let two = deck.snapshot().charge_percent - start - one;
+        assert!((one - two).abs() < 1e-9 && one > 0.0);
+        while clock.actuate(&mut deck) == Response::Accepted {}
+        assert!(clock.load() > 0.99);
     }
 
     #[test]

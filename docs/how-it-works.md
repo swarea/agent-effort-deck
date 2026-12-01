@@ -36,7 +36,14 @@ points promote one tier.
 over time. The pump adds its stroke at once. The stove queues a log, which
 catches after three seconds and then releases its fuel exponentially with a
 time constant of 25/90 of the cycle; the firebox refuses a fourth log.
-Burning is computed exactly, so tick size does not change the result.
+Burning is computed exactly, so tick size does not change the result. The
+clockwork stores up to 120 points in a spring; a turn adds 8 points times
+the spring's remaining slack, and a governor releases it at 90% of the
+working drain rate until it runs down.
+
+While the deck is critical or exhausted, supplied charge accumulates and
+ends the state only once it reaches 5%. A slow source running below the
+drain rate cannot hold the deck at zero indefinitely.
 
 **Deck time** runs at the working rate while the agent works, and at the
 idle rate (25% by default) while it waits for a prompt or an approval. A

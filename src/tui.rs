@@ -327,13 +327,7 @@ struct Gauge<'a> {
 impl Gauge<'_> {
     /// The instrument supplies charge faster than the deck drains it.
     fn net_gain(&self, deck: &Deck) -> bool {
-        let Instrument::Stove {
-            output_per_second, ..
-        } = self.instrument
-        else {
-            return false;
-        };
-        *output_per_second > 100.0 / deck.tuning().cycle_seconds * self.drain
+        self.instrument.output_per_second() > 100.0 / deck.tuning().cycle_seconds * self.drain
     }
 }
 
@@ -376,6 +370,26 @@ fn header(frame: &mut Frame, mode: &str, width: usize) {
     );
     frame.lines.push(title);
     frame.lines.push(Line::new(Tone::Quiet, "─".repeat(width)));
+}
+
+fn spring(instrument: &Instrument) -> Option<Line> {
+    let Instrument::Clockwork {
+        stored_percent,
+        output_per_second,
+        ..
+    } = instrument
+    else {
+        return None;
+    };
+    let cells = 8;
+    let wound = (instrument.load() * cells as f64).round() as usize;
+    let mut line = Line::new(Tone::Quiet, "SPRING  [");
+    line.add(Tone::Accent, "■".repeat(wound));
+    line.add(Tone::Quiet, format!("{}]", "·".repeat(cells - wound)));
+    if *stored_percent > 0.0 && *output_per_second > 0.005 {
+        line.add(Tone::Accent, format!("  +{output_per_second:.1}%/s"));
+    }
+    Some(line)
 }
 
 fn firebox(instrument: &Instrument) -> Option<Line> {
@@ -441,7 +455,7 @@ fn instrument(
     );
     frame.lines.push(charge);
     let efforts = &deck.tier().efforts;
-    let firebox = firebox(gauge.instrument);
+    let firebox = firebox(gauge.instrument).or_else(|| spring(gauge.instrument));
     let extra = usize::from(firebox.is_some());
     // The gauge needs a row per effort label and a little room to move.
     let gauge_rows = height.saturating_sub(7 + extra);
@@ -511,6 +525,7 @@ fn instrument(
             match gauge.instrument.kind() {
                 Kind::Pump => "EXHAUSTED   Pump to recover",
                 Kind::Stove => "EXHAUSTED   Add a log to recover",
+                Kind::Clockwork => "EXHAUSTED   Wind to recover",
             },
         )),
         Condition::Available => {
@@ -522,11 +537,15 @@ fn instrument(
                 .full_at
                 .is_some_and(|at| at.elapsed() < Duration::from_millis(900));
             let status = if full {
-                "FIREBOX FULL".into()
+                match gauge.instrument.kind() {
+                    Kind::Clockwork => "FULLY WOUND".into(),
+                    _ => "FIREBOX FULL".into(),
+                }
             } else if animate {
                 match gauge.instrument.kind() {
                     Kind::Pump => "CHARGING".into(),
                     Kind::Stove => "LOG IN".into(),
+                    Kind::Clockwork => "WINDING".into(),
                 }
             } else if let Some((_, text)) = transition {
                 text.clone()
@@ -536,7 +555,10 @@ fn instrument(
             {
                 format!("PROMOTION  {:.0}%", progress * 100.0)
             } else if gauge.net_gain(deck) {
-                "BURNING".into()
+                match gauge.instrument.kind() {
+                    Kind::Clockwork => "RUNNING".into(),
+                    _ => "BURNING".into(),
+                }
             } else if gauge.drain < 1.0 {
                 format!("IDLE   {:.0}% DRAIN", gauge.drain * 100.0)
             } else {
@@ -561,6 +583,8 @@ fn instrument(
         (Kind::Pump, false) => format!(" [ SPACE ↑ ]   {action} "),
         (Kind::Stove, true) => format!(" [ SPACE ▼ ]   {action} "),
         (Kind::Stove, false) => format!(" [ SPACE ]   {action} "),
+        (Kind::Clockwork, true) => format!(" [ SPACE ⟲ ]   {action} "),
+        (Kind::Clockwork, false) => format!(" [ SPACE ⟳ ]   {action} "),
     };
     frame.controls.pump = Some((frame.lines.len(), 0, control.width().min(width)));
     frame.lines.push(Line::new(Tone::Charge, control));
@@ -812,6 +836,7 @@ fn layout(
                 match gauge.instrument.kind() {
                     Kind::Pump => "Space Pump".into(),
                     Kind::Stove => "Space Log".into(),
+                    Kind::Clockwork => "Space Wind".into(),
                 },
             ),
         };
@@ -897,6 +922,7 @@ fn layout(
         let verb = match gauge.instrument.kind() {
             Kind::Pump => "pump",
             Kind::Stove => "add a log",
+            Kind::Clockwork => "wind",
         };
         let shortcuts = if agent.is_some() {
             format!("Space {verb}   Tab View   Ctrl+C Quit")

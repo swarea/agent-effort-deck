@@ -32,14 +32,14 @@ aed
 ```
 
 The demo needs no account or agent. Press **Space** or click the control to
-supply charge, and **Q** to quit. `aed demo --instrument stove` opens the
-second instrument. `aed demo --initial 10 --cycle 15 --grace 5` reaches the
+supply charge, and **Q** to quit. `aed demo --instrument stove` and
+`--instrument clockwork` open the other instruments. `aed demo --initial 10 --cycle 15 --grace 5` reaches the
 critical state quickly. `aed --help` lists every option. To remove AED, run
 `cargo uninstall agent-effort-deck`.
 
 ## Instruments
 
-The two instruments differ in how you operate them, not only in how they
+The instruments differ in how you operate them, not only in how they
 look.
 
 - **Pump.** Each stroke supplies six points at once. Keeping a working
@@ -51,6 +51,12 @@ look.
   that you plan ahead.
 
 ![The stove in the demo: one log catches, two more follow, a fourth is refused, and the fire outpaces the drain.](docs/stove.gif)
+
+- **Clockwork.** Each turn of the key winds the spring, and a tighter
+  spring takes less per turn. A governor lets it out at a steady 90% of
+  the working drain rate, so a wound clockwork slows the decline rather
+  than refilling the gauge. A burst of winding about once a minute keeps
+  it running; recovering from zero takes winding while it runs.
 
 ## Govern a real agent
 

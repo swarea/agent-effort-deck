@@ -27,8 +27,10 @@ Usage
   aed sessions [--json]            List resumable managed sessions
 
 Options
-  --instrument pump|stove  Pump strokes charge at once; stove logs burn
-                          down over time (default: pump)
+  --instrument pump|stove|clockwork
+                          Pump strokes charge at once, stove logs burn down
+                          over time, a wound clockwork releases at a steady
+                          rate (default: pump)
   --tiers MODEL,MODEL,...  Host model tiers, in descending order
                           (Claude Code default: opus,sonnet,haiku;
                            Codex default: the host default model only)
@@ -125,7 +127,7 @@ fn parse_options(args: &[String], live: bool) -> Result<Options> {
             "--instrument" => {
                 options.instrument = Some(
                     instrument::Kind::parse(value()?)
-                        .context("--instrument must be pump or stove")?,
+                        .context("--instrument must be pump, stove or clockwork")?,
                 );
             }
             "--tiers" if live => {
