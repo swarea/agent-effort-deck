@@ -1,0 +1,144 @@
+# How AED works
+
+AED is one process. It runs the instrument in your terminal and owns the
+agent's CLI as a child process, speaking that CLI's own protocol over
+private pipes.
+
+```text
+ operator
+    │ Space, click, prompts, approvals
+    ▼
+┌──────────────────────────── aed ─────────────────────────────┐
+│                                                               │
+│  instrument ──charge──▶ deck ──target──▶ host adapter         │
+│  pump │ stove           tiers, effort,    claude.rs │ codex.rs│
+│                         grace, promotion        │             │
+│        ▲                       ▲                │             │
+│        │ events log            │ aed_status     │             │
+│        │ session record        │ requests       │             │
+└────────┼───────────────────────┼────────────────┼─────────────┘
+         │                       │                │ stdio protocol
+         ▼                       │                ▼
+  ~/.local/state/aed     agent tools        claude -p  │  codex app-server
+                         (in the session)   your sign-in, settings, tools
+```
+
+**The deck** (`src/engine.rs`) is deterministic. It takes elapsed time and
+charge, never wall-clock reads or render frames, so the same inputs give
+the same progression. Each model tier has its own 0–100% range mapped to
+that model's effort levels, with a two-point gap between falling and
+rising thresholds. At zero the deck turns critical for the grace period,
+then enters the next tier at full charge. At the last tier it is
+exhausted. Charge supplied beyond full, in the top 5%, accumulates; 18
+points promote one tier.
+
+**An instrument** (`src/instrument.rs`) turns operator actions into charge
+over time. The pump adds its stroke at once. The stove queues a log, which
+catches after three seconds and then releases its fuel exponentially with a
+time constant of 25/90 of the cycle; the firebox refuses a fourth log.
+Burning is computed exactly, so tick size does not change the result.
+
+**Deck time** runs at the working rate while the agent works, and at the
+idle rate (25% by default) while it waits for a prompt or an approval. A
+grace period runs on the same clock.
+
+**A host adapter** (`src/claude.rs`, `src/codex.rs`) turns the deck's
+target into host settings, confirms what the host applied, and reports
+what it observed. The readout keeps four things apart:
+
+| | Meaning |
+| --- | --- |
+| Target | what the deck calls for now |
+| Requested | what AED last asked the host for |
+| Configured | what the host confirmed it applied |
+| Observed | the model the host reported serving a response |
+
+A target that differs from the configured settings is shown as pending.
+Nothing changes an inference request already in progress.
+
+## Claude Code
+
+AED starts `claude -p` with stream-json input and output, a new session ID
+or `--resume`, and the user's own settings, hooks, permission rules and
+MCP servers. It is the only client on that control channel.
+
+- **Applying a target.** One `apply_flag_settings` request carries model
+  and effort, so no model call can start between them. AED then reads
+  `get_settings` and treats its `applied` values as the confirmed
+  configuration; the host was seen to accept an invalid effort without an
+  error. Claude Code uses the new settings from the agent's next model
+  call, also inside a running turn.
+- **Refusing other switches.** A `PreModelSwitch` hook asks AED before any
+  model switch. AED allows one only when the source is its own request for
+  that model. A failed callback blocks the switch. `/model`, `/effort`,
+  `/fast`, `/config`, `/ultracode` and `/advisor` are refused in the
+  composer. Effort has no switch hook, so AED re-reads the settings after
+  every turn and restores the target if they drifted.
+- **Delegation.** `--disallowedTools Agent,Task,Workflow` removes the tools
+  that run work under other settings, and AED closes the session if a turn
+  still lists one. AED sets ultracode off with every effort change.
+- **Agent awareness.** An in-process MCP server offers `aed_status` and
+  `aed_request_resources`, pre-approved. After a tool call, a `PostToolUse`
+  hook adds one short note to the agent's context when its tier changed or
+  a critical period began since it was last told. Ticks add nothing.
+- **Approvals.** Other tools ask through `can_use_tool`; AED shows the
+  request and answers allow-once or decline.
+- **Observation.** Each response carries the model that served it. AED
+  flags a served model that differs from the confirmed one after the first
+  response following a change. Effort has no per-response attestation.
+
+## Codex
+
+AED starts `codex app-server` over stdio with `multi_agent` and
+`multi_agent_v2` disabled, confirms both are off for the thread, and is its
+only client. The thread runs with workspace-write and on-request approvals
+reviewed by the user.
+
+- **Applying a target.** Before a turn whose settings differ, AED sends
+  `thread/settings/update` and waits for the host's settings notification.
+  A running turn keeps its settings; changes apply from the next turn.
+- **Delegation.** The advertised `ultra` effort, which Codex associates
+  with proactive delegation, is excluded from the deck.
+- **Agent awareness.** `aed_status` and `aed_request_resources` are dynamic
+  tools stored with the thread.
+- **Approvals.** One-time command approvals are supported; file-change and
+  other approval kinds can be declined.
+- **Observation.** Codex reports confirmed settings and model reroutes.
+
+## Continuity
+
+Both hosts keep the conversation in their own session storage. After a
+session's first turn, AED records its native ID, working directory, tiers,
+timing, instrument and exact deck position in
+`$XDG_STATE_HOME/aed/sessions/<host>-<id>.json`, updated as it changes.
+`--resume` restores that deck and refuses new tiers or timing, so resuming
+never refills it. Deck time does not pass while AED is closed. A critical
+state resumes with the seconds it had left.
+
+## The boundary
+
+AED governs the session it starts, through the host's supported
+interfaces. It does not govern:
+
+- other processes the agent starts with its shell, including another agent
+  CLI using the same credentials;
+- the same session opened with the native CLI, which runs ungoverned;
+- MCP servers and hooks from the user's own configuration, which keep
+  their own behaviour;
+- what the provider executes for a configured effort.
+
+AED is not a sandbox and does not try to be one.
+
+## Timing and switching cost
+
+At the defaults, keeping a working agent charged takes about one pump
+stroke every 5.4 seconds or one log every 30 seconds.
+
+A model switch can cost prompt-cache writes on the next call. Claude
+Code's `PreModelSwitch` input estimates that cost for a full re-cache. In
+practice each model's cache stayed warm for the session through its
+lifetime (one hour reported), so switching back after a short excursion
+cost only the context added since that model's last call. A natural
+downgrade needs a full drain and grace, at least 100 seconds of working
+time apart; a quick return after a downgrade takes operator surplus. AED
+therefore has no switching cooldown. Effort changes kept the cache.

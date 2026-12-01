@@ -932,16 +932,15 @@ impl Recording {
             }))
         });
         if end || state != self.last {
-            serde_json::to_writer(
-                &mut self.file,
-                &json!({
-                    "event":if end { "session_end" } else if self.last.is_null() { "session_start" } else { "state_changed" },
-                    "elapsed_ms":self.start.elapsed().as_millis(),
-                    "energy_percent":snapshot.energy_percent,
-                    "state":state
-                }),
-            )?;
-            self.file.write_all(b"\n")?;
+            // One write per line, so a reader tailing the log never sees half a line.
+            let mut line = serde_json::to_vec(&json!({
+                "event":if end { "session_end" } else if self.last.is_null() { "session_start" } else { "state_changed" },
+                "elapsed_ms":self.start.elapsed().as_millis(),
+                "energy_percent":snapshot.energy_percent,
+                "state":state
+            }))?;
+            line.push(b'\n');
+            self.file.write_all(&line)?;
             self.last = state;
         }
         Ok(())

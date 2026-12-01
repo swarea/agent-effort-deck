@@ -1,0 +1,25 @@
+# Changelog
+
+## Unreleased
+
+The first version, not yet released.
+
+- Two instruments. The **pump** supplies charge with each stroke. The
+  **stove** burns logs down over time from a three-log firebox.
+- Each model tier has its own full range and its own effort levels. At
+  zero charge a grace period gives the operator time to recover before the
+  deck enters the next tier. Charge supplied beyond full promotes back up.
+- While the agent waits on the operator, the deck drains at a quarter of
+  the working rate (`--idle-drain`).
+- `aed run claude` governs a Claude Code session from the agent's next
+  model call, including inside a running turn. `aed run codex` governs a
+  Codex thread from its next turn.
+- Sessions continue with their exact deck: `aed run claude --resume`,
+  `aed run codex --resume`, `aed sessions`.
+- The agent can read the deck and ask the operator for resources. A
+  request never adds charge. Claude Code tells the agent when its tier
+  changes or a critical period begins.
+- AED refuses model switches it did not issue, keeps capability commands
+  out of the prompt, and removes the agent's delegation tools.
+- `aed demo` runs without credentials. `--events PATH` writes a local log
+  of deck and host transitions without prompts or replies.

@@ -1,113 +1,121 @@
+<!-- The organization mark goes here once docs/assets/mark.png is added:
+<p align="center"><img src="docs/assets/mark.png" width="96" height="96" alt=""></p>
+-->
+
 # Agent Effort Deck
 
-A terminal instrument for governing AI agent models and reasoning effort.
-Work the instrument to sustain a real agent's capabilities. Leave it alone
-and the deck moves down through effort levels, then through the model
-tiers you choose.
+**An interactive terminal instrument for governing AI agent models and
+reasoning effort.**
 
-![AED terminal recording. The operator pumps, recovers from critical charge, then downgrades and promotes.](docs/pump.gif)
+A coding agent works on a real task while you keep it charged. Work the
+instrument and it keeps its strongest model and effort. Leave it alone and
+the deck lowers its effort, then moves it to a smaller model. Your
+interaction changes what the agent actually runs on.
+
+![AED in a terminal: the operator pumps, recovers from critical charge, then downgrades and promotes.](docs/pump.gif)
+
+> **Status: unreleased (0.1.0).** There is no release or package yet; build
+> from a checkout. Verified on Linux and WSL2 with Claude Code 2.1.330–2.1.333
+> and Codex CLI 0.172.0. Not verified on macOS or native Windows terminals.
+> [Compatibility](docs/compatibility.md) separates what is tested, what was
+> observed with real agents, and what the hosts do not let AED observe.
 
 ## Try it
 
-Install from this checkout with Rust 1.88 or later.
+Building needs Rust 1.88 or later.
 
 ```sh
+git clone https://github.com/swarea/agent-effort-deck
+cd agent-effort-deck
 cargo install --locked --path .
 aed
-aed demo --instrument stove
 ```
 
-Press **Space** or click the control. Press **Q** to quit. The demo uses
-sample Opus, Sonnet and Haiku tiers and needs no agent credentials. To see
-the critical state quickly, try `aed demo --initial 10 --cycle 15 --grace 5`.
-The gauge adapts to narrow or short panes. Use `--reduced-motion`,
-`--no-mouse`, or `NO_COLOR=1` for terminal preferences.
+The demo needs no account or agent. Press **Space** or click the control to
+supply charge, and **Q** to quit. `aed demo --instrument stove` opens the
+second instrument. `aed demo --initial 10 --cycle 15 --grace 5` reaches the
+critical state quickly. `aed --help` lists every option. To remove AED, run
+`cargo uninstall agent-effort-deck`.
 
 ## Instruments
 
-- **Pump.** Each stroke supplies six points at once. Sustaining a model
-  takes about one stroke every five seconds while the agent works: short,
-  attentive operation.
-- **Stove.** Each log holds 35 points, catches after three seconds and
-  burns down over time, strongest at first. The firebox holds three logs.
-  Sustaining a model takes about a log every half minute: longer, more
-  relaxed operation, planned ahead.
+The two instruments differ in how you operate them, not only in how they
+look.
 
-## Run with Claude Code
+- **Pump.** Each stroke supplies six points at once. Keeping a working
+  agent charged takes about a stroke every five seconds: short, attentive
+  operation.
+- **Stove.** A log holds 35 points, catches after three seconds and burns
+  down, strongest at first. The firebox holds three logs. A log about
+  every half minute keeps an agent charged: longer, more relaxed operation
+  that you plan ahead.
+
+## Govern a real agent
+
+AED starts the agent's own CLI with your existing sign-in and settings, and
+becomes the only client allowed to change its model and effort.
 
 ```sh
-aed models claude
-aed run claude
+aed run claude                         # opus, sonnet, haiku
 aed run claude --tiers sonnet,haiku --instrument stove
-aed sessions
-aed run claude --resume
+aed run codex --tiers gpt-6.2-sol,gpt-6-luna
+aed sessions                           # resumable managed sessions
+aed run claude --resume                # the latest one in this directory
 ```
 
-The default tiers are `opus,sonnet,haiku`, each with the effort levels
-Claude Code reports for it. AED starts the installed `claude` CLI in
-headless stream-json mode with your existing sign-in, settings, hooks and
-permission rules. Verified with Claude Code 2.1.330–2.1.333 on WSL2.
+Press **Enter** to write a prompt and **Enter** to send it. **Tab** shows
+the response, **F2** works the instrument while you type, **Y** or **N**
+answers a tool approval, **Esc** interrupts, and **Ctrl+C** closes the
+session.
 
-Claude Code applies a new target from the agent's **next model call**,
-including inside a running turn. Model and effort change together in one
-host request and AED confirms them with the host. The session readout
-shows the confirmed configuration and the model that served the latest
-response, and warns if they differ. AED refuses model switches it did not
-issue, keeps `/model`, `/effort`, `/fast` and similar commands out of the
-composer, removes the delegation tools, and re-reads the host settings
-after each turn so drift is reported and restored. Tool approvals appear in
-AED; press **Y** to allow once or **N** to decline.
+| | Claude Code | Codex |
+| --- | --- | --- |
+| A new target applies from | the next model call, also inside a running turn | the next turn |
+| AED confirms it through | the host's applied settings | the host's settings notification |
+| Each response reports the model that served it | yes | only when the host reroutes |
+| Effort as executed by the backend | not observable | not observable |
+| Model switches from other sources | refused | not offered to the agent |
+| Resume with the same deck | yes | yes |
 
-Each session is saved natively. AED records its working directory, tiers,
-timing and the exact deck position, so `aed run claude --resume [ID]`
-continues the same conversation under the same deck. Resuming never
-refills the deck, and a resumed session keeps its tiers and timing. Opening
-the session with plain `claude --resume` runs it without AED's governance.
+`aed models claude` and `aed models codex` list the models and effort levels
+your installation offers.
 
-## Run with Codex
+## How the deck behaves
+
+- Each model has its own full range and its own effort levels. Entering a
+  model starts it at full charge.
+- A full range drains in 90 seconds while the agent works and at a quarter
+  of that rate while it waits on you (`--cycle`, `--idle-drain`).
+- At zero you have ten seconds to recover (`--grace`). Then the deck enters
+  the next model. At the last one, new turns wait until you recharge.
+- Charge supplied beyond full promotes the agent back up a tier: three pump
+  strokes, or a well-fed stove.
+- The agent can read the deck and ask you for resources. A request shows on
+  the instrument and never adds charge. Claude Code also tells the agent
+  when its tier changes or a critical period begins.
+
+## What AED controls
+
+AED governs the session it starts. It refuses model switches it did not
+issue, keeps `/model`, `/effort` and similar commands out of the prompt,
+removes the agent's delegation tools, and answers tool approvals. It is not
+a sandbox: the agent's shell can still start other processes with your
+credentials, and a session opened with the native CLI instead of AED runs
+ungoverned. [How it works](docs/how-it-works.md) describes the boundary.
+
+`--events PATH` writes a local log of deck and host transitions with
+per-call token counts, without prompts or replies. Session records live in
+`$XDG_STATE_HOME/aed/sessions` (by default `~/.local/state/aed/sessions`).
+
+## Develop and package
 
 ```sh
-aed models
-aed run codex --tiers gpt-6.2-sol,gpt-6-luna
+scripts/check.sh                       # format, lint, unit and terminal tests
+scripts/package.sh --snapshot          # archive, checksum and a smoke test
 ```
 
-Use model IDs from your own catalog, highest first. Without `--tiers`, AED
-uses the host default as a single tier. AED owns a private Codex App Server
-and a fresh in-memory thread, and applies changes at the next submitted
-turn; a running turn keeps its settings. Codex can report a model reroute.
-Verified with Codex CLI 0.172.0 on WSL2. Codex threads are not resumable
-in AED yet.
+`scripts/package.sh` builds from a clean committed tree, includes the
+licence texts of every crate used, writes a SHA-256 file, and runs the
+unpacked binary outside the checkout. It publishes nothing.
 
-## Operating the deck
-
-In both hosts, press **Enter** to compose and **Enter** again to send.
-**Tab** switches to the response view, **PgUp/PgDn** read back, and **F2**
-works the instrument while typing. **Esc** leaves the composer or
-interrupts a turn. **Ctrl+C** closes the session.
-
-- Each model starts with its own full range. Charge maps to that model's
-  effort list with a small gap between falling and rising thresholds.
-- A full range drains in 90 seconds while the agent works. While it waits
-  on you, for a prompt or an approval, the deck runs at a quarter of that
-  rate (`--idle-drain`, 0–100).
-- At zero charge you have ten seconds to recover. Then the deck enters the
-  next model at full charge. At the last tier, new turns wait until you
-  recharge; a running turn can finish.
-- After a downgrade, 18 points supplied beyond full, while in the top 5%,
-  promote one tier: three pump strokes, or a well-fed stove.
-- The agent can read the deck with `aed_status` and file a request with
-  `aed_request_resources`. A request shows its age on the instrument and
-  is marked met when the deck rises above where it stood. It never adds
-  charge.
-- In terminals with the kitty keyboard protocol a held key is one stroke.
-  Elsewhere AED ignores presses within 70 ms of the previous one, so a
-  hold gives at most two strokes: the press and the first repeat.
-
-Use `aed demo --json` for a headless snapshot, `aed models [claude|codex]
---json` for a host catalog, or `--events PATH` for a local JSON Lines log
-of deck and host transitions, with per-call token counts. Logs contain no
-prompts or replies. Virtual charge represents the control policy. It has no
-physical or cognitive unit. A process with independent shell or API access
-can start work outside AED's authority.
-
-[Integration notes and evidence](docs/engineering.md) · [MIT license](LICENSE)
+[MIT license](LICENSE) · [Changelog](CHANGELOG.md)

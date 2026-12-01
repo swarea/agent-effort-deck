@@ -1,0 +1,126 @@
+# Compatibility and evidence
+
+Each claim below carries the strongest evidence it has reached.
+
+| Level | Meaning |
+| --- | --- |
+| **Tested** | Deterministic unit tests, or a terminal test that drives AED in a pseudo-terminal against a fixture playing the host's protocol. No model runs. `scripts/check.sh` runs them all. |
+| **Observed** | Seen in a live run with the real host CLI and a real model, recorded below with date and versions. One run shows that something happens, not how often or how well. |
+| **Host-reported** | The host confirmed a configuration. That is not proof of what the provider executed. |
+| **Not observable** | The host gives AED no signal for it. |
+| **Not verified** | Neither tested nor observed. |
+
+## Hosts
+
+| Capability | Claude Code | Codex |
+| --- | --- | --- |
+| Catalog with per-model effort levels | Observed | Observed |
+| Model and effort set in one host request | Observed | Observed (`thread/settings/update`) |
+| Target applied from the next model call, inside a turn | Observed | Not offered; next turn, Observed |
+| Configuration confirmed by the host | Host-reported | Host-reported |
+| Model that served each response | Observed | Reroutes only, Tested |
+| Effort executed by the backend | Not observable | Not observable |
+| Conversation kept across a model change | Observed | Observed |
+| Foreign model switch refused | Observed (`/model` denied) | Tested (no switching tool or command) |
+| Delegation tools removed and checked | Tested | Tested, Observed |
+| Effort drift restored after a turn | Tested | Not offered |
+| `aed_status` and `aed_request_resources` | Observed | Observed |
+| Transition note to the agent | Observed (tier change) | Not offered |
+| One-time tool approvals | Observed | Tested |
+| Resume with the same deck | Observed | Tested |
+| Per-call token counts with cache reads and writes | Observed | Tested |
+| Switch cost reported before a switch | Observed | Not offered |
+
+Versions observed: Claude Code 2.1.330 and 2.1.333, Codex CLI 0.172.0. The
+hosts' protocols are not formally versioned for this use, so a later
+release can change them; AED stops with an error when an expected
+confirmation is missing.
+
+## Terminals and platforms
+
+| Environment | Status |
+| --- | --- |
+| Linux x86_64, WSL2 | Observed (interactive), Tested |
+| Herdr panes | Observed: rendering, keyboard pumping in a 45-column pane, kitty keyboard protocol reported |
+| Small panes (40×16 and below) | Tested in a pseudo-terminal capture |
+| Terminals with the kitty keyboard protocol | Tested (repeat and release events) |
+| Terminals without it | Tested (70 ms repeat heuristic) |
+| Static Linux archive (`x86_64-unknown-linux-musl`) | Tested by `scripts/package.sh`: runs outside the checkout with an empty environment |
+| macOS, native Windows | Not verified |
+
+Whether a held key in a particular outer terminal arrives as repeat events
+through Herdr has not been checked by hand.
+
+## Live evidence
+
+All runs used WSL2 on Linux x86_64, an existing subscription sign-in, and
+an empty or scratch working directory.
+
+### 2026-12-01 · Claude Code 2.1.333 · protocol and first managed session
+
+- **Observed.** `initialize` listed every model with its effort levels. A
+  `/model opus` prompt reached `PreModelSwitch` with source `command` and
+  was denied; AED's switches arrived with source `sdk`. A switch sent
+  while a turn ran Bash calls took effect at the next call of that turn.
+  In AED, Sonnet's effort fell from medium to low and the host confirmed
+  it 0.2 s later; grace expired at 14 s, the host confirmed Haiku at 15 s,
+  and the next response in the same turn reported `claude-haiku-5-5`.
+  After the operator recharged, Haiku recalled a marker set before the
+  switch. The agent read `aed_status` once and filed one request; neither
+  changed the charge.
+- **Establishes.** Model and effort follow the deck inside a running turn,
+  with context kept.
+- **Does not establish.** Effort as executed, or any effect on task
+  quality.
+
+### 2026-12-01 · Claude Code 2.1.330 · transition integrity and cache
+
+- **Observed.** One `apply_flag_settings` with model and effort applied
+  both and passed through `PreModelSwitch`. A bare model switch kept the
+  current effort. An invalid effort was accepted with a success reply and
+  changed nothing. Inside one turn, an effort change kept the prompt cache
+  (27,577 read, 61 written); a first switch to another model wrote the
+  context (27,700) and was reported beforehand as 27,695 context tokens.
+  In a later downgrade and quick promotion, Haiku read 23,609 cached and
+  wrote none, and the return to Sonnet wrote 480 tokens against an
+  estimate for a full re-cache.
+- **Establishes.** AED's single request plus confirmation is the right
+  sequence; switching cost depends on whether the target model's cache is
+  warm, and the host's estimate is an upper bound.
+
+### 2026-12-01 · Claude Code 2.1.330 · continuity and awareness
+
+- **Observed.** A session closed and resumed with `aed run claude --resume`
+  kept its native ID and its deck (Sonnet / high, 54.8%) and recalled a
+  marker from before the restart. With the deck nearly empty, the agent
+  received the note "AED: the operator's deck moved from
+  claude-sonnet-5-5 to claude-haiku-5-5 / xhigh" after its first tool call
+  and quoted it.
+
+### 2026-12-01 · Claude Code 2.1.330 · one real task, three operators
+
+A small Python project with a parsing defect, a missing `--since` option
+and a 20-second test, tiers `sonnet,haiku`, default timing. A script
+played the operator and approved tools.
+
+| Operator | Time | Actions | Target capability | Outcome |
+| --- | --- | --- | --- | --- |
+| Pump, recharging below 45% | 122 s | 14 strokes | Sonnet high–max | tests pass, option added |
+| None | 285 s | — | Sonnet, then Haiku mid-task (40% of the time at low) | tests pass, option added |
+| Stove, a log when the firebox ran low | 158 s | 5 logs | Sonnet max 95% of the time | tests pass, option added |
+
+- **Establishes.** Real work continued across a mid-task downgrade, and the
+  two instruments ask for different amounts of operator attention.
+- **Does not establish.** Any quality or speed difference: each condition
+  ran once, and a script is not a person at the keyboard.
+
+### Codex CLI 0.172.0 · managed thread
+
+- **Observed.** The catalog listed ten models. The agent called
+  `aed_status`, asked for more effort and held a marker. At the end of
+  grace the target became `gpt-6-luna / max` while the running turn kept
+  `gpt-6.2-sol / low`; the next submission waited for the host's settings
+  notification, recalled the marker and read a local file. No reroute
+  occurred.
+- **Does not establish.** Backend model and effort execution, cache effects,
+  or resume, which is Tested only.
