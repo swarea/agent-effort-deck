@@ -170,7 +170,8 @@ fn run() -> Result<i32> {
             let host = match args.get(1).map(String::as_str) {
                 Some("claude") => Host::Claude,
                 Some("codex") => Host::Codex,
-                _ => bail!("usage: aed run claude|codex [OPTIONS]"),
+                Some(other) => bail!("aed run supports claude and codex, not {other}"),
+                None => bail!("usage: aed run claude|codex [OPTIONS]"),
             };
             args.drain(..2);
             Some(host)
@@ -232,7 +233,7 @@ fn run() -> Result<i32> {
             if machine {
                 println!("{}", serde_json::to_string_pretty(&records)?);
             } else if records.is_empty() {
-                println!("No managed sessions. Start one with aed run claude.");
+                println!("No managed sessions. Start one with aed run claude or aed run codex.");
             } else {
                 for record in records {
                     let tier = &record.tiers[record.deck.tier];

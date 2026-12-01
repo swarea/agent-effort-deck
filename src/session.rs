@@ -31,12 +31,21 @@ impl Pipe {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
-        let mut child = command
+        let program = command.get_program().to_string_lossy().into_owned();
+        let mut child = match command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .with_context(|| format!("start the installed {name} CLI"))?;
+        {
+            Ok(child) => child,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(anyhow!(
+                    "{name} (`{program}`) is not on PATH; install it and sign in, then try again"
+                ));
+            }
+            Err(error) => return Err(error).with_context(|| format!("start {name} (`{program}`)")),
+        };
         let mut stdin = child.stdin.take().expect("piped stdin");
         let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
         let (input, writes) = mpsc::sync_channel::<Value>(64);
