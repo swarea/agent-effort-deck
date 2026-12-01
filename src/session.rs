@@ -128,7 +128,7 @@ impl Drop for Pipe {
     }
 }
 
-pub const INSTRUCTIONS: &str = "This session runs under Agent Effort Deck (AED). An operator's pump governs the model and reasoning effort; the host applies changes at the boundary aed_status reports. Use aed_status for live energy, target, and host configuration. Use aed_request_resources to ask the operator for help if it would benefit the task. A request does not charge the pump. Continue useful work with the current resources. Keep the work in this managed session and leave capability changes to the operator.";
+pub const INSTRUCTIONS: &str = "This session runs under Agent Effort Deck (AED). An operator's instrument governs the model and reasoning effort; the host applies changes at the boundary aed_status reports. Use aed_status for the current charge, target, and host configuration. Use aed_request_resources to ask the operator for help if it would benefit the task. A request does not add charge. Continue useful work with the current resources. Keep the work in this managed session and leave capability changes to the operator.";
 
 pub const STATUS_DESCRIPTION: &str =
     "Read the current AED charge, critical state, target, and host-reported settings.";
@@ -175,13 +175,27 @@ pub enum Activity {
     Waiting,
 }
 
-/// Token counts the host reported, kept separate for cache analysis.
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize)]
+/// Token counts exactly as the host reported them, under the host's own
+/// field names. Hosts count differently (for example, whether cached input
+/// is part of the input count), so AED does not convert or combine them.
+#[derive(Clone, Default, PartialEq, Eq, Debug, Serialize)]
 pub struct Usage {
-    pub input: u64,
-    pub cache_read: u64,
-    pub cache_write: u64,
-    pub output: u64,
+    /// Where the host reported the counts, such as `message.usage`.
+    pub source: &'static str,
+    #[serde(flatten)]
+    pub fields: std::collections::BTreeMap<String, u64>,
+}
+
+impl Usage {
+    /// Takes the top-level counts of a host usage object.
+    pub fn native(source: &'static str, value: &Value) -> Option<Self> {
+        let fields: std::collections::BTreeMap<_, _> = value
+            .as_object()?
+            .iter()
+            .filter_map(|(key, count)| Some((key.clone(), count.as_u64()?)))
+            .collect();
+        (!fields.is_empty()).then_some(Self { source, fields })
+    }
 }
 
 /// What the host reported about the cost of a model switch before making it.
@@ -229,19 +243,22 @@ pub struct HostState {
     pub phase: &'static str,
     pub applies_at: Boundary,
     pub requested: Option<Capability>,
-    pub configured: Capability,
+    pub confirmed: Capability,
     pub turn_settings: Option<Capability>,
     /// The model the host reported serving, when it reports one.
     pub observed_model: Option<String>,
     pub transition_rejected: bool,
     pub pending: bool,
     pub blocked_switches: u64,
+    /// The host's version as it reported it, once known.
+    pub host_version: Option<String>,
     pub activity: Activity,
     /// The host served a model other than the one it confirmed.
     pub observed_mismatch: bool,
     pub last_switch: Option<SwitchCost>,
-    /// The host's native session or thread, when it can be resumed.
-    pub session_id: Option<String>,
+    /// The host's own ID for the session (Claude Code) or thread (Codex),
+    /// once the host has saved it.
+    pub native_id: Option<String>,
 }
 
 /// Operator-facing state shared by every host adapter.
@@ -255,10 +272,10 @@ pub struct Session {
     pub output: String,
     message_start: usize,
     pub turn_result: Option<String>,
-    /// The latest model call.
-    pub last_call: Option<Usage>,
-    /// The current or last turn, summed over its model calls.
-    pub turn_usage: Option<Usage>,
+    /// The host's latest usage report.
+    pub usage_latest: Option<Usage>,
+    /// The host's cumulative report: per turn or per thread, as named by its source.
+    pub usage_total: Option<Usage>,
     pub resource_requests: u64,
     pub status_reads: u64,
 }
@@ -274,8 +291,7 @@ impl Session {
         self.output.clear();
         self.message_start = 0;
         self.turn_result = None;
-        self.last_call = None;
-        self.turn_usage = None;
+        self.usage_latest = None;
     }
 
     /// Marks an open request met once the deck rises above where it stood,
@@ -373,15 +389,6 @@ impl Session {
 
 pub fn status(deck: &Deck, host: &HostState, note: &str) -> Value {
     json!({"active":true,"resources":deck.snapshot(),"host":host,"effective_note":note})
-}
-
-/// Sums the usage of a turn's model calls.
-pub fn add_usage(total: &mut Option<Usage>, call: Usage) {
-    let sum = total.get_or_insert_with(Usage::default);
-    sum.input += call.input;
-    sum.cache_read += call.cache_read;
-    sum.cache_write += call.cache_write;
-    sum.output += call.output;
 }
 
 /// A managed agent session driven by the terminal instrument.

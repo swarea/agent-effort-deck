@@ -70,7 +70,7 @@ pub struct Live {
     queued: Option<String>,
     config: Option<Config>,
     requested: Option<Capability>,
-    configured: Capability,
+    confirmed: Capability,
     turn_settings: Option<Capability>,
     observed: Option<String>,
     /// A target the host refused. AED retries once the deck moves on.
@@ -88,6 +88,7 @@ pub struct Live {
     /// The tier and critical episode the agent was last told about.
     told_model: String,
     told_critical: bool,
+    host_version: Option<String>,
     ui: Session,
 }
 
@@ -142,7 +143,7 @@ impl Live {
             queued: None,
             config: None,
             requested: None,
-            configured: Capability {
+            confirmed: Capability {
                 model: String::new(),
                 effort: String::new(),
             },
@@ -159,6 +160,7 @@ impl Live {
             resumable: resumed,
             told_model: String::new(),
             told_critical: false,
+            host_version: None,
             ui: Session::default(),
         };
         let id = live.control(json!({
@@ -184,7 +186,7 @@ impl Live {
         resume: Option<&Record>,
     ) -> Result<(Self, Deck)> {
         let launch = match resume {
-            Some(record) => Launch::Resume(record.session_id.clone()),
+            Some(record) => Launch::Resume(record.native_id.clone()),
             None => Launch::New(crate::store::new_session_id()?),
         };
         let (mut live, reply) = Self::connect(launch)?;
@@ -214,10 +216,10 @@ impl Live {
             live.handle(message, None)?;
         }
         ensure!(
-            live.configured == target,
+            live.confirmed == target,
             "Claude Code applied {} / {}, expected {} / {}",
-            live.configured.model,
-            live.configured.effort,
+            live.confirmed.model,
+            live.confirmed.effort,
             target.model,
             target.effort
         );
@@ -258,13 +260,13 @@ impl Live {
 
     fn begin_config(&mut self, target: Capability) -> Result<()> {
         let mut steps = VecDeque::new();
-        let verify = target == self.configured;
+        let verify = target == self.confirmed;
         if !verify {
             // One request carries model and effort, so no model call can start
             // between them. The host ignores some invalid values without an
             // error, so get_settings decides what was applied.
             let mut settings = json!({"effortLevel":target.effort,"ultracode":false});
-            if target.model != self.configured.model {
+            if target.model != self.confirmed.model {
                 settings["model"] = json!(target.model);
             }
             steps.push_back(json!({"subtype":"apply_flag_settings","settings":settings}));
@@ -287,7 +289,7 @@ impl Live {
     /// Re-reads the host settings so drift from another path is visible.
     fn verify(&mut self) -> Result<()> {
         if self.config.is_none() {
-            let target = self.configured.clone();
+            let target = self.confirmed.clone();
             self.begin_config(target)?;
         }
         Ok(())
@@ -330,15 +332,15 @@ impl Live {
                 .context("Claude Code did not report an effort")?
                 .to_owned(),
         };
-        if config.verify && applied != self.configured {
+        if config.verify && applied != self.confirmed {
             self.ui.notice = format!(
                 "Host settings drifted to {} / {}. Restoring the deck target.",
                 applied.model, applied.effort
             );
         }
-        self.configured = applied;
+        self.confirmed = applied;
         self.calls_since_confirm = 0;
-        if !config.verify && !config.failed && self.configured != config.target {
+        if !config.verify && !config.failed && self.confirmed != config.target {
             self.ui.rejected = true;
             self.ui.notice = "Claude Code reported different settings.".into();
             self.refused = Some(config.target);
@@ -353,7 +355,7 @@ impl Live {
         )?;
         self.running = true;
         self.resumable = true;
-        self.turn_settings = Some(self.configured.clone());
+        self.turn_settings = Some(self.confirmed.clone());
         self.interrupt_id = None;
         self.ui.begin_turn();
         Ok(())
@@ -382,6 +384,8 @@ impl Live {
             Some("system") => {
                 match message["subtype"].as_str() {
                     Some("init") => {
+                        self.host_version =
+                            message["claude_code_version"].as_str().map(str::to_owned);
                         let tools = message["tools"].as_array().context("missing tool list")?;
                         if let Some(tool) = DELEGATION_TOOLS
                             .iter()
@@ -411,16 +415,16 @@ impl Live {
                         self.calls_since_confirm += 1;
                     }
                     // Later messages of a response carry its fuller usage.
-                    if reply["usage"].is_object() {
-                        self.ui.last_call = Some(usage(&reply["usage"]));
+                    if let Some(usage) = Usage::native("message.usage", &reply["usage"]) {
+                        self.ui.usage_latest = Some(usage);
                     }
                     // The first response after a confirmation may have started before it.
                     let settled = self.config.is_none() && self.calls_since_confirm >= 2;
-                    let mismatch = model != self.configured.model;
+                    let mismatch = model != self.confirmed.model;
                     if mismatch && settled && !self.observed_mismatch {
                         self.ui.notice = format!(
-                            "Claude Code served {model} while configured for {}.",
-                            self.configured.model
+                            "Claude Code served {model} while confirmed for {}.",
+                            self.confirmed.model
                         );
                     }
                     self.observed_mismatch = mismatch && (settled || self.observed_mismatch);
@@ -437,8 +441,8 @@ impl Live {
             }
             Some("result") if self.running => {
                 self.running = false;
-                if message["usage"].is_object() {
-                    self.ui.turn_usage = Some(usage(&message["usage"]));
+                if let Some(usage) = Usage::native("result.usage", &message["usage"]) {
+                    self.ui.usage_total = Some(usage);
                 }
                 self.ui.approvals.clear();
                 let subtype = message["subtype"].as_str().unwrap_or("unknown");
@@ -666,16 +670,17 @@ impl Agent for Live {
             phase,
             applies_at: Boundary::NextModelCall,
             requested: self.requested.clone(),
-            configured: self.configured.clone(),
+            confirmed: self.confirmed.clone(),
             turn_settings: self.turn_settings.clone(),
             observed_model: self.observed.clone(),
             transition_rejected: self.ui.rejected,
-            pending: self.config.is_some() || self.configured != deck.target(),
+            pending: self.config.is_some() || self.confirmed != deck.target(),
             blocked_switches: self.blocked_switches,
             activity: self.activity(),
             observed_mismatch: self.observed_mismatch,
             last_switch: self.last_switch.clone(),
-            session_id: self.resumable.then(|| self.session_id.clone()),
+            native_id: self.resumable.then(|| self.session_id.clone()),
+            host_version: self.host_version.clone(),
         }
     }
 
@@ -721,10 +726,7 @@ impl Agent for Live {
         {
             self.refused = None;
         }
-        if self.config.is_none()
-            && self.configured != target
-            && self.refused.is_none()
-            && !exhausted
+        if self.config.is_none() && self.confirmed != target && self.refused.is_none() && !exhausted
         {
             self.begin_config(target.clone())?;
         }
@@ -737,7 +739,7 @@ impl Agent for Live {
                     prompt,
                     "Exhausted while configuring. Recharge before resubmitting.",
                 );
-            } else if self.configured == target {
+            } else if self.confirmed == target {
                 self.send_turn(prompt)?;
             } else {
                 self.ui.reject(prompt, self.ui.notice.clone());
@@ -764,16 +766,6 @@ impl Agent for Live {
             self.ui.notice = "Interrupt requested.".into();
         }
         Ok(())
-    }
-}
-
-fn usage(value: &Value) -> Usage {
-    let count = |field: &str| value[field].as_u64().unwrap_or(0);
-    Usage {
-        input: count("input_tokens"),
-        cache_read: count("cache_read_input_tokens"),
-        cache_write: count("cache_creation_input_tokens"),
-        output: count("output_tokens"),
     }
 }
 

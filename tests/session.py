@@ -214,7 +214,8 @@ def claude_fixture():
 
     turn = read()
     assert turn["type"] == "user" and turn["message"]["content"] == "first confidential prompt"
-    emit(type="system", subtype="init", model="m-big", tools=["Bash", "mcp__aed__aed_status"])
+    emit(type="system", subtype="init", model="m-big", claude_code_version="9.9.9-fixture",
+         tools=["Bash", "mcp__aed__aed_status"])
     assert switch("m-other", "command") == "deny"
     listed = ask(subtype="mcp_message", server_name="aed",
                  message={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
@@ -400,7 +401,7 @@ class SessionTests(unittest.TestCase):
             terminal.send(b" ")
         terminal.expect("FIREBOX FULL")
         deadline = time.monotonic() + 8
-        while self.read_events()[-1]["energy_percent"] < 52:
+        while self.read_events()[-1]["charge_percent"] < 52:
             self.assertLess(time.monotonic(), deadline, "the stove never released charge")
             time.sleep(0.1)
         terminal.send(b"q")
@@ -470,31 +471,36 @@ class SessionTests(unittest.TestCase):
         deadline = time.monotonic() + 4
         while time.monotonic() < deadline:
             host = self.read_events()[-1]["state"]["agent"]["state"]
-            if host["configured"] == {"model": "m-big", "effort": "high"} and not host["pending"]:
+            if host["confirmed"] == {"model": "m-big", "effort": "high"} and not host["pending"]:
                 break
             time.sleep(0.05)
         terminal.send(b"q")
         terminal.finish(0)
         events = self.read_events()
         host = events[-1]["state"]["agent"]["state"]
-        self.assertEqual(host["configured"], {"model": "m-big", "effort": "high"})
+        self.assertEqual(host["confirmed"], {"model": "m-big", "effort": "high"})
         self.assertEqual(host["observed_model"], "m-served")
         self.assertEqual(host["blocked_switches"], 1)
+        self.assertEqual(host["host_version"], "9.9.9-fixture")
         self.assertEqual(host["last_switch"]["to_model"], "m-big")
-        self.assertEqual(events[-1]["state"]["agent"]["last_call"],
-                         {"input": 2, "cache_read": 900, "cache_write": 40, "output": 7})
+        # Usage keeps the host's own field names and where it reported them.
+        self.assertEqual(events[-1]["state"]["agent"]["usage_latest"], {
+            "source": "message.usage", "input_tokens": 2, "cache_read_input_tokens": 900,
+            "cache_creation_input_tokens": 40, "output_tokens": 7})
+        self.assertEqual(events[-1]["state"]["agent"]["usage_total"], {
+            "source": "result.usage", "input_tokens": 3, "output_tokens": 4})
         drains = {row["state"]["drain"] for row in events}
         self.assertEqual(drains, {0.25, 1.0})
         self.assertNotIn("confidential", self.event_path.read_text())
         session_id = self.session_file.read_text()
         listed = json.loads(subprocess.check_output([BIN, "sessions", "--json"], env={
             **os.environ, **self.env}))
-        self.assertEqual([row["session_id"] for row in listed], [session_id])
+        self.assertEqual([row["native_id"] for row in listed], [session_id])
 
         # Change the recorded deck and resume: AED restores it, never a fresh one.
         record_path = Path(self.tmp, "state", "aed", "sessions", f"claude-{session_id}.json")
         record = json.loads(record_path.read_text())
-        record["deck"].update(energy_percent=40.0, effort=0)
+        record["deck"].update(charge_percent=40.0, effort=0)
         record_path.write_text(json.dumps(record))
         refused = subprocess.run([BIN, "run", "claude", "--resume", "--tiers", "big"],
                                  env={**os.environ, **self.env}, capture_output=True, text=True)
@@ -507,7 +513,7 @@ class SessionTests(unittest.TestCase):
         terminal.finish(130)
         first = json.loads(resume_events.read_text().splitlines()[0])
         self.assertEqual(first["state"]["target"], {"model": "m-big", "effort": "low"})
-        self.assertLessEqual(first["energy_percent"], 40.0)
+        self.assertLessEqual(first["charge_percent"], 40.0)
 
     def test_claude_capability_commands_stay_with_the_deck(self):
         terminal = self.open("run", "claude", "--tiers", "big", env=self.env)

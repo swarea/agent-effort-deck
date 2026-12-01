@@ -50,11 +50,22 @@ what it observed. The readout keeps four things apart:
 | --- | --- |
 | Target | what the deck calls for now |
 | Requested | what AED last asked the host for |
-| Configured | what the host confirmed it applied |
+| Confirmed | what the host reported it applied |
 | Observed | the model the host reported serving a response |
 
-A target that differs from the configured settings is shown as pending.
+A target that differs from the confirmed settings is shown as pending.
 Nothing changes an inference request already in progress.
+
+The deck's terms are AED's own. Charge is a control quantity, not a
+measure of computation, tokens, quota or reasoning quality. A tier order
+is the operator's policy, not a ranking published by a provider. Models
+and effort levels come from the host's catalog at startup; AED reads a
+model's effort levels in the order the host lists them, lowest first,
+which is the order both hosts used in every catalog observed. Each host
+also keeps its own terms: Claude Code has sessions and effort levels
+(`effortLevel`), Codex has threads and reasoning effort
+(`reasoningEffort`). A setting with the same name, such as `high`, is not
+assumed to mean the same thing on another model or host.
 
 ## Claude Code
 
@@ -86,6 +97,9 @@ MCP servers. It is the only client on that control channel.
 - **Observation.** Each response carries the model that served it. AED
   flags a served model that differs from the confirmed one after the first
   response following a change. Effort has no per-response attestation.
+  Usage is kept as Claude Code reports it: `message.usage` for the latest
+  response and `result.usage` for the turn, under their native field
+  names. The version comes from `claude_code_version` in `system/init`.
 
 ## Codex
 
@@ -104,6 +118,10 @@ reviewed by the user.
 - **Approvals.** One-time command approvals are supported; file-change and
   other approval kinds can be declined.
 - **Observation.** Codex reports confirmed settings and model reroutes.
+  Usage is kept as Codex reports it: `tokenUsage.last` and
+  `tokenUsage.total`, under their native field names, including
+  `reasoningOutputTokens`. Codex identifies itself only by the `userAgent`
+  string from `initialize`, which AED records unparsed.
 
 ## Continuity
 

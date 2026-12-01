@@ -76,7 +76,7 @@ pub enum Condition {
 pub struct Snapshot {
     pub tier: usize,
     pub tier_count: usize,
-    pub energy_percent: f64,
+    pub charge_percent: f64,
     pub condition: Condition,
     pub target: Capability,
     /// Progress toward promotion, 0–1, below the top tier.
@@ -87,7 +87,8 @@ pub struct Snapshot {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Saved {
     pub tier: usize,
-    pub energy_percent: f64,
+    #[serde(alias = "energy_percent")]
+    pub charge_percent: f64,
     pub effort: usize,
     pub condition: Condition,
     pub surplus_percent: f64,
@@ -103,7 +104,7 @@ pub struct Deck {
     tiers: Vec<Tier>,
     tuning: Tuning,
     index: usize,
-    energy: f64,
+    charge: f64,
     effort: usize,
     condition: Condition,
     surplus: f64,
@@ -128,10 +129,10 @@ impl Deck {
                 tier.model
             );
         }
-        let energy = tuning.initial_percent;
-        let effort = ((energy / 100.0 * tiers[0].efforts.len() as f64) as usize)
+        let charge = tuning.initial_percent;
+        let effort = ((charge / 100.0 * tiers[0].efforts.len() as f64) as usize)
             .min(tiers[0].efforts.len() - 1);
-        let condition = if energy == 0.0 {
+        let condition = if charge == 0.0 {
             Condition::Critical {
                 seconds_left: tuning.grace_seconds,
             }
@@ -142,7 +143,7 @@ impl Deck {
             tiers,
             tuning,
             index: 0,
-            energy,
+            charge,
             effort,
             condition,
             surplus: 0.0,
@@ -154,12 +155,12 @@ impl Deck {
         ensure!(
             saved.tier < deck.tiers.len()
                 && saved.effort < deck.tiers[saved.tier].efforts.len()
-                && (0.0..=100.0).contains(&saved.energy_percent)
+                && (0.0..=100.0).contains(&saved.charge_percent)
                 && (0.0..PROMOTION_SURPLUS).contains(&saved.surplus_percent),
             "saved deck state does not fit its tiers"
         );
         deck.index = saved.tier;
-        deck.energy = saved.energy_percent;
+        deck.charge = saved.charge_percent;
         deck.effort = saved.effort;
         deck.condition = saved.condition;
         deck.surplus = saved.surplus_percent;
@@ -169,7 +170,7 @@ impl Deck {
     pub fn save(&self) -> Saved {
         Saved {
             tier: self.index,
-            energy_percent: self.energy,
+            charge_percent: self.charge,
             effort: self.effort,
             condition: self.condition,
             surplus_percent: self.surplus,
@@ -194,7 +195,7 @@ impl Deck {
             vec![
                 Tier::new("Opus", &["low", "medium", "high", "max"]),
                 Tier::new("Sonnet", &["low", "medium", "high"]),
-                Tier::new("Haiku", &["standard"]),
+                Tier::new("Haiku", &["low"]),
             ],
             tuning,
         )
@@ -205,17 +206,17 @@ impl Deck {
         while seconds > 0.0 {
             match self.condition {
                 Condition::Available => {
-                    let until_zero = self.energy * self.tuning.cycle_seconds / 100.0;
+                    let until_zero = self.charge * self.tuning.cycle_seconds / 100.0;
                     if seconds + 1e-9 < until_zero {
-                        self.energy = (until_zero - seconds) * 100.0 / self.tuning.cycle_seconds;
-                        if self.energy < PROMOTION_FLOOR {
+                        self.charge = (until_zero - seconds) * 100.0 / self.tuning.cycle_seconds;
+                        if self.charge < PROMOTION_FLOOR {
                             self.surplus = 0.0;
                         }
                         self.update_effort();
                         return;
                     }
                     seconds = (seconds - until_zero).max(0.0);
-                    self.energy = 0.0;
+                    self.charge = 0.0;
                     self.effort = 0;
                     self.surplus = 0.0;
                     self.condition = Condition::Critical {
@@ -245,21 +246,21 @@ impl Deck {
         if !percent.is_finite() || percent <= 0.0 {
             return;
         }
-        if self.index > 0 && self.energy >= PROMOTION_FLOOR {
-            self.surplus += (self.energy + percent - 100.0).max(0.0);
+        if self.index > 0 && self.charge >= PROMOTION_FLOOR {
+            self.surplus += (self.charge + percent - 100.0).max(0.0);
             if self.surplus >= PROMOTION_SURPLUS - 1e-9 {
                 self.switch(self.index - 1);
                 return;
             }
         }
-        self.energy = (self.energy + percent).min(100.0);
+        self.charge = (self.charge + percent).min(100.0);
         self.condition = Condition::Available;
         self.update_effort();
     }
 
     fn switch(&mut self, index: usize) {
         self.index = index;
-        self.energy = 100.0;
+        self.charge = 100.0;
         self.effort = self.tier().efforts.len() - 1;
         self.condition = Condition::Available;
         self.surplus = 0.0;
@@ -267,11 +268,11 @@ impl Deck {
 
     fn update_effort(&mut self) {
         let count = self.tier().efforts.len();
-        while self.effort > 0 && self.energy < effort_threshold(self.effort, count) {
+        while self.effort > 0 && self.charge < effort_threshold(self.effort, count) {
             self.effort -= 1;
         }
         while self.effort + 1 < count
-            && self.energy >= (effort_threshold(self.effort + 1, count) + HYSTERESIS).min(100.0)
+            && self.charge >= (effort_threshold(self.effort + 1, count) + HYSTERESIS).min(100.0)
         {
             self.effort += 1;
         }
@@ -292,7 +293,7 @@ impl Deck {
         Snapshot {
             tier: self.index + 1,
             tier_count: self.tiers.len(),
-            energy_percent: self.energy,
+            charge_percent: self.charge,
             condition: self.condition,
             target: self.target(),
             promotion: (self.index > 0).then_some(self.surplus / PROMOTION_SURPLUS),
@@ -339,10 +340,10 @@ mod tests {
         advance(&mut deck, 4.2);
         assert_eq!(deck.target().model, "Sonnet");
         assert_eq!(deck.target().effort, "high");
-        assert_eq!(deck.energy, 100.0);
+        assert_eq!(deck.charge, 100.0);
         advance(&mut deck, 23.0);
-        assert_eq!(deck.target().effort, "standard");
-        assert_eq!(deck.energy, 100.0);
+        assert_eq!(deck.target().effort, "low");
+        assert_eq!(deck.charge, 100.0);
         advance(&mut deck, 90.0);
         assert_eq!(deck.condition, Condition::Exhausted);
         deck.supply(6.0);
@@ -365,7 +366,7 @@ mod tests {
         assert_eq!(deck.target().model, "Sonnet");
         deck.supply(6.0);
         assert_eq!(deck.target().model, "Opus");
-        assert_eq!(deck.energy, 100.0);
+        assert_eq!(deck.charge, 100.0);
     }
 
     #[test]
@@ -406,6 +407,6 @@ mod tests {
             advance(&mut split, 0.1);
         }
         assert_eq!(batch.target(), split.target());
-        assert!((batch.energy - split.energy).abs() < 1e-8);
+        assert!((batch.charge - split.charge).abs() < 1e-8);
     }
 }

@@ -1,0 +1,57 @@
+# Contributing
+
+The [organization guide](https://github.com/swarea/.github/blob/main/CONTRIBUTING.md)
+covers issues, pull requests and the
+[commit format](https://github.com/swarea/.github/blob/main/docs/commit-format.md)
+(`type: subject`). This file adds what is specific to AED.
+
+## Verify
+
+```sh
+scripts/check.sh
+RUSTUP_TOOLCHAIN=1.88.0 scripts/check.sh   # the minimum supported Rust
+```
+
+It runs formatting, Clippy, the unit tests and `tests/session.py`, which
+drives AED in a pseudo-terminal against fixtures that play the Claude Code
+and Codex protocols. No account or model is needed. CI runs the same
+script with Rust 1.88.
+
+A live check needs a signed-in host CLI and uses its quota. Run it in a
+scratch directory, and record what it showed in
+[docs/compatibility.md](docs/compatibility.md) with the date, host version,
+models and settings, and what the run does not establish.
+
+## Where things live
+
+| Path | Owns |
+| --- | --- |
+| `src/engine.rs` | The deck: tiers, effort thresholds, grace, promotion. No host or terminal knowledge. |
+| `src/instrument.rs` | How operator actions become charge over time. |
+| `src/session.rs` | What every host adapter shares: the process pipe, operator-facing session state, AED's agent tools, the `Agent` trait. |
+| `src/claude.rs`, `src/codex.rs` | Everything host-specific: launch, catalog, configuration and confirmation, protocol messages, usage, versions. |
+| `src/store.rs` | Session records for `--resume`. |
+| `src/tui.rs` | Rendering and input. It reads `HostState`, never a host protocol. |
+
+## When a host changes
+
+Host knowledge belongs to its adapter and its fixture, so an update
+usually touches only those:
+
+1. Read the host's changelog or generated protocol types for the version,
+   and run `aed models claude|codex` to see the catalog it now reports.
+2. Adjust the adapter. Prefer a capability check (a field the host
+   reports, a confirmation it sends) over a version comparison, and stop
+   with a clear error when a confirmation AED relies on is missing.
+3. Update the fixture in `tests/session.py` to the new messages, and add
+   a case for any new failure mode.
+4. Run a short live session, then update the host's row and versions in
+   [docs/compatibility.md](docs/compatibility.md). Leave earlier live
+   entries as they were recorded.
+
+## Packaging
+
+`scripts/package.sh --snapshot` builds an archive for the host target, or
+`--target x86_64-unknown-linux-musl` for a static Linux binary, from a
+clean committed tree. It verifies the archive outside the checkout. Do
+not upload the result; there is no release yet.

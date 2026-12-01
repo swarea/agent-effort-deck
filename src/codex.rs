@@ -14,6 +14,8 @@ use std::{process::Command, time::Instant};
 struct Server {
     pipe: Pipe,
     next_id: u64,
+    /// Codex's `userAgent` from `initialize`, kept as reported.
+    user_agent: String,
 }
 
 impl Server {
@@ -31,11 +33,13 @@ impl Server {
         let mut server = Self {
             pipe: Pipe::spawn("Codex", command)?,
             next_id: 0,
+            user_agent: String::new(),
         };
-        server.rpc("initialize", json!({
+        let reply = server.rpc("initialize", json!({
             "clientInfo": {"name": "agent_effort_deck", "title": "Agent Effort Deck", "version": env!("CARGO_PKG_VERSION")},
             "capabilities": {"experimentalApi": true}
         }))?;
+        server.user_agent = reply["userAgent"].as_str().unwrap_or("unknown").to_owned();
         server.send(json!({"method":"initialized"}))?;
         Ok(server)
     }
@@ -239,7 +243,7 @@ pub struct Live {
     thread_id: String,
     phase: Phase,
     requested: Option<Capability>,
-    configured: Capability,
+    confirmed: Capability,
     turn_settings: Option<Capability>,
     reroute: Option<String>,
     ui: Session,
@@ -280,7 +284,7 @@ impl Live {
         // thread keeps AED's tools.
         let result = match resume {
             Some(record) => {
-                params["threadId"] = json!(record.session_id);
+                params["threadId"] = json!(record.native_id);
                 server.rpc("thread/resume", params)?
             }
             None => {
@@ -290,12 +294,12 @@ impl Live {
                 server.rpc("thread/start", params)?
             }
         };
-        let configured = capability(&result, "reasoningEffort")?;
+        let confirmed = capability(&result, "reasoningEffort")?;
         ensure!(
-            configured == target,
+            confirmed == target,
             "Codex initialized with {} / {}, expected {} / {}",
-            configured.model,
-            configured.effort,
+            confirmed.model,
+            confirmed.effort,
             target.model,
             target.effort
         );
@@ -315,7 +319,7 @@ impl Live {
                 thread_id,
                 phase: Phase::Idle,
                 requested: None,
-                configured,
+                confirmed,
                 turn_settings: None,
                 reroute: None,
                 ui: Session::default(),
@@ -337,7 +341,7 @@ impl Live {
         self.ui.rejected = false;
         self.ui.notice.clear();
         self.requested = Some(target.clone());
-        if self.configured == target {
+        if self.confirmed == target {
             return self.start_turn(target, prompt);
         }
         let id = self.server.request(
@@ -366,8 +370,7 @@ impl Live {
             }),
         )?;
         self.ui.turn_result = None;
-        self.ui.last_call = None;
-        self.ui.turn_usage = None;
+        self.ui.usage_latest = None;
         self.turn_settings = None;
         self.reroute = None;
         self.interrupt_id = None;
@@ -397,12 +400,12 @@ impl Live {
             return Ok(());
         }
         if method == "thread/settings/updated" {
-            self.configured = capability(&params["threadSettings"], "effort")?;
+            self.confirmed = capability(&params["threadSettings"], "effort")?;
             if let Phase::Configuring {
                 target, confirmed, ..
             } = &mut self.phase
             {
-                *confirmed = *target == self.configured;
+                *confirmed = *target == self.confirmed;
                 if !*confirmed {
                     self.ui.notice = "Codex reported different settings. Waiting for the requested configuration.".into();
                 }
@@ -450,17 +453,9 @@ impl Live {
                 self.ui.notice = "Codex reported a model reroute.".into();
             }
             "thread/tokenUsage/updated" if in_turn => {
-                let last = &params["tokenUsage"]["last"];
-                let count = |field: &str| last[field].as_u64().unwrap_or(0);
-                // Codex counts cached input inside its input total.
-                let call = Usage {
-                    input: count("inputTokens").saturating_sub(count("cachedInputTokens")),
-                    cache_read: count("cachedInputTokens"),
-                    cache_write: count("cacheWriteInputTokens"),
-                    output: count("outputTokens"),
-                };
-                self.ui.last_call = Some(call);
-                crate::session::add_usage(&mut self.ui.turn_usage, call);
+                let usage = &params["tokenUsage"];
+                self.ui.usage_latest = Usage::native("tokenUsage.last", &usage["last"]);
+                self.ui.usage_total = Usage::native("tokenUsage.total", &usage["total"]);
             }
             "serverRequest/resolved" => self
                 .ui
@@ -496,7 +491,7 @@ impl Live {
             } if message["id"] == *id => match response(message) {
                 Ok(result) => {
                     ensure!(
-                        self.configured == *target,
+                        self.confirmed == *target,
                         "Codex settings changed while starting the turn"
                     );
                     let turn_id = result["turn"]["id"]
@@ -612,16 +607,17 @@ impl Agent for Live {
             phase,
             applies_at: Boundary::NextTurn,
             requested: self.requested.clone(),
-            configured: self.configured.clone(),
+            confirmed: self.confirmed.clone(),
             turn_settings: self.turn_settings.clone(),
             observed_model: self.reroute.clone(),
             transition_rejected: self.ui.rejected,
-            pending: self.turn_settings.as_ref().unwrap_or(&self.configured) != &deck.target(),
+            pending: self.turn_settings.as_ref().unwrap_or(&self.confirmed) != &deck.target(),
             blocked_switches: 0,
             activity: self.activity(),
             observed_mismatch: false,
             last_switch: None,
-            session_id: self.resumable.then(|| self.thread_id.clone()),
+            native_id: self.resumable.then(|| self.thread_id.clone()),
+            host_version: Some(self.server.user_agent.clone()),
         }
     }
 
@@ -663,7 +659,7 @@ impl Agent for Live {
                     prompt,
                     "Exhausted while configuring. Recharge before resubmitting.",
                 );
-            } else if current == target && current == self.configured {
+            } else if current == target && current == self.confirmed {
                 self.start_turn(current, prompt)?;
             } else {
                 self.configure(current, prompt)?;

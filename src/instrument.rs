@@ -185,9 +185,9 @@ mod tests {
         assert_eq!(stove.actuate(&mut deck), Response::Accepted);
         assert_eq!(stove.actuate(&mut deck), Response::Full);
         stove.advance(&mut deck, Duration::from_secs_f64(2.9));
-        assert_eq!(deck.snapshot().energy_percent, 10.0);
+        assert_eq!(deck.snapshot().charge_percent, 10.0);
         stove.advance(&mut deck, Duration::from_secs_f64(30.0));
-        assert!(deck.snapshot().energy_percent > 60.0);
+        assert!(deck.snapshot().charge_percent > 60.0);
         assert!(stove.load() < 0.5);
         assert_eq!(stove.actuate(&mut deck), Response::Accepted);
     }
@@ -204,7 +204,7 @@ mod tests {
         for _ in 0..400 {
             many.advance(&mut b, Duration::from_millis(50));
         }
-        let delta = a.snapshot().energy_percent - b.snapshot().energy_percent;
+        let delta = a.snapshot().charge_percent - b.snapshot().charge_percent;
         assert!(delta.abs() < 1e-6, "{delta}");
     }
 }

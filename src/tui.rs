@@ -421,7 +421,7 @@ fn instrument(
         format!("  {}/{}", state.tier, state.tier_count),
     );
     frame.lines.push(model);
-    let mut charge = Line::new(tone, format!("{:>3}%", state.energy_percent.ceil() as u8));
+    let mut charge = Line::new(tone, format!("{:>3}%", state.charge_percent.ceil() as u8));
     charge.add(
         Tone::Plain,
         format!("  {}", clean(&state.target.effort).replace('\n', " ")),
@@ -441,7 +441,7 @@ fn instrument(
             let row = rows - 1 - (boundary * rows as f64 / 100.0).floor() as usize;
             labels[row] = Some(label);
         }
-        let fill = state.energy_percent * rows as f64 / 100.0;
+        let fill = state.charge_percent * rows as f64 / 100.0;
         frame.lines.push(Line::new(
             Tone::Quiet,
             format!("  ┌{}┐   EFFORT", "─".repeat(gauge_width)),
@@ -476,7 +476,7 @@ fn instrument(
         ));
     } else {
         let cells = width.clamp(1, 48);
-        let fill = (state.energy_percent * cells as f64 / 100.0).round() as usize;
+        let fill = (state.charge_percent * cells as f64 / 100.0).round() as usize;
         let mut bar = Line::new(tone, "━".repeat(fill));
         bar.add(Tone::Quiet, "─".repeat(cells - fill));
         frame.lines.push(bar);
@@ -519,7 +519,7 @@ fn instrument(
                 text.clone()
             } else if let Some(progress) = state
                 .promotion
-                .filter(|_| state.energy_percent >= PROMOTION_FLOOR)
+                .filter(|_| state.charge_percent >= PROMOTION_FLOOR)
             {
                 format!("PROMOTION  {:.0}%", progress * 100.0)
             } else if gauge.drain < 1.0 {
@@ -559,7 +559,7 @@ fn host_label(agent: &Live, deck: &Deck) -> Line {
         Boundary::NextTurn => host.turn_settings.as_ref(),
         Boundary::NextModelCall => None,
     };
-    let settings = turn.unwrap_or(&host.configured);
+    let settings = turn.unwrap_or(&host.confirmed);
     let mut line = Line::new(
         Tone::Bright,
         format!(
@@ -639,7 +639,7 @@ fn response(
         } else if request.urgent {
             "URGENT REQUEST"
         } else {
-            "POWER REQUEST"
+            "RESOURCE REQUEST"
         };
         let repeats = if open.repeats > 0 {
             format!(" ×{}", open.repeats + 1)
@@ -726,7 +726,7 @@ fn approval(
     let (tone, status) = match resource.condition {
         Condition::Available => (
             Tone::Charge,
-            format!("{:.0}%", resource.energy_percent.ceil()),
+            format!("{:.0}%", resource.charge_percent.ceil()),
         ),
         Condition::Critical { seconds_left } => {
             (Tone::Warning, format!("CRITICAL {seconds_left:.1}s"))
@@ -783,7 +783,7 @@ fn layout(
             format!(
                 "{} {:>3.0}% {}",
                 if agent.is_some() { "LIVE" } else { "SIM" },
-                state.energy_percent,
+                state.charge_percent,
                 clean(&state.target.model).replace('\n', " ")
             ),
         ));
@@ -821,7 +821,7 @@ fn layout(
                 Tone::Warning
             };
             let condition = match snapshot.condition {
-                Condition::Available => format!("{:>3.0}%", snapshot.energy_percent.ceil()),
+                Condition::Available => format!("{:>3.0}%", snapshot.charge_percent.ceil()),
                 Condition::Critical { seconds_left } => format!("CRITICAL {seconds_left:.1}s"),
                 Condition::Exhausted => "EXHAUSTED".into(),
             };
@@ -925,7 +925,7 @@ impl Recording {
             "instrument":gauge.instrument.name(), "instrument_load":gauge.instrument.load(),
             "agent":agent.map(|agent| json!({
                 "state":agent.state(deck), "turn_result":agent.ui().turn_result,
-                "last_call":agent.ui().last_call, "turn_usage":agent.ui().turn_usage,
+                "usage_latest":agent.ui().usage_latest, "usage_total":agent.ui().usage_total,
                 "resource_request":agent.ui().request_status(),
                 "resource_request_count":agent.ui().resource_requests,
                 "status_read_count":agent.ui().status_reads,
@@ -936,7 +936,7 @@ impl Recording {
             let mut line = serde_json::to_vec(&json!({
                 "event":if end { "session_end" } else if self.last.is_null() { "session_start" } else { "state_changed" },
                 "elapsed_ms":self.start.elapsed().as_millis(),
-                "energy_percent":snapshot.energy_percent,
+                "charge_percent":snapshot.charge_percent,
                 "state":state
             }))?;
             line.push(b'\n');
@@ -1097,13 +1097,14 @@ impl Keeper {
         now: bool,
     ) {
         let state = agent.state(deck);
-        let Some(session_id) = state.session_id else {
+        let Some(native_id) = state.native_id else {
             return;
         };
         let record = store::Record {
             version: 1,
             host: state.host.into(),
-            session_id,
+            native_id,
+            host_version: state.host_version,
             cwd: self.cwd.clone(),
             instrument: instrument.name().to_ascii_lowercase(),
             tiers: deck.tiers().to_vec(),

@@ -239,11 +239,11 @@ fn run() -> Result<i32> {
                     let age = store::now_unix().saturating_sub(record.updated_unix);
                     println!(
                         "{}  {}  {} / {} {:.0}%  {} ago  {}",
-                        record.session_id,
+                        record.native_id,
                         record.host,
                         tier.model,
                         tier.efforts[record.deck.effort],
-                        record.deck.energy_percent,
+                        record.deck.charge_percent,
                         ago(age),
                         record.cwd.display()
                     );
@@ -281,7 +281,7 @@ fn run() -> Result<i32> {
             ensure!(
                 record.cwd == cwd,
                 "session {} belongs to {}; resume it from there",
-                record.session_id,
+                record.native_id,
                 record.cwd.display()
             );
             options.idle_drain_percent = Some(record.idle_drain_percent);

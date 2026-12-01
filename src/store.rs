@@ -17,7 +17,12 @@ use std::{
 pub struct Record {
     pub version: u32,
     pub host: String,
-    pub session_id: String,
+    /// The host's own session (Claude Code) or thread (Codex) ID.
+    #[serde(alias = "session_id")]
+    pub native_id: String,
+    /// The host version last reported for this session.
+    #[serde(default)]
+    pub host_version: Option<String>,
     pub cwd: PathBuf,
     pub instrument: String,
     pub tiers: Vec<Tier>,
@@ -57,7 +62,7 @@ pub fn now_unix() -> u64 {
 pub fn save(record: &Record) -> Result<()> {
     let dir = dir()?;
     fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-    let path = dir.join(file_name(&record.host, &record.session_id)?);
+    let path = dir.join(file_name(&record.host, &record.native_id)?);
     let partial = path.with_extension("json.partial");
     let mut open = fs::OpenOptions::new();
     open.write(true).create(true).truncate(true);
@@ -99,7 +104,7 @@ pub fn find(host: &str, session_id: Option<&str>, cwd: &Path) -> Result<Record> 
     let found = match session_id {
         Some(id) => records
             .into_iter()
-            .find(|record| record.host == host && record.session_id == id),
+            .find(|record| record.host == host && record.native_id == id),
         None => records
             .into_iter()
             .find(|record| record.host == host && record.cwd == cwd),
