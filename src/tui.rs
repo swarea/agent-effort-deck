@@ -1,0 +1,996 @@
+use crate::{
+    Options,
+    codex::Live,
+    engine::{Condition, Deck, PROMOTION_STROKES, Pump, effort_threshold},
+};
+use anyhow::{Result, ensure};
+use crossterm::{
+    cursor::{Hide, MoveTo, Show},
+    event::{
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+    },
+    execute, queue,
+    style::{Color, Print, SetForegroundColor},
+    terminal::{
+        self, BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate,
+        EnterAlternateScreen, LeaveAlternateScreen,
+    },
+};
+use serde_json::{Value, json};
+use std::{
+    fs::File,
+    io::{self, Stdout, Write},
+    time::{Duration, Instant},
+};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+#[cfg(unix)]
+pub struct Signals {
+    pending: signal_hook::iterator::Signals,
+}
+
+#[cfg(not(unix))]
+pub struct Signals;
+
+impl Signals {
+    pub fn new() -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTSTP};
+            // SAFETY: These functions read the foreground and current process groups.
+            unsafe {
+                ensure!(
+                    libc::tcgetpgrp(libc::STDIN_FILENO) == libc::getpgrp(),
+                    "bring AED to the foreground before opening the instrument"
+                );
+            }
+            Ok(Self {
+                pending: signal_hook::iterator::Signals::new([
+                    SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTSTP,
+                ])?,
+            })
+        }
+        #[cfg(not(unix))]
+        Ok(Self)
+    }
+
+    fn exit_code(&mut self) -> Option<i32> {
+        #[cfg(unix)]
+        {
+            self.pending.pending().next().map(|signal| 128 + signal)
+        }
+        #[cfg(not(unix))]
+        None
+    }
+}
+
+struct Screen {
+    out: Stdout,
+    mouse: bool,
+    color: bool,
+    extended_color: bool,
+    previous: Vec<Line>,
+    size: (u16, u16),
+}
+
+impl Screen {
+    fn open(mouse: bool) -> Result<Self> {
+        terminal::enable_raw_mode()?;
+        let mut screen = Self {
+            out: io::stdout(),
+            mouse,
+            color: std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty()),
+            extended_color: std::env::var("TERM").is_ok_and(|term| term.contains("256color"))
+                || std::env::var_os("COLORTERM").is_some(),
+            previous: Vec::new(),
+            size: (0, 0),
+        };
+        execute!(
+            screen.out,
+            EnterAlternateScreen,
+            Clear(ClearType::All),
+            Hide,
+            EnableBracketedPaste
+        )?;
+        if mouse {
+            execute!(screen.out, EnableMouseCapture)?;
+        }
+        Ok(screen)
+    }
+
+    fn draw(&mut self, size: (u16, u16), lines: Vec<Line>) -> io::Result<()> {
+        if size == self.size && self.previous == lines {
+            return Ok(());
+        }
+        let changed_size = size != self.size;
+        queue!(self.out, BeginSynchronizedUpdate)?;
+        if changed_size {
+            queue!(self.out, Clear(ClearType::All))?;
+        }
+        for y in 0..lines.len().max(self.previous.len()).min(size.1 as usize) {
+            if changed_size || lines.get(y) != self.previous.get(y) {
+                queue!(
+                    self.out,
+                    MoveTo(0, y as u16),
+                    Clear(ClearType::UntilNewLine)
+                )?;
+                if let Some(line) = lines.get(y) {
+                    for (tone, text) in &line.0 {
+                        if self.color {
+                            queue!(
+                                self.out,
+                                SetForegroundColor(tone.color(self.extended_color))
+                            )?;
+                        }
+                        queue!(self.out, Print(text))?;
+                    }
+                }
+            }
+        }
+        if self.color {
+            queue!(self.out, SetForegroundColor(Color::Reset))?;
+        }
+        queue!(self.out, EndSynchronizedUpdate)?;
+        self.out.flush()?;
+        self.previous = lines;
+        self.size = size;
+        Ok(())
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        if self.mouse {
+            let _ = execute!(self.out, DisableMouseCapture);
+        }
+        let _ = execute!(
+            self.out,
+            EndSynchronizedUpdate,
+            DisableBracketedPaste,
+            Show,
+            LeaveAlternateScreen
+        );
+        let _ = terminal::disable_raw_mode();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tone {
+    Plain,
+    Quiet,
+    Bright,
+    Charge,
+    Warning,
+    Accent,
+}
+
+impl Tone {
+    fn color(self, extended: bool) -> Color {
+        if !extended {
+            return match self {
+                Self::Plain | Self::Bright => Color::Reset,
+                Self::Quiet => Color::Grey,
+                Self::Charge => Color::Cyan,
+                Self::Warning => Color::Red,
+                Self::Accent => Color::Yellow,
+            };
+        }
+        match self {
+            Self::Plain => Color::Reset,
+            Self::Quiet => Color::AnsiValue(244),
+            Self::Bright => Color::AnsiValue(255),
+            Self::Charge => Color::AnsiValue(80),
+            Self::Warning => Color::AnsiValue(210),
+            Self::Accent => Color::AnsiValue(222),
+        }
+    }
+}
+
+#[derive(Default, PartialEq, Eq)]
+struct Line(Vec<(Tone, String)>);
+
+impl Line {
+    fn new(tone: Tone, text: impl Into<String>) -> Self {
+        Self(vec![(tone, text.into())])
+    }
+
+    fn add(&mut self, tone: Tone, text: impl Into<String>) {
+        self.0.push((tone, text.into()));
+    }
+
+    fn between(mut self, width: usize, right: Self) -> Self {
+        self.clip(width);
+        let pad = width.saturating_sub(self.width());
+        self.add(Tone::Plain, " ".repeat(pad));
+        self.0.extend(right.0);
+        self
+    }
+
+    fn width(&self) -> usize {
+        self.0.iter().map(|(_, text)| text.width()).sum()
+    }
+
+    fn clip(&mut self, width: usize) {
+        let mut free = width;
+        self.0.retain_mut(|(_, text)| {
+            if free == 0 {
+                return false;
+            }
+            let (prefix, used) = prefix(text, free);
+            if prefix.len() < text.len() {
+                text.truncate(prefix.len());
+                free = 0;
+            } else {
+                free -= used;
+            }
+            !text.is_empty()
+        });
+    }
+}
+
+fn prefix(text: &str, width: usize) -> (&str, usize) {
+    let mut used = 0;
+    let mut end = 0;
+    for grapheme in text.graphemes(true) {
+        let cells = grapheme.width();
+        if used + cells > width {
+            break;
+        }
+        used += cells;
+        end += grapheme.len();
+    }
+    (&text[..end], used)
+}
+
+fn clean(text: &str) -> String {
+    text.chars()
+        .filter_map(|ch| match ch {
+            '\n' => Some('\n'),
+            '\t' => Some(' '),
+            '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => None,
+            ch if ch.is_control() => None,
+            ch => Some(ch),
+        })
+        .collect()
+}
+
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let cleaned = clean(text);
+    let mut rows = Vec::new();
+    for mut row in cleaned.trim_end_matches('\n').split('\n') {
+        loop {
+            let (slice, _) = prefix(row, width);
+            if slice.len() == row.len() {
+                rows.push(row.into());
+                break;
+            }
+            if slice.is_empty() {
+                let Some(ch) = row.graphemes(true).next() else {
+                    break;
+                };
+                rows.push("·".into());
+                row = &row[ch.len()..];
+                continue;
+            }
+            rows.push(slice.into());
+            row = &row[slice.len()..];
+        }
+    }
+    rows
+}
+
+#[derive(Default)]
+struct View {
+    composing: bool,
+    draft: String,
+    response_view: bool,
+    scroll: usize,
+    approval_scroll: usize,
+    last_stroke: Option<Instant>,
+    model_change: Option<(Instant, String)>,
+    strokes: u64,
+}
+
+struct Frame {
+    lines: Vec<Line>,
+    controls: Controls,
+}
+
+#[derive(Default)]
+struct Controls {
+    pump: Option<(usize, usize, usize)>,
+    approval: Option<(Value, bool)>,
+}
+
+impl Frame {
+    fn new() -> Self {
+        Self {
+            lines: Vec::new(),
+            controls: Controls::default(),
+        }
+    }
+}
+
+fn header(frame: &mut Frame, mode: &str, width: usize) {
+    let mut title = Line::new(
+        Tone::Charge,
+        if width >= 37 {
+            "AED  /  AGENT EFFORT DECK"
+        } else {
+            "AED"
+        },
+    );
+    title.add(
+        Tone::Quiet,
+        if width >= 37 {
+            format!("   {mode}")
+        } else {
+            format!("  /  {mode}")
+        },
+    );
+    frame.lines.push(title);
+    frame.lines.push(Line::new(Tone::Quiet, "─".repeat(width)));
+}
+
+fn instrument(deck: &Deck, view: &View, width: usize, height: usize, animate: bool) -> Frame {
+    let mut frame = Frame::new();
+    let state = deck.snapshot();
+    let tone = if state.condition == Condition::Available {
+        Tone::Charge
+    } else {
+        Tone::Warning
+    };
+    let mut model = Line::new(Tone::Bright, clean(&state.target.model).replace('\n', " "));
+    model.add(
+        Tone::Quiet,
+        format!("  {}/{}", state.tier, state.tier_count),
+    );
+    frame.lines.push(model);
+    let mut charge = Line::new(tone, format!("{:>3}%", state.energy_percent.ceil() as u8));
+    charge.add(
+        Tone::Plain,
+        format!("  {}", clean(&state.target.effort).replace('\n', " ")),
+    );
+    frame.lines.push(charge);
+    let efforts = &deck.tier().efforts;
+    if height >= 15 && width >= 25 && efforts.len() <= height - 9 {
+        let rows = (height - 7).clamp(8, 22);
+        let gauge_width = if width >= 39 { 13 } else { 8 };
+        let mut labels = vec![None; rows];
+        for (i, label) in efforts.iter().enumerate() {
+            let boundary = effort_threshold(i, efforts.len());
+            let row = rows - 1 - (boundary * rows as f64 / 100.0).floor() as usize;
+            labels[row] = Some(label);
+        }
+        let fill = state.energy_percent * rows as f64 / 100.0;
+        frame.lines.push(Line::new(
+            Tone::Quiet,
+            format!("  ┌{}┐   EFFORT", "─".repeat(gauge_width)),
+        ));
+        for (row, label) in labels.into_iter().enumerate() {
+            let units = ((fill - (rows - row - 1) as f64) * 8.0)
+                .round()
+                .clamp(0.0, 8.0) as usize;
+            let mut line = Line::new(Tone::Quiet, "  │");
+            let bar = ["░", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"][units];
+            line.add(
+                if units == 0 { Tone::Quiet } else { tone },
+                bar.repeat(gauge_width),
+            );
+            line.add(Tone::Quiet, "│");
+            if let Some(label) = label {
+                let selected = label == &state.target.effort;
+                line.add(
+                    if selected { tone } else { Tone::Quiet },
+                    format!(
+                        "{}{}",
+                        if selected { "── ▸ " } else { "──   " },
+                        clean(label).replace('\n', " ")
+                    ),
+                );
+            }
+            frame.lines.push(line);
+        }
+        frame.lines.push(Line::new(
+            Tone::Quiet,
+            format!("  └{}┘", "─".repeat(gauge_width)),
+        ));
+    } else {
+        let cells = width.clamp(1, 48);
+        let fill = (state.energy_percent * cells as f64 / 100.0).round() as usize;
+        let mut bar = Line::new(tone, "━".repeat(fill));
+        bar.add(Tone::Quiet, "─".repeat(cells - fill));
+        frame.lines.push(bar);
+    }
+    match state.condition {
+        Condition::Critical { seconds_left } => {
+            let warning = if state.tier < state.tier_count {
+                "DOWNGRADE"
+            } else {
+                "EXHAUSTION"
+            };
+            frame.lines.push(Line::new(
+                Tone::Warning,
+                format!("CRITICAL   {warning} IN {:.1}s", seconds_left),
+            ));
+        }
+        Condition::Exhausted => frame
+            .lines
+            .push(Line::new(Tone::Warning, "EXHAUSTED   Pump to recover")),
+        Condition::Available => {
+            let transition = view
+                .model_change
+                .as_ref()
+                .filter(|(at, _)| at.elapsed() < Duration::from_secs(4));
+            let status = if animate {
+                "CHARGING".into()
+            } else if let Some((_, text)) = transition {
+                text.clone()
+            } else if let Some(strokes) = state
+                .promotion_strokes
+                .filter(|_| state.energy_percent >= 95.0)
+            {
+                format!("PROMOTION  {strokes}/{PROMOTION_STROKES} strokes")
+            } else {
+                "DRAINING".into()
+            };
+            frame.lines.push(Line::new(
+                if animate { Tone::Charge } else { Tone::Quiet },
+                status,
+            ));
+        }
+    }
+    let control = if animate {
+        " [ SPACE ↓ ]   PUMP "
+    } else {
+        " [ SPACE ↑ ]   PUMP "
+    };
+    frame.controls.pump = Some((frame.lines.len(), 0, control.width().min(width)));
+    frame.lines.push(Line::new(Tone::Charge, control));
+    frame
+}
+
+fn host_label(agent: &Live, deck: &Deck) -> Line {
+    let host = agent.state(deck);
+    let settings = host.turn_settings.as_ref().unwrap_or(host.configured);
+    let mut line = Line::new(
+        Tone::Bright,
+        format!(
+            "{}  {} / {}",
+            if host.turn_settings.is_some() {
+                "TURN"
+            } else {
+                "HOST"
+            },
+            clean(&settings.model).replace('\n', " "),
+            clean(&settings.effort).replace('\n', " ")
+        ),
+    );
+    if host.pending {
+        line.add(Tone::Accent, "  ·  pending");
+    }
+    line
+}
+
+fn response(
+    frame: &mut Frame,
+    agent: &Live,
+    deck: &Deck,
+    view: &View,
+    width: usize,
+    height: usize,
+) {
+    frame.lines.push(host_label(agent, deck));
+    let host = agent.state(deck);
+    let state = match host.phase {
+        "configuring" => "Confirming settings",
+        "starting" => "Starting turn",
+        "running" => "Turn in progress",
+        _ if host.transition_rejected => "Transition rejected",
+        _ => "Ready for prompt",
+    };
+    let settings_note = if let Some(model) = host.reported_reroute {
+        format!(" · Host rerouted to {model}")
+    } else {
+        " · Backend settings unverified".into()
+    };
+    frame.lines.push(Line::new(
+        Tone::Quiet,
+        format!("{state}{}", clean(&settings_note).replace('\n', " ")),
+    ));
+    let mut footer = Vec::new();
+    if !agent.notice.is_empty() {
+        footer.extend(wrap(&agent.notice, width).into_iter().take(3).map(|row| {
+            Line::new(
+                if agent.rejected {
+                    Tone::Warning
+                } else {
+                    Tone::Accent
+                },
+                row,
+            )
+        }));
+    }
+    if let Some(request) = &agent.resource_request {
+        let text = format!(
+            "{} REQUEST  {} · {}",
+            if request.urgent { "URGENT" } else { "POWER" },
+            request.capability,
+            request.reason
+        );
+        footer.extend(
+            wrap(&text, width)
+                .into_iter()
+                .take(4)
+                .map(|row| Line::new(Tone::Accent, row)),
+        );
+    }
+    if view.composing {
+        let draft = wrap(&view.draft, width.saturating_sub(2).max(1));
+        let start = draft.len().saturating_sub(3);
+        footer.extend(
+            draft[start..]
+                .iter()
+                .map(|row| Line::new(Tone::Bright, format!("› {row}"))),
+        );
+        if let Some(last) = footer.last_mut() {
+            last.add(Tone::Accent, "▏");
+        }
+        footer.push(Line::new(Tone::Quiet, "Enter Send   Esc Back   F2 Pump"));
+    } else if agent.ready() {
+        footer.push(Line::new(Tone::Charge, "Enter Prompt   PgUp/PgDn Scroll"));
+    } else {
+        footer.push(Line::new(Tone::Quiet, "Esc Interrupt   PgUp/PgDn Scroll"));
+    }
+    if height <= 2 {
+        if view.composing && height == 2 {
+            frame.lines.pop();
+            frame.lines.pop();
+            frame.lines.extend(
+                footer
+                    .into_iter()
+                    .rev()
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev(),
+            );
+        }
+        return;
+    }
+    let keep_footer = (height - 2).min(footer.len());
+    let output_rows = height - 2 - keep_footer;
+    if output_rows > 0 {
+        let rows = wrap(&agent.output, width);
+        let scroll = view.scroll.min(rows.len().saturating_sub(output_rows));
+        let end = rows.len().saturating_sub(scroll);
+        let start = end.saturating_sub(output_rows);
+        for row in &rows[start..end] {
+            frame.lines.push(Line::new(Tone::Plain, row));
+        }
+        for _ in end - start..output_rows {
+            frame.lines.push(Line::default());
+        }
+    }
+    // On short views the operator controls and draft take priority.
+    let trim = footer.len() - keep_footer;
+    frame.lines.extend(footer.into_iter().skip(trim));
+}
+
+fn approval(
+    frame: &mut Frame,
+    agent: &Live,
+    deck: &Deck,
+    view: &View,
+    width: usize,
+    height: usize,
+) {
+    let Some(approval) = agent.approvals.front() else {
+        return;
+    };
+    let resource = deck.snapshot();
+    let (tone, status) = match resource.condition {
+        Condition::Available => (
+            Tone::Charge,
+            format!("{:.0}%", resource.energy_percent.ceil()),
+        ),
+        Condition::Critical { seconds_left } => {
+            (Tone::Warning, format!("CRITICAL {:.1}s", seconds_left))
+        }
+        Condition::Exhausted => (Tone::Warning, "EXHAUSTED".into()),
+    };
+    let mut title = Line::new(Tone::Accent, "CODEX APPROVAL");
+    title.add(tone, format!("  ·  {status}"));
+    frame.lines.push(title);
+    let rows = wrap(&approval.description, width);
+    let room = height.saturating_sub(3);
+    let start = view.approval_scroll.min(rows.len().saturating_sub(room));
+    let end = (start + room).min(rows.len());
+    let can_accept = room > 0 && end == rows.len() && approval.can_accept && width >= 26;
+    frame.controls.approval = Some((approval.id.clone(), can_accept));
+    for row in &rows[start..end] {
+        frame.lines.push(Line::new(Tone::Plain, row));
+    }
+    if can_accept {
+        frame
+            .lines
+            .push(Line::new(Tone::Accent, "Y Approve once   N Decline"));
+    } else {
+        frame
+            .lines
+            .push(Line::new(Tone::Quiet, "PgDn/PgUp Review   N Decline"));
+    }
+    if !agent.notice.is_empty() {
+        frame
+            .lines
+            .push(Line::new(Tone::Quiet, wrap(&agent.notice, width).remove(0)));
+    }
+}
+
+fn layout(
+    deck: &Deck,
+    agent: Option<&Live>,
+    view: &View,
+    size: (u16, u16),
+    animate: bool,
+) -> Frame {
+    let mut frame = Frame::new();
+    let width = size.0.saturating_sub(1) as usize;
+    let height = size.1 as usize;
+    if width == 0 || height == 0 {
+        return frame;
+    }
+    if width < 18 || height < 7 {
+        let state = deck.snapshot();
+        frame.lines.push(Line::new(
+            Tone::Bright,
+            format!(
+                "{} {:>3.0}% {}",
+                if agent.is_some() { "LIVE" } else { "SIM" },
+                state.energy_percent,
+                clean(&state.target.model).replace('\n', " ")
+            ),
+        ));
+        let (tone, status) = match state.condition {
+            Condition::Critical { seconds_left } => {
+                (Tone::Warning, format!("CRITICAL {:.1}s", seconds_left))
+            }
+            Condition::Exhausted => (Tone::Warning, "EXHAUSTED".into()),
+            Condition::Available => (Tone::Charge, "Space Pump".into()),
+        };
+        frame.lines.push(Line::new(tone, status));
+    } else {
+        header(
+            &mut frame,
+            if agent.is_some() {
+                "LIVE · CODEX"
+            } else {
+                "SIMULATION"
+            },
+            width,
+        );
+        let room = height - 3;
+        let side_by_side = agent.is_some() && width >= 86;
+        if let Some(agent) = agent.filter(|agent| !agent.approvals.is_empty()) {
+            approval(&mut frame, agent, deck, view, width, room);
+        } else if let Some(agent) =
+            agent.filter(|_| view.response_view || (view.composing && !side_by_side))
+        {
+            let snapshot = deck.snapshot();
+            let tone = if snapshot.condition == Condition::Available {
+                Tone::Charge
+            } else {
+                Tone::Warning
+            };
+            let condition = match snapshot.condition {
+                Condition::Available => format!("{:>3.0}%", snapshot.energy_percent.ceil()),
+                Condition::Critical { seconds_left } => format!("CRITICAL {:.1}s", seconds_left),
+                Condition::Exhausted => "EXHAUSTED".into(),
+            };
+            frame.lines.push(Line::new(
+                tone,
+                format!("{condition}  {}  TARGET", clean(&snapshot.target.model)),
+            ));
+            response(&mut frame, agent, deck, view, width, room - 1);
+        } else {
+            let instrument_width = if side_by_side { 37 } else { width };
+            let reserve = if agent.is_some() && !side_by_side {
+                if room >= 21 { 6 } else { 3 }
+            } else {
+                0
+            };
+            let mut instrument = instrument(deck, view, instrument_width, room - reserve, animate);
+            if agent.is_some() {
+                instrument.lines[0].add(Tone::Quiet, "  TARGET");
+            }
+            frame.controls.pump = instrument
+                .controls
+                .pump
+                .map(|(row, left, right)| (row + 2, left, right));
+            if side_by_side {
+                let mut right = Frame::new();
+                response(
+                    &mut right,
+                    agent.expect("split view requires a live agent"),
+                    deck,
+                    view,
+                    width - 40,
+                    room,
+                );
+                let mut left = instrument.lines.into_iter();
+                let mut right = right.lines.into_iter();
+                for _ in 0..room {
+                    let mut line = left.next().unwrap_or_default();
+                    line = line.between(37, Line::new(Tone::Quiet, "│  "));
+                    line.0.extend(right.next().unwrap_or_default().0);
+                    frame.lines.push(line);
+                }
+            } else {
+                let rows = instrument.lines.len();
+                frame.lines.extend(instrument.lines);
+                if let Some(agent) = agent {
+                    let available = room.saturating_sub(rows);
+                    if available > 0 {
+                        response(&mut frame, agent, deck, view, width, available);
+                    }
+                }
+            }
+        }
+        while frame.lines.len() < height - 1 {
+            frame.lines.push(Line::default());
+        }
+        frame.lines.truncate(height - 1);
+        let shortcuts = if agent.is_some() {
+            "Space Pump   Tab View   Ctrl+C Quit"
+        } else {
+            "Q Quit   ·   Space or click to pump"
+        };
+        frame.lines.push(Line::new(Tone::Quiet, shortcuts));
+    }
+    frame.lines.truncate(height);
+    for line in &mut frame.lines {
+        line.clip(width);
+    }
+    frame
+}
+
+struct Recording {
+    file: File,
+    start: Instant,
+    last: Value,
+}
+
+impl Recording {
+    fn write(&mut self, deck: &Deck, agent: Option<&Live>, view: &View, end: bool) -> Result<()> {
+        let snapshot = deck.snapshot();
+        let phase = match snapshot.condition {
+            Condition::Available => "available",
+            Condition::Critical { .. } => "critical",
+            Condition::Exhausted => "exhausted",
+        };
+        let state = json!({
+            "mode": if agent.is_some() { "codex" } else { "simulation" },
+            "target":snapshot.target, "phase":phase, "strokes":view.strokes,
+            "promotion_strokes":snapshot.promotion_strokes,
+            "codex":agent.map(|agent| json!({
+                "state":agent.state(deck), "turn_result":agent.turn_result,
+                "usage_last":agent.usage_total, "resource_request_count":agent.resource_requests,
+                "status_read_count":agent.status_reads,
+            }))
+        });
+        if end || state != self.last {
+            serde_json::to_writer(
+                &mut self.file,
+                &json!({
+                    "event":if end { "session_end" } else if self.last.is_null() { "session_start" } else { "state_changed" },
+                    "elapsed_ms":self.start.elapsed().as_millis(),
+                    "energy_percent":snapshot.energy_percent,
+                    "state":state
+                }),
+            )?;
+            self.file.write_all(b"\n")?;
+            self.last = state;
+        }
+        Ok(())
+    }
+}
+
+pub fn run(
+    mut deck: Deck,
+    mut agent: Option<Live>,
+    options: Options,
+    log: Option<File>,
+    signals: &mut Signals,
+) -> Result<i32> {
+    if let Some(code) = signals.exit_code() {
+        return Ok(code);
+    }
+    let mut screen = Screen::open(!options.no_mouse)?;
+    let pump = Pump::new(options.tuning);
+    let mut view = View::default();
+    let start = Instant::now();
+    let mut clock = start;
+    let mut recording = log.map(|file| Recording {
+        file,
+        start,
+        last: Value::Null,
+    });
+    let mut event = None;
+    let mut approval_id = None;
+    let mut controls = Controls::default();
+    let mut last_model = deck.tier().model.clone();
+    let code = loop {
+        let now = Instant::now();
+        deck.advance(now.duration_since(clock));
+        clock = now;
+        if let Some(code) = signals.exit_code() {
+            break code;
+        }
+        if let Some(agent) = &mut agent {
+            agent.poll(&deck)?;
+            if let Some(draft) = agent.restored_prompt.take() {
+                view.draft = draft;
+                view.composing = true;
+            }
+            let id = agent.approvals.front().map(|approval| approval.id.clone());
+            if id != approval_id {
+                view.approval_scroll = 0;
+                approval_id = id;
+            }
+        }
+        let size = terminal::size()?;
+        if size != screen.size {
+            controls = Controls::default();
+        }
+        if let Some(input) = event.take()
+            && let Some(code) = dispatch(input, &mut deck, &pump, &mut agent, &mut view, &controls)?
+        {
+            break code;
+        }
+        if last_model != deck.tier().model {
+            let next = &deck.tier().model;
+            let transition = format!("{} → {}", clean(&last_model), clean(next)).replace('\n', " ");
+            view.model_change = Some((now, transition));
+            last_model.clone_from(next);
+        }
+        if let Some(recording) = &mut recording {
+            recording.write(&deck, agent.as_ref(), &view, false)?;
+        }
+        let animate = !options.reduced_motion
+            && view
+                .last_stroke
+                .is_some_and(|stroke| stroke.elapsed() < Duration::from_millis(165));
+        let frame = layout(&deck, agent.as_ref(), &view, size, animate);
+        screen.draw(size, frame.lines)?;
+        controls = frame.controls;
+        let interval = if animate {
+            40
+        } else if agent.as_ref().is_some_and(|agent| !agent.ready()) {
+            55
+        } else {
+            125
+        };
+        if event::poll(Duration::from_millis(interval))? {
+            event = Some(event::read()?);
+        }
+    };
+    if let Some(recording) = &mut recording {
+        recording.write(&deck, agent.as_ref(), &view, true)?;
+    }
+    drop(screen);
+    Ok(code)
+}
+
+fn dispatch(
+    input: Event,
+    deck: &mut Deck,
+    pump: &Pump,
+    agent: &mut Option<Live>,
+    view: &mut View,
+    controls: &Controls,
+) -> Result<Option<i32>> {
+    if let Event::Mouse(mouse) = input {
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+            && controls.pump.is_some_and(|(row, left, right)| {
+                mouse.row as usize == row && (left..right).contains(&(mouse.column as usize))
+            })
+        {
+            stroke(deck, pump, view);
+        }
+        return Ok(None);
+    }
+    if let Event::Paste(text) = input {
+        if view.composing && agent.as_ref().is_some_and(|live| live.approvals.is_empty()) {
+            let text = clean(&text.replace("\r\n", "\n").replace('\r', "\n"));
+            let mut end = (32_768 - view.draft.len()).min(text.len());
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            view.draft.push_str(&text[..end]);
+        }
+        return Ok(None);
+    }
+    let Event::Key(key) = input else {
+        return Ok(None);
+    };
+    if key.kind != KeyEventKind::Press {
+        return Ok(None);
+    }
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        return Ok(Some(130));
+    }
+    if key.code == KeyCode::F(2) {
+        stroke(deck, pump, view);
+        return Ok(None);
+    }
+    if let Some(live) = agent.as_mut().filter(|live| !live.approvals.is_empty()) {
+        let visible = controls.approval.as_ref().filter(|(id, _)| {
+            live.approvals
+                .front()
+                .is_some_and(|approval| approval.id == *id)
+        });
+        match key.code {
+            KeyCode::Char('y') if visible.is_some_and(|(_, can_accept)| *can_accept) => {
+                live.decide(true)?
+            }
+            KeyCode::Char('n') if visible.is_some() => live.decide(false)?,
+            KeyCode::Esc => live.interrupt()?,
+            KeyCode::PageUp => view.approval_scroll = view.approval_scroll.saturating_sub(1),
+            KeyCode::PageDown => view.approval_scroll = view.approval_scroll.saturating_add(1),
+            KeyCode::Char(' ') => stroke(deck, pump, view),
+            _ => {}
+        }
+        return Ok(None);
+    }
+    if view.composing {
+        match key.code {
+            KeyCode::Esc => view.composing = false,
+            KeyCode::Enter if !view.draft.trim().is_empty() => {
+                agent
+                    .as_mut()
+                    .expect("composer requires a live agent")
+                    .submit(deck, std::mem::take(&mut view.draft))?;
+                view.composing = false;
+                view.response_view = false;
+                view.scroll = 0;
+            }
+            KeyCode::Backspace => {
+                if let Some((index, _)) = view.draft.grapheme_indices(true).next_back() {
+                    view.draft.truncate(index);
+                }
+            }
+            KeyCode::Char(ch)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && !ch.is_control()
+                    && view.draft.len() + ch.len_utf8() <= 32_768 =>
+            {
+                view.draft.push(ch)
+            }
+            _ => {}
+        }
+        return Ok(None);
+    }
+    match key.code {
+        KeyCode::Char(' ') => stroke(deck, pump, view),
+        KeyCode::Char('q') => return Ok(Some(0)),
+        KeyCode::Esc if agent.is_none() => return Ok(Some(0)),
+        KeyCode::Esc => agent.as_mut().expect("live session").interrupt()?,
+        KeyCode::Tab if agent.is_some() => view.response_view = !view.response_view,
+        KeyCode::Enter if agent.as_ref().is_some_and(Live::ready) => view.composing = true,
+        KeyCode::PageUp => view.scroll = view.scroll.saturating_add(5),
+        KeyCode::PageDown => view.scroll = view.scroll.saturating_sub(5),
+        KeyCode::End => view.scroll = 0,
+        _ => {}
+    }
+    Ok(None)
+}
+
+fn stroke(deck: &mut Deck, pump: &Pump, view: &mut View) {
+    pump.stroke(deck);
+    view.last_stroke = Some(Instant::now());
+    view.strokes += 1;
+}
