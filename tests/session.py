@@ -311,6 +311,10 @@ class Terminal:
             pid, status = os.waitpid(self.pid, os.WNOHANG)
             if pid:
                 self.pid = None
+                # The child can exit before its last output is read; drain it
+                # before checking that the terminal was restored.
+                while self._read(0.05):
+                    pass
                 assert os.waitstatus_to_exitcode(status) == code, self.raw[-500:]
                 if restored:
                     assert b"\x1b[?1049l" in self.raw
