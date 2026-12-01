@@ -500,7 +500,7 @@ impl Live {
                         .to_owned();
                     self.turn_settings = Some(target.clone());
                     self.resumable = true;
-                    self.ui.begin_turn();
+                    self.ui.begin_turn(prompt);
                     self.phase = Phase::Running { turn_id };
                 }
                 Err(error) => {

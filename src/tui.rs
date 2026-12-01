@@ -532,7 +532,7 @@ fn instrument(
                 text.clone()
             } else if let Some(progress) = state
                 .promotion
-                .filter(|_| state.charge_percent >= PROMOTION_FLOOR)
+                .filter(|progress| *progress > 0.0 && state.charge_percent >= PROMOTION_FLOOR)
             {
                 format!("PROMOTION  {:.0}%", progress * 100.0)
             } else if gauge.net_gain(deck) {

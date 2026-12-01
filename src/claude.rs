@@ -350,14 +350,14 @@ impl Live {
 
     fn send_turn(&mut self, prompt: String) -> Result<()> {
         self.pipe.send(
-            json!({"type":"user","message":{"role":"user","content":prompt},
+            json!({"type":"user","message":{"role":"user","content":&prompt},
             "parent_tool_use_id":null,"session_id":""}),
         )?;
         self.running = true;
         self.resumable = true;
         self.turn_settings = Some(self.confirmed.clone());
         self.interrupt_id = None;
-        self.ui.begin_turn();
+        self.ui.begin_turn(&prompt);
         Ok(())
     }
 

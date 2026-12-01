@@ -287,9 +287,11 @@ impl Session {
         self.restored_prompt = Some(prompt);
     }
 
-    pub fn begin_turn(&mut self) {
+    /// Starts a turn's transcript with the operator's prompt.
+    pub fn begin_turn(&mut self, prompt: &str) {
         self.output.clear();
         self.message_start = 0;
+        self.finish_message(&format!("› {}", prompt.trim()));
         self.turn_result = None;
         self.usage_latest = None;
     }

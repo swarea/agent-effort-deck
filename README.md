@@ -57,6 +57,8 @@ look.
 AED starts the agent's own CLI with your existing sign-in and settings, and
 becomes the only client allowed to change its model and effort.
 
+![A real Claude Code session under AED: the deck idles while the prompt is written, turns critical during the turn and downgrades Sonnet to Haiku. The host confirms Haiku while the response already in progress is still served by Sonnet.](docs/live.gif)
+
 ```sh
 aed run claude                         # opus, sonnet, haiku
 aed run claude --tiers sonnet,haiku --instrument stove

@@ -60,6 +60,11 @@ scripts/record.py docs/pump.gif 42x26 "until:CRITICAL,wait:1.2,tap:3:0.22,until:
 scripts/record.py docs/stove.gif 42x26 "wait:1.5,tap:1:0.3,until:+,wait:2.5,tap:2:0.5,wait:0.4,key: ,wait:9" -- target/release/aed demo --instrument stove --initial 35 --cycle 30
 ```
 
+`docs/live.gif` is a real Claude Code session on a small sample project,
+recorded the same way with `aed run claude --tiers sonnet,haiku --initial 6
+--cycle 40 --grace 3`. It uses the recorder's account and quota; re-record
+it only when the session view changes.
+
 ## Packaging
 
 `scripts/package.sh --snapshot` builds an archive for the host target, or

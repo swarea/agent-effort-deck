@@ -131,9 +131,13 @@ def main():
             sys.exit(f"unknown step {step!r}")
     os.kill(pid, signal.SIGTERM)
     os.waitpid(pid, 0)
-    # Merge identical consecutive frames into one longer frame.
+    # Drop frames before the program first draws, and merge identical
+    # consecutive frames into one longer frame.
+    blank = render(pyte.Screen(cols, rows), font).tobytes()
+    while frames and frames[0].tobytes() == blank:
+        frames.pop(0)
     kept, durations = [], []
-    for frame in frames[1:]:
+    for frame in frames:
         if kept and frame.tobytes() == kept[-1].tobytes():
             durations[-1] += int(FRAME_SECONDS * 1000)
         else:
