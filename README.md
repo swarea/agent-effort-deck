@@ -12,7 +12,7 @@ instrument and it keeps its strongest model and effort. Leave it alone and
 the deck lowers its effort, then moves it to a smaller model. Your
 interaction changes what the agent actually runs on.
 
-![AED in a terminal: the operator pumps, recovers from critical charge, then downgrades and promotes.](docs/pump.gif)
+![The pump in the credential-free demo: charge drains to critical, the operator recovers it once, then lets Opus downgrade to Sonnet and pumps it straight back up.](docs/pump.gif)
 
 > **Status: unreleased (0.1.0).** There is no release or package yet; build
 > from a checkout. Verified on Linux and WSL2 with Claude Code 2.1.330–2.1.333
@@ -49,6 +49,8 @@ look.
   down, strongest at first. The firebox holds three logs. A log about
   every half minute keeps an agent charged: longer, more relaxed operation
   that you plan ahead.
+
+![The stove in the demo: one log catches, two more follow, a fourth is refused, and the fire outpaces the drain.](docs/stove.gif)
 
 ## Govern a real agent
 

@@ -324,6 +324,19 @@ struct Gauge<'a> {
     drain: f64,
 }
 
+impl Gauge<'_> {
+    /// The instrument supplies charge faster than the deck drains it.
+    fn net_gain(&self, deck: &Deck) -> bool {
+        let Instrument::Stove {
+            output_per_second, ..
+        } = self.instrument
+        else {
+            return false;
+        };
+        *output_per_second > 100.0 / deck.tuning().cycle_seconds * self.drain
+    }
+}
+
 struct Frame {
     lines: Vec<Line>,
     controls: Controls,
@@ -522,6 +535,8 @@ fn instrument(
                 .filter(|_| state.charge_percent >= PROMOTION_FLOOR)
             {
                 format!("PROMOTION  {:.0}%", progress * 100.0)
+            } else if gauge.net_gain(deck) {
+                "BURNING".into()
             } else if gauge.drain < 1.0 {
                 format!("IDLE   {:.0}% DRAIN", gauge.drain * 100.0)
             } else {
