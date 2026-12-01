@@ -258,6 +258,35 @@ impl Deck {
         }
     }
 
+    /// Advances by `elapsed` deck time while `inflow` percent arrives evenly
+    /// over the same span. Supply and drain are combined into one net rate,
+    /// so the result does not depend on which is applied first; when the net
+    /// rate reaches zero inside the span, the grace period starts at that
+    /// instant.
+    pub fn advance_with(&mut self, elapsed: Duration, inflow: f64) {
+        let seconds = elapsed.as_secs_f64();
+        let rate = 100.0 / self.tuning.cycle_seconds;
+        let drain = rate * seconds;
+        let closing = rate - inflow / seconds.max(f64::MIN_POSITIVE);
+        if self.condition != Condition::Available || inflow <= 0.0 || seconds <= 0.0 {
+            self.advance(elapsed);
+            self.supply(inflow);
+        } else if self.charge + inflow - drain > 1e-12 || closing <= 0.0 {
+            let net = inflow - drain;
+            if net >= 0.0 {
+                self.supply(net);
+            } else {
+                self.advance(Duration::from_secs_f64(-net / rate));
+            }
+        } else {
+            // The charge reaches zero at `zero` seconds into the span.
+            let zero = (self.charge / closing).min(seconds);
+            self.advance(Duration::from_secs_f64(self.charge / rate));
+            self.advance(Duration::from_secs_f64(seconds - zero));
+            self.supply(inflow * (seconds - zero) / seconds);
+        }
+    }
+
     pub fn supply(&mut self, percent: f64) {
         if !percent.is_finite() || percent <= 0.0 {
             return;

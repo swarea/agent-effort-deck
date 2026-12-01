@@ -88,8 +88,8 @@ pub fn advance(deck: &mut Deck, instrument: &mut Instrument, elapsed: Duration, 
     let mut left = elapsed;
     while !left.is_zero() {
         let step = left.min(STEP);
-        deck.advance(step.mul_f64(drain));
-        instrument.advance(deck, step);
+        let inflow = instrument.release(step);
+        deck.advance_with(step.mul_f64(drain), inflow);
         left -= step;
     }
 }
@@ -211,8 +211,18 @@ impl Instrument {
         }
     }
 
-    /// Advances the instrument in real time and supplies what it released.
+    /// Advances the instrument alone and supplies what it released.
+    #[cfg(test)]
     pub fn advance(&mut self, deck: &mut Deck, elapsed: Duration) {
+        let released = self.release(elapsed);
+        if released > 0.0 {
+            deck.supply(released);
+        }
+    }
+
+    /// Advances the instrument in real time and returns the charge it
+    /// released, for the caller to supply.
+    pub fn release(&mut self, elapsed: Duration) -> f64 {
         if let Self::Clockwork {
             stored_percent,
             release_per_second,
@@ -226,10 +236,7 @@ impl Instrument {
             if seconds > 0.0 {
                 *output_per_second = released / seconds;
             }
-            if released > 0.0 {
-                deck.supply(released);
-            }
-            return;
+            return released;
         }
         let Self::Stove {
             fuel_percent,
@@ -239,7 +246,7 @@ impl Instrument {
             output_per_second,
         } = self
         else {
-            return;
+            return 0.0;
         };
         let burn_seconds = if *damper_open {
             *burn_seconds / DAMPER_FACTOR
@@ -270,9 +277,7 @@ impl Instrument {
         if total > 0.0 {
             *output_per_second = released / total;
         }
-        if released > 0.0 {
-            deck.supply(released);
-        }
+        released
     }
 
     /// Fuel in the firebox as a share of its capacity, 0–1.
@@ -429,6 +434,42 @@ mod tests {
             1,
             "an unlit log keeps its remaining ignition time"
         );
+    }
+
+    #[test]
+    fn a_log_catching_at_zero_gives_the_same_critical_time_at_any_frame_rate() {
+        let tuning = Tuning {
+            // Reaches 0.03% just as the first log catches, at three seconds.
+            initial_percent: 3.0 * 100.0 / 90.0 + 0.03,
+            ..Tuning::default()
+        };
+        let critical_at = |frame_ms: u64| {
+            let mut deck = Deck::demo(tuning).unwrap();
+            let mut stove = Instrument::new(Kind::Stove, tuning);
+            stove.actuate(&mut deck);
+            let mut now = 0;
+            while now < 30_000 {
+                advance(&mut deck, &mut stove, Duration::from_millis(frame_ms), 1.0);
+                now += frame_ms;
+                if matches!(
+                    deck.snapshot().condition,
+                    crate::engine::Condition::Critical { .. }
+                ) {
+                    return Some(now);
+                }
+            }
+            None
+        };
+        let steady = critical_at(1);
+        for frame in [16, 33, 50, 125] {
+            let other = critical_at(frame);
+            let apart = match (steady, other) {
+                (Some(a), Some(b)) => a.abs_diff(b),
+                (None, None) => 0,
+                _ => u64::MAX,
+            };
+            assert!(apart <= 125, "{frame} ms frames: {other:?} vs {steady:?}");
+        }
     }
 
     #[test]
