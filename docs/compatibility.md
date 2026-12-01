@@ -91,6 +91,10 @@ an empty or scratch working directory.
   sequence; switching cost depends on whether the target model's cache is
   warm, and the host's estimate is an upper bound.
 
+The estimate in the preceding entry covered the potential re-cache for that
+switch. The comparison in that run does not establish a general upper
+bound on cache writes or switch cost.
+
 ### 2026-12-01 · Claude Code 2.1.330 · continuity and awareness
 
 - **Observed.** A session closed and resumed with `aed run claude --resume`
@@ -157,3 +161,36 @@ cycle and no operator.
   uncreated and the turn completed.
 - **Does not establish.** How Codex counts cached input, since none was
   cached in this run.
+
+
+### 2026-12-01 to 2026-12-02 · Installed hosts and native session boundaries
+
+- **Host-reported.** Claude Code 2.1.330 `initialize` provided aliases,
+  resolved models and model-specific effort lists. One older model omitted
+  effort levels. `get_settings` independently reported the effective model
+  and effort. The native auth command and initialization described the
+  active provider. AED does not retain the account identity fields.
+- **Host-reported.** Codex CLI 0.172.0 returned its configured model through
+  `config/read` and advertised a catalog with per-model effort lists
+  through `model/list`. `account/read` reported the authentication
+  requirement separately. A single `account/rateLimits/read` probe
+  returned multiple buckets, including the legacy single-bucket view, and
+  an explicit `ordinaryUsageAllowed` field. The generated schema exposes
+  `account/updated` and `account/rateLimits/updated`. The CLI rejected
+  `--profile` for `app-server`; AED's home selector uses `CODEX_HOME`.
+- **Observed.** A short managed turn ran and resumed on Claude Code with
+  `claude-haiku-5-5` and on Codex with `gpt-6-luna`. Both hosts confirmed
+  `high`. Claude reported the serving model. Codex reported no reroute.
+  The effective default also opened on both hosts without starting a turn.
+- **Observed.** Claude Code's native fork recalled a marker from a closed,
+  unmanaged conversation under a distinct managed session ID.
+- **Tested.** Restricted startup catalogs, fixed single-effort tiers,
+  sign-in failure, refused resumes with a different native home or
+  provider, native read-only/never approval settings, provider-block drain, and SIGTERM
+  during a stalled startup use credential-free fixtures. The unattended
+  catch-up regression covers years of elapsed deck time. A separate
+  completed-turn fixture restored the terminal after SIGSTOP, SIGCONT,
+  and SIGTERM. The original CPU incident was not reproduced.
+- **Observed.** A Herdr pane displayed the revised Stove. A key press added
+  fuel and the damper control visibly changed state. Pseudo-terminal
+  captures also show the 40×16 layout.

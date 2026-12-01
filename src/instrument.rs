@@ -77,20 +77,17 @@ pub enum Instrument {
     },
 }
 
-/// The longest span the deck and an instrument advance apart.
-const STEP: Duration = Duration::from_millis(50);
-
-/// Advances the deck and the instrument together over one interval. Both
-/// move in short alternating steps, so a long interval, such as a stalled
-/// terminal or a busy machine, gives the same transitions as many short
-/// ones. `drain` scales the deck's time; the instrument runs in real time.
+/// Constant and zero output advance up to their next mechanical boundary.
+/// Approximate the stove's exponential release using its exact integral over
+/// short spans. Scale spans for slow burns so catch-up work stays bounded.
 pub fn advance(deck: &mut Deck, instrument: &mut Instrument, elapsed: Duration, drain: f64) {
     let mut left = elapsed;
+    let drain_per_second = 100.0 / deck.tuning().cycle_seconds * drain;
     while !left.is_zero() {
-        let step = left.min(STEP);
-        let inflow = instrument.release(step);
-        deck.advance_with(step.mul_f64(drain), inflow);
-        left -= step;
+        let span = instrument.next_span(left, drain_per_second);
+        let inflow = instrument.release(span);
+        deck.advance_with(span, drain, inflow);
+        left -= span;
     }
 }
 
@@ -113,6 +110,82 @@ impl Instrument {
                 output_per_second: 0.0,
                 turns: 0,
             },
+        }
+    }
+
+    fn next_span(&self, remaining: Duration, drain_per_second: f64) -> Duration {
+        let seconds = match self {
+            Self::Clockwork {
+                stored_percent,
+                release_per_second,
+                ..
+            } if *stored_percent > 0.0 => stored_percent / release_per_second,
+            Self::Stove {
+                fuel_percent,
+                kindling,
+                burn_seconds,
+                damper_open,
+                ..
+            } => {
+                let ignition = kindling.iter().copied().fold(f64::INFINITY, f64::min);
+                if *fuel_percent == 0.0 {
+                    ignition
+                } else {
+                    let burn = if *damper_open {
+                        burn_seconds / DAMPER_FACTOR
+                    } else {
+                        *burn_seconds
+                    };
+                    let mut span = ignition.min((burn / 1000.0).max(0.05));
+                    let output = fuel_percent / burn;
+                    if output > drain_per_second && drain_per_second > 0.0 {
+                        // Split where the stove switches from net supply to net drain.
+                        let balance = burn * (output / drain_per_second).ln();
+                        if balance > 1e-9 {
+                            span = span.min(balance);
+                        }
+                    }
+                    span
+                }
+            }
+            _ => return remaining,
+        };
+        if seconds >= remaining.as_secs_f64() {
+            remaining
+        } else {
+            Duration::from_secs_f64(seconds.max(1e-9)).min(remaining)
+        }
+    }
+
+    pub fn valid(&self) -> bool {
+        let positive = |value: f64| value.is_finite() && value > 0.0;
+        match self {
+            Self::Pump { stroke_percent } => (0.1..=100.0).contains(stroke_percent),
+            Self::Stove {
+                fuel_percent,
+                kindling,
+                burn_seconds,
+                output_per_second,
+                ..
+            } => {
+                (0.0..=FIREBOX_PERCENT + 1e-9).contains(fuel_percent)
+                    && kindling.len() <= 3
+                    && kindling
+                        .iter()
+                        .all(|wait| (0.0..=IGNITION_SECONDS).contains(wait))
+                    && (BURN_SHARE_OF_CYCLE..=86_400.0 * BURN_SHARE_OF_CYCLE).contains(burn_seconds)
+                    && output_per_second.is_finite()
+            }
+            Self::Clockwork {
+                stored_percent,
+                release_per_second,
+                output_per_second,
+                ..
+            } => {
+                (0.0..=SPRING_PERCENT).contains(stored_percent)
+                    && positive(*release_per_second)
+                    && output_per_second.is_finite()
+            }
         }
     }
 
@@ -260,7 +333,7 @@ impl Instrument {
         while left > 0.0 {
             let next = kindling.iter().copied().fold(f64::INFINITY, f64::min);
             let span = next.min(left);
-            let burned = *fuel_percent * (1.0 - (-span / burn_seconds).exp());
+            let burned = *fuel_percent * -(-span / burn_seconds).exp_m1();
             *fuel_percent -= burned;
             released += burned;
             left -= span;
@@ -469,6 +542,30 @@ mod tests {
                 _ => u64::MAX,
             };
             assert!(apart <= 125, "{frame} ms frames: {other:?} vs {steady:?}");
+        }
+    }
+
+    #[test]
+    fn unattended_catch_up_consumes_finite_supply_then_advances_the_rest() {
+        for kind in [Kind::Pump, Kind::Stove, Kind::Clockwork] {
+            let tuning = Tuning {
+                cycle_seconds: 86_400.0,
+                ..Tuning::default()
+            };
+            let mut deck = Deck::demo(tuning).unwrap();
+            let mut instrument = Instrument::new(kind, tuning);
+            instrument.actuate(&mut deck);
+            advance(
+                &mut deck,
+                &mut instrument,
+                Duration::from_secs(10 * 365 * 86_400),
+                1.0,
+            );
+            assert_eq!(
+                deck.snapshot().condition,
+                crate::engine::Condition::Exhausted
+            );
+            assert_eq!(instrument.stored_percent(), 0.0);
         }
     }
 

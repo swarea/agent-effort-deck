@@ -4,6 +4,15 @@
 
 The first version, not yet released.
 
+- Start on the native configured model and select alternate native homes
+  per invocation. Fork a closed Claude Code conversation into a new deck.
+- Inherit Codex's native execution and approval settings. Pause drain when
+  the host reports a provider block.
+- Advance empty instruments directly across long scheduling gaps. Save the
+  deck on disconnect and cancel stalled startup promptly on a signal.
+- Open on the instrument, edit multiline prompts, and choose a horizontal
+  gauge or monochrome palette.
+
 - Three instruments. The **pump** supplies charge with each stroke. The
   **stove** burns logs down over time from a three-log firebox, with a
   damper that trades burn time for heat. The **clockwork** winds while its
@@ -19,8 +28,8 @@ The first version, not yet released.
   Codex thread from its next turn.
 - Sessions continue with their exact deck and the instrument's stored
   fuel or spring: `aed run claude --resume`, `aed run codex --resume`,
-  `aed sessions`. If the host has dropped a recorded model, `--tiers`
-  chooses new ones without refilling the deck. `aed watch` follows a
+  `aed sessions`. `--tiers` replaces the policy explicitly without
+  refilling the deck. `aed watch` follows a
   session read-only from another pane, or as JSON lines.
 - The agent can read the deck and ask the operator for resources. A
   request never adds charge. Claude Code tells the agent when its tier

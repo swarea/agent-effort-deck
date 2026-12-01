@@ -10,9 +10,9 @@ use anyhow::{Result, ensure};
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
     event::{
-        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind,
-        KeyModifiers, KeyboardEnhancementFlags, MouseButton, MouseEventKind,
-        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+        self, DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
+        Event, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton,
+        MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute, queue,
     style::{Attribute, Color, Print, SetAttribute, SetForegroundColor},
@@ -25,6 +25,10 @@ use serde_json::{Value, json};
 use std::{
     fs::File,
     io::{self, Stdout, Write},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use unicode_segmentation::UnicodeSegmentation;
@@ -32,16 +36,15 @@ use unicode_width::UnicodeWidthStr;
 
 type Live = dyn Agent;
 
-#[cfg(unix)]
 pub struct Signals {
-    pending: signal_hook::iterator::Signals,
+    status: Arc<AtomicUsize>,
+    #[cfg(unix)]
+    registrations: Vec<signal_hook::SigId>,
 }
-
-#[cfg(not(unix))]
-pub struct Signals;
 
 impl Signals {
     pub fn new() -> Result<Self> {
+        let status = Arc::new(AtomicUsize::new(0));
         #[cfg(unix)]
         {
             use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTSTP};
@@ -52,23 +55,41 @@ impl Signals {
                     "bring AED to the foreground before opening the instrument"
                 );
             }
-            Ok(Self {
-                pending: signal_hook::iterator::Signals::new([
-                    SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTSTP,
-                ])?,
-            })
+            let mut signals = Self {
+                status,
+                registrations: Vec::new(),
+            };
+            for signal in [SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTSTP] {
+                signals
+                    .registrations
+                    .push(signal_hook::flag::register_usize(
+                        signal,
+                        signals.status.clone(),
+                        128 + signal as usize,
+                    )?);
+            }
+            Ok(signals)
         }
         #[cfg(not(unix))]
-        Ok(Self)
+        Ok(Self { status })
     }
 
-    fn exit_code(&mut self) -> Option<i32> {
-        #[cfg(unix)]
-        {
-            self.pending.pending().next().map(|signal| 128 + signal)
+    pub fn flag(&self) -> Arc<AtomicUsize> {
+        self.status.clone()
+    }
+
+    pub fn exit_code(&self) -> Option<i32> {
+        let code = self.status.load(Ordering::Relaxed) as i32;
+        (code != 0).then_some(code)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Signals {
+    fn drop(&mut self) {
+        for signal in self.registrations.drain(..) {
+            signal_hook::low_level::unregister(signal);
         }
-        #[cfg(not(unix))]
-        None
     }
 }
 
@@ -134,14 +155,14 @@ struct Screen {
 }
 
 impl Screen {
-    fn open(mouse: bool) -> Result<Self> {
+    fn open(mouse: bool, monochrome: bool) -> Result<Self> {
         terminal::enable_raw_mode()?;
         let mut screen = Self {
             out: io::stdout(),
             mouse,
             exact_keys: terminal::supports_keyboard_enhancement().unwrap_or(false),
             pushed_keys: false,
-            color: std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty()),
+            color: !monochrome && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty()),
             extended_color: std::env::var("TERM").is_ok_and(|term| term.contains("256color"))
                 || std::env::var_os("COLORTERM").is_some(),
             previous: Vec::new(),
@@ -152,7 +173,8 @@ impl Screen {
             EnterAlternateScreen,
             Clear(ClearType::All),
             Hide,
-            EnableBracketedPaste
+            EnableBracketedPaste,
+            EnableFocusChange
         )?;
         if mouse {
             // Clicks and drags only (1000, 1002, SGR 1006): hover reports
@@ -236,6 +258,7 @@ impl Drop for Screen {
             self.out,
             EndSynchronizedUpdate,
             DisableBracketedPaste,
+            DisableFocusChange,
             Show,
             LeaveAlternateScreen
         );
@@ -373,6 +396,8 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 struct View {
     composing: bool,
     draft: String,
+    caret: usize,
+    compact: bool,
     response_view: bool,
     scroll: usize,
     approval_scroll: usize,
@@ -384,6 +409,37 @@ struct View {
     crank: Option<u16>,
     model_change: Option<(Instant, String)>,
     strokes: u64,
+}
+
+impl View {
+    fn insert(&mut self, text: &str) {
+        self.draft.insert_str(self.caret, text);
+        self.caret += text.len();
+        // Inserting a combining character or joiner can join the next glyph.
+        if self.caret < self.draft.len() {
+            self.caret = self
+                .draft
+                .grapheme_indices(true)
+                .map(|(offset, _)| offset)
+                .find(|offset| *offset >= self.caret)
+                .unwrap_or(self.draft.len());
+        }
+    }
+
+    fn previous_grapheme(&self) -> usize {
+        self.draft[..self.caret]
+            .grapheme_indices(true)
+            .next_back()
+            .map_or(0, |(i, _)| i)
+    }
+
+    fn next_grapheme(&self) -> usize {
+        self.caret
+            + self.draft[self.caret..]
+                .graphemes(true)
+                .next()
+                .map_or(0, str::len)
+    }
 }
 
 /// What the instrument shows besides the deck.
@@ -428,27 +484,6 @@ impl Frame {
             controls: Controls::default(),
         }
     }
-}
-
-fn header(frame: &mut Frame, mode: &str, width: usize) {
-    let mut title = Line::new(
-        Tone::Charge,
-        if width >= 37 {
-            "AED  /  AGENT EFFORT DECK"
-        } else {
-            "AED"
-        },
-    );
-    title.add(
-        Tone::Quiet,
-        if width >= 37 {
-            format!("   {mode}")
-        } else {
-            format!("  /  {mode}")
-        },
-    );
-    frame.lines.push(title);
-    frame.lines.push(Line::new(Tone::Quiet, "─".repeat(width)));
 }
 
 fn spring(instrument: &Instrument) -> Option<Line> {
@@ -531,25 +566,32 @@ fn instrument(
     let mut model = Line::new(Tone::Bright, clean(&state.target.model).replace('\n', " "));
     model.add(
         Tone::Quiet,
-        format!("  {}/{}", state.tier, state.tier_count),
+        if state.tier_count > 1 {
+            format!("  {}/{}", state.tier, state.tier_count)
+        } else {
+            String::new()
+        },
     );
     frame.lines.push(model);
+    let efforts = &deck.tier().efforts;
     let mut charge = Line::new(tone, format!("{:>3}%", state.charge_percent.ceil() as u8));
     charge.add(
         Tone::Plain,
         format!("  {}", clean(&state.target.effort).replace('\n', " ")),
     );
+    if efforts.len() == 1 {
+        charge.add(Tone::Quiet, " · fixed");
+    }
     frame.lines.push(charge);
-    let efforts = &deck.tier().efforts;
     let firebox = firebox(gauge.instrument).or_else(|| spring(gauge.instrument));
     let extra = usize::from(firebox.is_some());
     // The gauge needs a row per effort label and a little room to move.
     let gauge_rows = height.saturating_sub(7 + extra);
-    if width >= 25 && gauge_rows >= (efforts.len() + 1).max(5) {
+    if !view.compact && width >= 25 && gauge_rows >= (efforts.len() + 1).max(5) {
         let rows = gauge_rows.min(22);
         let gauge_width = if width >= 39 { 13 } else { 8 };
         let mut labels = vec![None; rows];
-        for (i, label) in efforts.iter().enumerate() {
+        for (i, label) in efforts.iter().enumerate().filter(|_| efforts.len() > 1) {
             let boundary = effort_threshold(i, efforts.len());
             let row = rows - 1 - (boundary * rows as f64 / 100.0).floor() as usize;
             labels[row] = Some(label);
@@ -561,10 +603,9 @@ fn instrument(
         } else {
             Tone::Warning
         };
-        frame.lines.push(Line::new(
-            edge,
-            format!("  ┌{}┐   EFFORT", "─".repeat(gauge_width)),
-        ));
+        frame
+            .lines
+            .push(Line::new(edge, format!("  ┌{}┐", "─".repeat(gauge_width))));
         for (row, label) in labels.into_iter().enumerate() {
             let units = ((fill - (rows - row - 1) as f64) * 8.0)
                 .round()
@@ -657,6 +698,8 @@ fn instrument(
                     Kind::Clockwork => "RUNNING".into(),
                     _ => "BURNING".into(),
                 }
+            } else if gauge.drain == 0.0 {
+                "DRAIN PAUSED".into()
             } else if gauge.drain < 1.0 {
                 format!("IDLE   {:.0}% DRAIN", gauge.drain * 100.0)
             } else {
@@ -735,39 +778,68 @@ fn response(
     width: usize,
     height: usize,
 ) {
-    frame.lines.push(host_label(agent, deck));
+    let first_row = frame.lines.len();
     let host = agent.state(deck);
     let state = match host.phase {
+        _ if host.activity == Activity::Blocked => "Blocked",
         "configuring" => "Confirming settings",
         "starting" => "Starting turn",
-        "running" => "Turn in progress",
+        "running" => "Working",
         _ if host.transition_rejected => "Request rejected",
-        _ => "Ready for prompt",
-    };
-    let settings_note = match (host.applies_at, &host.observed_model) {
-        (Boundary::NextTurn, Some(model)) => format!(" · Host rerouted to {model}"),
-        (Boundary::NextTurn, None) => " · Confirmed at turn start".into(),
-        (Boundary::NextModelCall, Some(model)) => format!(" · Served by {model}"),
-        (Boundary::NextModelCall, None) => " · Applies at next model call".into(),
+        _ if agent.ui().turn_result.is_some() => "Finished",
+        _ => "Ready",
     };
     frame.lines.push(Line::new(
-        if host.observed_mismatch {
+        if host.activity == Activity::Blocked {
             Tone::Warning
         } else {
             Tone::Quiet
         },
-        format!(
-            "{state}{}{}",
-            clean(&settings_note).replace('\n', " "),
-            if host.observed_mismatch {
-                " ≠ host settings"
-            } else {
-                ""
-            }
-        ),
+        format!("LIVE · {} · {state}", agent.name()),
     ));
+    if host.pending || host.observed_mismatch {
+        frame.lines.push(host_label(agent, deck));
+    }
+    if view.response_view
+        && let Some(requested) = &host.requested
+        && *requested != host.confirmed
+        && *requested != deck.target()
+    {
+        frame.lines.push(Line::new(
+            Tone::Accent,
+            format!(
+                "REQUESTED  {} / {}",
+                clean(&requested.model).replace('\n', " "),
+                clean(&requested.effort).replace('\n', " ")
+            ),
+        ));
+    }
+    if view.response_view
+        && let Some(model) = &host.observed_model
+    {
+        let label = match host.applies_at {
+            Boundary::NextTurn => "Rerouted to",
+            Boundary::NextModelCall => "Served by",
+        };
+        frame.lines.push(Line::new(
+            Tone::Quiet,
+            format!("{label} {}", clean(model).replace('\n', " ")),
+        ));
+    }
+    frame.lines.truncate(first_row + height);
+    let heading_rows = frame.lines.len() - first_row;
     let mut footer = Vec::new();
-    if !agent.ui().notice.is_empty() {
+    if let Some(issue) = &host.host_issue
+        && host.activity == Activity::Blocked
+    {
+        footer.extend(
+            wrap(&issue.notice(agent.name()), width)
+                .into_iter()
+                .take(2)
+                .map(|row| Line::new(Tone::Warning, row)),
+        );
+    }
+    if !agent.ui().notice.is_empty() && host.activity != Activity::Blocked {
         footer.extend(
             wrap(&agent.ui().notice, width)
                 .into_iter()
@@ -812,40 +884,33 @@ fn response(
         );
     }
     if view.composing {
-        let draft = wrap(&view.draft, width.saturating_sub(2).max(1));
-        let start = draft.len().saturating_sub(3);
+        let mut marked = view.draft.clone();
+        marked.insert(view.caret, '▏');
+        let draft = wrap(&marked, width.saturating_sub(2).max(1));
+        let caret_row = wrap(
+            &marked[..view.caret + '▏'.len_utf8()],
+            width.saturating_sub(2).max(1),
+        )
+        .len()
+        .saturating_sub(1);
+        let start = caret_row
+            .saturating_sub(1)
+            .min(draft.len().saturating_sub(3));
         footer.extend(
             draft[start..]
                 .iter()
+                .take(3)
                 .map(|row| Line::new(Tone::Bright, format!("› {row}"))),
         );
-        if let Some(last) = footer.last_mut() {
-            last.add(Tone::Accent, "▏");
-        }
-        footer.push(Line::new(Tone::Quiet, "Enter Send   Esc Back   F2 Pump"));
+        footer.push(Line::new(Tone::Quiet, "Enter Send   Alt+Enter Line break"));
     } else if agent.ready() {
         footer.push(Line::new(Tone::Charge, "Enter Prompt   PgUp/PgDn Scroll"));
     } else {
         footer.push(Line::new(Tone::Quiet, "Esc Interrupt   PgUp/PgDn Scroll"));
     }
-    if height <= 2 {
-        if view.composing && height == 2 {
-            frame.lines.pop();
-            frame.lines.pop();
-            frame.lines.extend(
-                footer
-                    .into_iter()
-                    .rev()
-                    .take(2)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev(),
-            );
-        }
-        return;
-    }
-    let keep_footer = (height - 2).min(footer.len());
-    let output_rows = height - 2 - keep_footer;
+    let room = height.saturating_sub(heading_rows);
+    let keep_footer = room.min(footer.len());
+    let output_rows = room - keep_footer;
     if output_rows > 0 {
         let rows = wrap(&agent.ui().output, width);
         let scroll = view.scroll.min(rows.len().saturating_sub(output_rows));
@@ -955,12 +1020,7 @@ fn layout(
         };
         frame.lines.push(Line::new(tone, status));
     } else {
-        let mode = agent.map_or_else(
-            || "SIMULATION".to_owned(),
-            |agent| format!("LIVE · {}", agent.name()),
-        );
-        header(&mut frame, &mode, width);
-        let room = height - 3;
+        let room = height - 1;
         let side_by_side = agent.is_some() && width >= 86;
         if let Some(agent) = agent.filter(|agent| !agent.ui().approvals.is_empty()) {
             approval(&mut frame, agent, deck, view, width, room);
@@ -980,29 +1040,33 @@ fn layout(
             };
             frame.lines.push(Line::new(
                 tone,
-                format!("{condition}  {}  TARGET", clean(&snapshot.target.model)),
+                format!(
+                    "{condition}  {} / {}",
+                    clean(&snapshot.target.model).replace('\n', " "),
+                    clean(&snapshot.target.effort).replace('\n', " ")
+                ),
             ));
             response(&mut frame, agent, deck, view, width, room - 1);
         } else {
             let instrument_width = if side_by_side { 37 } else { width };
             let reserve = if agent.is_some() && !side_by_side {
-                if room >= 21 { 6 } else { 3 }
+                if room >= 21 {
+                    7
+                } else if room >= 12 {
+                    5
+                } else {
+                    2
+                }
             } else {
                 0
             };
             let mut instrument =
                 instrument(deck, gauge, view, instrument_width, room - reserve, animate);
-            if agent.is_some() {
-                instrument.lines[0].add(Tone::Quiet, "  TARGET");
+            if agent.is_some_and(|agent| agent.state(deck).pending) {
+                instrument.lines[0].add(Tone::Accent, "  → TARGET");
             }
-            frame.controls.pump = instrument
-                .controls
-                .pump
-                .map(|(row, left, right)| (row + 2, left, right));
-            frame.controls.secondary = instrument
-                .controls
-                .secondary
-                .map(|(row, left, right)| (row + 2, left, right));
+            frame.controls.pump = instrument.controls.pump;
+            frame.controls.secondary = instrument.controls.secondary;
             if side_by_side {
                 let mut right = Frame::new();
                 response(
@@ -1032,19 +1096,24 @@ fn layout(
                 }
             }
         }
-        while frame.lines.len() < height - 1 {
-            frame.lines.push(Line::default());
-        }
-        frame.lines.truncate(height - 1);
-        let verb = match gauge.instrument.kind() {
-            Kind::Pump => "pump",
-            Kind::Stove => "add a log",
-            Kind::Clockwork => "wind",
-        };
-        let shortcuts = if agent.is_some() {
-            format!("Space {verb}   Tab View   Ctrl+C Quit")
+        if agent.is_some() {
+            frame.lines.resize_with(height - 1, Line::default);
         } else {
-            format!("Space or click: {verb}   Q Quit")
+            frame.lines.truncate(height - 1);
+            if frame.lines.len() < height - 1 {
+                frame.lines.push(Line::default());
+            }
+        }
+        let shortcuts = if agent.is_some() {
+            if view.composing {
+                "Esc Back   F2 Supply   Ctrl+C Quit"
+            } else if view.response_view {
+                "Tab Gauge   F2 Supply   Ctrl+C Quit"
+            } else {
+                "Tab Response   Ctrl+C Quit"
+            }
+        } else {
+            "Q Quit"
         };
         frame.lines.push(Line::new(Tone::Quiet, shortcuts));
     }
@@ -1140,15 +1209,17 @@ impl Recording {
 
 pub fn run(
     mut deck: Deck,
-    mut agent: Option<Box<Live>>,
-    options: Options,
+    agent: Option<Box<Live>>,
+    mut options: Options,
     log: Option<File>,
-    signals: &mut Signals,
+    signals: &Signals,
 ) -> Result<i32> {
+    let mut keeper = Keeper::new(options.lock.take(), options.environment.clone())?;
+    let mut agent = agent;
     if let Some(code) = signals.exit_code() {
         return Ok(code);
     }
-    let mut screen = Screen::open(!options.no_mouse)?;
+    let mut screen = Screen::open(!options.no_mouse, options.monochrome)?;
     let kind = options.instrument.unwrap_or(Kind::Pump);
     // A resumed instrument keeps its fuel or spring; another one starts empty.
     let mut instrument = match options.instrument_state.clone() {
@@ -1160,7 +1231,7 @@ pub fn run(
         && state.load() > 0.0
     {
         agent.ui_mut().notice = format!(
-            "The {}'s stored supply stays with it; the {} starts empty.",
+            "Switched instruments. The {}'s stored supply was cleared and the {} starts empty.",
             state.name().to_ascii_lowercase(),
             instrument.name().to_ascii_lowercase()
         );
@@ -1171,10 +1242,9 @@ pub fn run(
         / 100.0;
     let mut view = View {
         exact_keys: screen.exact_keys,
+        compact: options.compact,
         ..View::default()
     };
-    let mut options = options;
-    let mut keeper = Keeper::new(options.lock.take())?;
     let start = Instant::now();
     let mut clock = start;
     let mut recording = log
@@ -1192,109 +1262,121 @@ pub fn run(
     let mut approval_id = None;
     let mut controls = Controls::default();
     let mut last_model = deck.tier().model.clone();
-    let code = loop {
-        let now = Instant::now();
-        let elapsed = now.duration_since(clock);
-        // Deck time runs slower while the agent waits on the operator.
-        let drain = match agent.as_deref().map(Agent::activity) {
-            Some(Activity::Waiting) => idle_drain,
-            _ => 1.0,
-        };
-        crate::instrument::advance(&mut deck, &mut instrument, elapsed, drain);
-        clock = now;
-        if let Some(code) = signals.exit_code() {
-            break code;
-        }
-        if let Some(agent) = &mut agent {
-            agent.poll(&deck)?;
-            agent.ui_mut().track_request(&deck);
-            keeper.keep(&deck, &instrument, idle_drain, agent.as_mut(), false);
-            if let Some(draft) = agent.ui_mut().restored_prompt.take() {
-                view.draft = draft;
-                view.composing = true;
+    let drain_for = |agent: Option<&Live>| match agent.map(Agent::activity) {
+        Some(Activity::Waiting) => idle_drain,
+        Some(Activity::Blocked) => 0.0,
+        _ => 1.0,
+    };
+    let result = (|| -> Result<i32> {
+        let code = loop {
+            if let Some(code) = signals.exit_code() {
+                break code;
             }
-            let id = agent
-                .ui()
-                .approvals
-                .front()
-                .map(|approval| approval.id.clone());
-            if id != approval_id {
-                view.approval_scroll = 0;
-                approval_id = id;
-            }
-        }
-        let size = terminal::size()?;
-        if size != screen.size {
-            controls = Controls::default();
-        }
-        let mut quit = None;
-        for (input, at) in events.drain(..) {
-            if let Some(code) = dispatch(
-                input,
-                at,
+            let now = Instant::now();
+            let elapsed = now.duration_since(clock);
+            // Deck time runs slower while the agent waits on the operator.
+            crate::instrument::advance(
                 &mut deck,
                 &mut instrument,
-                &mut agent,
-                &mut view,
-                &controls,
-            )? {
-                quit = Some(code);
-                break;
+                elapsed,
+                drain_for(agent.as_deref()),
+            );
+            clock = now;
+            if let Some(agent) = &mut agent {
+                agent.poll(&deck)?;
+                agent.ui_mut().track_request(&deck);
+                keeper.keep(&deck, &instrument, idle_drain, agent.as_mut(), false);
+                if let Some(draft) = agent.ui_mut().restored_prompt.take() {
+                    view.draft = draft;
+                    view.caret = view.draft.len();
+                    view.composing = true;
+                }
+                let id = agent
+                    .ui()
+                    .approvals
+                    .front()
+                    .map(|approval| approval.id.clone());
+                if id != approval_id {
+                    view.approval_scroll = 0;
+                    approval_id = id;
+                }
             }
-        }
-        if let Some(code) = quit {
-            break code;
-        }
-        if last_model != deck.tier().model {
-            let next = &deck.tier().model;
-            let transition = format!("{} → {}", clean(&last_model), clean(next)).replace('\n', " ");
-            view.model_change = Some((now, transition));
-            last_model.clone_from(next);
-        }
-        let gauge = Gauge {
-            instrument: &instrument,
-            drain,
-            motion: !options.reduced_motion,
-        };
-        if let Some(recording) = &mut recording {
-            recording.write(&deck, &gauge, agent.as_deref(), &view, false)?;
-        }
-        let animate = !options.reduced_motion
-            && view
-                .last_stroke
-                .is_some_and(|stroke| stroke.elapsed() < Duration::from_millis(165));
-        let frame = layout(&deck, &gauge, agent.as_deref(), &view, size, animate);
-        screen.draw(size, frame.lines)?;
-        controls = frame.controls;
-        let interval = if animate {
-            40
-        } else if agent.as_deref().is_some_and(|agent| !agent.ready()) {
-            55
-        } else {
-            125
-        };
-        // Take every waiting event, each stamped when it was read, so the
-        // repeat filter sees arrival gaps rather than drawing delays.
-        if event::poll(Duration::from_millis(interval))? {
-            events.push((event::read()?, Instant::now()));
-            while events.len() < 256 && event::poll(Duration::ZERO)? {
+            let size = terminal::size()?;
+            if size != screen.size {
+                controls = Controls::default();
+            }
+            let mut quit = None;
+            for (input, at) in events.drain(..) {
+                if let Some(code) = dispatch(
+                    input,
+                    at,
+                    &mut deck,
+                    &mut instrument,
+                    &mut agent,
+                    &mut view,
+                    &controls,
+                )? {
+                    quit = Some(code);
+                    break;
+                }
+            }
+            if let Some(code) = quit {
+                break code;
+            }
+            if last_model != deck.tier().model {
+                let next = &deck.tier().model;
+                let transition =
+                    format!("{} → {}", clean(&last_model), clean(next)).replace('\n', " ");
+                view.model_change = Some((now, transition));
+                last_model.clone_from(next);
+            }
+            let gauge = Gauge {
+                instrument: &instrument,
+                drain: drain_for(agent.as_deref()),
+                motion: !options.reduced_motion,
+            };
+            if let Some(recording) = &mut recording {
+                recording.write(&deck, &gauge, agent.as_deref(), &view, false)?;
+            }
+            let animate = !options.reduced_motion
+                && view
+                    .last_stroke
+                    .is_some_and(|stroke| stroke.elapsed() < Duration::from_millis(165));
+            let frame = layout(&deck, &gauge, agent.as_deref(), &view, size, animate);
+            screen.draw(size, frame.lines)?;
+            controls = frame.controls;
+            let interval = if animate {
+                40
+            } else if agent.as_deref().is_some_and(|agent| !agent.ready()) {
+                55
+            } else {
+                125
+            };
+            // Take every waiting event, each stamped when it was read, so the
+            // repeat filter sees arrival gaps rather than drawing delays.
+            if event::poll(Duration::from_millis(interval))? {
                 events.push((event::read()?, Instant::now()));
+                while events.len() < 256 && event::poll(Duration::ZERO)? {
+                    events.push((event::read()?, Instant::now()));
+                }
             }
-        }
-    };
+        };
+        Ok(code)
+    })();
+    drop(screen);
     if let Some(agent) = &mut agent {
         keeper.keep(&deck, &instrument, idle_drain, agent.as_mut(), true);
     }
-    if let Some(recording) = &mut recording {
+    let final_record = recording.as_mut().map_or(Ok(()), |recording| {
         let gauge = Gauge {
             instrument: &instrument,
-            drain: 1.0,
+            drain: drain_for(agent.as_deref()),
             motion: false,
         };
-        recording.write(&deck, &gauge, agent.as_deref(), &view, true)?;
-    }
-    drop(screen);
-    Ok(code)
+        recording.write(&deck, &gauge, agent.as_deref(), &view, true)
+    });
+    drop(agent);
+    result.and_then(|code| final_record.map(|()| code))
 }
 
 /// Saves a resumable session's governing state as it changes.
@@ -1303,15 +1385,20 @@ struct Keeper {
     last: Option<(Instant, Value)>,
     failed: bool,
     lock: Option<store::Lock>,
+    environment: Option<store::NativeEnvironment>,
 }
 
 impl Keeper {
-    fn new(lock: Option<store::Lock>) -> Result<Self> {
+    fn new(
+        lock: Option<store::Lock>,
+        environment: Option<store::NativeEnvironment>,
+    ) -> Result<Self> {
         Ok(Self {
             cwd: std::env::current_dir()?,
             last: None,
             failed: false,
             lock,
+            environment,
         })
     }
 
@@ -1328,7 +1415,17 @@ impl Keeper {
             return;
         };
         if self.lock.is_none() {
-            self.lock = store::Lock::acquire(state.host, &native_id).ok();
+            match store::Lock::acquire(state.host, &native_id) {
+                Ok(lock) => self.lock = Some(lock),
+                Err(error) => {
+                    if !self.failed {
+                        agent.ui_mut().notice =
+                            format!("Could not lock the session deck. {error:#}");
+                    }
+                    self.failed = true;
+                    return;
+                }
+            }
         }
         let live = serde_json::json!({
             "host": &state,
@@ -1341,6 +1438,8 @@ impl Keeper {
             native_id,
             host_version: state.host_version.clone(),
             cwd: self.cwd.clone(),
+            environment: self.environment.clone(),
+            routing: agent.routing().clone(),
             instrument: instrument.name().to_ascii_lowercase(),
             instrument_state: Some(instrument.clone()),
             tiers: deck.tiers().to_vec(),
@@ -1379,6 +1478,10 @@ fn dispatch(
     view: &mut View,
     controls: &Controls,
 ) -> Result<Option<i32>> {
+    if matches!(input, Event::FocusLost | Event::Resize(..)) {
+        view.crank = None;
+        return Ok(None);
+    }
     if let Event::Mouse(mouse) = input {
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left)
@@ -1417,7 +1520,7 @@ fn dispatch(
             while !text.is_char_boundary(end) {
                 end -= 1;
             }
-            view.draft.push_str(&text[..end]);
+            view.insert(&text[..end]);
         }
         return Ok(None);
     }
@@ -1431,10 +1534,17 @@ fn dispatch(
         KeyEventKind::Release => return Ok(None),
     };
     // Held keys repeat while typing and scrolling; nothing else acts twice.
-    let editing = view.composing && matches!(key.code, KeyCode::Char(_) | KeyCode::Backspace);
-    let winding = !view.composing
-        && instrument.winds_while_held()
-        && matches!(key.code, KeyCode::Char(' ') | KeyCode::F(2));
+    let editing = view.composing
+        && matches!(
+            key.code,
+            KeyCode::Char(_)
+                | KeyCode::Backspace
+                | KeyCode::Delete
+                | KeyCode::Left
+                | KeyCode::Right
+        );
+    let winding = instrument.winds_while_held()
+        && (key.code == KeyCode::F(2) || (!view.composing && key.code == KeyCode::Char(' ')));
     if repeat && !(editing || winding || matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)) {
         return Ok(None);
     }
@@ -1472,19 +1582,42 @@ fn dispatch(
     if view.composing {
         match key.code {
             KeyCode::Esc => view.composing = false,
+            KeyCode::Enter
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+                    && view.draft.len() < 32_768 =>
+            {
+                view.insert("\n");
+            }
             KeyCode::Enter if !view.draft.trim().is_empty() => {
                 agent
                     .as_mut()
                     .expect("composer requires a live agent")
                     .submit(deck, std::mem::take(&mut view.draft))?;
                 view.composing = false;
+                view.caret = 0;
                 view.response_view = false;
                 view.scroll = 0;
             }
+            KeyCode::Left => view.caret = view.previous_grapheme(),
+            KeyCode::Right => view.caret = view.next_grapheme(),
+            KeyCode::Home => {
+                view.caret = view.draft[..view.caret].rfind('\n').map_or(0, |i| i + 1);
+            }
+            KeyCode::End => {
+                view.caret = view.draft[view.caret..]
+                    .find('\n')
+                    .map_or(view.draft.len(), |i| view.caret + i);
+            }
             KeyCode::Backspace => {
-                if let Some((index, _)) = view.draft.grapheme_indices(true).next_back() {
-                    view.draft.truncate(index);
-                }
+                let previous = view.previous_grapheme();
+                view.draft.replace_range(previous..view.caret, "");
+                view.caret = previous;
+            }
+            KeyCode::Delete => {
+                view.draft
+                    .replace_range(view.caret..view.next_grapheme(), "");
             }
             KeyCode::Char(ch)
                 if !key
@@ -1493,7 +1626,7 @@ fn dispatch(
                     && !ch.is_control()
                     && view.draft.len() + ch.len_utf8() <= 32_768 =>
             {
-                view.draft.push(ch)
+                view.insert(ch.encode_utf8(&mut [0; 4]))
             }
             _ => {}
         }

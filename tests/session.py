@@ -43,8 +43,24 @@ def fixture():
 
     init = next_request("initialize")
     assert init["params"]["capabilities"]["experimentalApi"]
+    if stall := os.getenv("AED_TEST_STALL"):
+        Path(stall).touch()
+        assert not sys.stdin.read()
+        return
     result(init)
     next_request("initialized")
+    account = next_request("account/read")
+    assert account["params"] == {"refreshToken": False}
+    if os.getenv("AED_TEST_NO_AUTH"):
+        result(account, requiresOpenaiAuth=True, account=None)
+        assert not sys.stdin.read()
+        return
+    result(account, requiresOpenaiAuth=False, account=None)
+    config = next_request("config/read")
+    preferred = bool(os.getenv("AED_TEST_CODEX_PREFERRED"))
+    result(config, config={"model": "model-b" if preferred else "model-a",
+                           "developer_instructions": "Fixture native instruction."})
+    catalog = next_request("model/list")
     model_a = {
         "id": "model-a", "model": "model-a", "displayName": "Model A",
         "isDefault": True, "supportedReasoningEfforts": [{"reasoningEffort": "plain"}],
@@ -53,7 +69,6 @@ def fixture():
         "id": "model-b", "model": "model-b", "displayName": "Model B",
         "supportedReasoningEfforts": [{"reasoningEffort": "extra"}],
     }
-    catalog = next_request("model/list")
     result(catalog, data=[model_a], nextCursor="page-2")
     catalog = next_request("model/list")
     assert catalog["params"]["cursor"] == "page-2"
@@ -65,7 +80,7 @@ def fixture():
         assert (resume["params"]["model"], resume["params"]["config"]) == (
             "model-b", {"model_reasoning_effort": "extra"}), resume
         result(resume, thread={"id": "thread-1"}, model="model-b", reasoningEffort="extra",
-               approvalPolicy="on-request", sandbox={"type": "workspaceWrite"})
+               approvalPolicy="never", sandbox={"type": "readOnly"})
         flags = next_request("experimentalFeature/list")
         result(flags, data=[{"name": "multi_agent", "enabled": False},
                             {"name": "multi_agent_v2", "enabled": False}])
@@ -73,12 +88,15 @@ def fixture():
         return
     start = next_request("thread/start")
     assert start["params"]["ephemeral"] is False
-    assert start["params"]["sandbox"] == "workspace-write"
-    assert start["params"]["approvalsReviewer"] == "user"
+    assert start["params"]["developerInstructions"].startswith("Fixture native instruction.\n\n")
+    assert {"sandbox", "approvalPolicy", "approvalsReviewer", "permissions"}.isdisjoint(start["params"])
     tools = start["params"]["dynamicTools"]
     assert {tool["name"] for tool in tools} == {"aed_status", "aed_request_resources"}
-    result(start, thread={"id": "thread-1"}, model="model-a", reasoningEffort="plain",
-           approvalPolicy="on-request", sandbox={"type": "workspaceWrite"})
+    model = model_b if preferred else model_a
+    assert start["params"]["model"] == model["model"]
+    result(start, thread={"id": "thread-1"}, model=model["model"],
+           reasoningEffort=model["supportedReasoningEfforts"][0]["reasoningEffort"],
+           approvalPolicy="never", sandbox={"type": "readOnly"})
 
     flags = next_request("experimentalFeature/list")
     assert flags["params"]["threadId"] == "thread-1"
@@ -86,7 +104,7 @@ def fixture():
         {"name": "multi_agent", "enabled": bool(os.getenv("AED_TEST_DELEGATION"))},
         {"name": "multi_agent_v2", "enabled": False},
     ])
-    if os.getenv("AED_TEST_DELEGATION"):
+    if os.getenv("AED_TEST_DELEGATION") or preferred:
         assert not sys.stdin.read()
         return
 
@@ -138,10 +156,9 @@ def fixture():
     assert (turn["params"]["model"], turn["params"]["effort"]) == ("model-b", "extra")
     result(turn, turn={"id": "turn-2"})
     note("model/rerouted", turnId="turn-2", toModel="reported-substitute")
-    note("error", turnId="turn-2", willRetry=False, error={
-        "message": "limit", "codexErrorInfo": "usageLimitExceeded", "additionalDetails": None})
     note("item/completed", turnId="turn-2", item={"type": "agentMessage", "text": "fixture second result"})
-    note("turn/completed", turn={"id": "turn-2", "status": "completed"})
+    note("turn/completed", turn={"id": "turn-2", "status": "failed", "error": {
+        "message": "limit", "codexErrorInfo": "usageLimitExceeded", "additionalDetails": None}})
     assert not sys.stdin.read()
 
 
@@ -188,12 +205,16 @@ def claude_fixture():
     init = control("initialize")
     assert init["request"]["sdkMcpServers"] == ["aed"]
     assert {"PreModelSwitch", "PostToolUse"} <= set(init["request"]["hooks"])
-    ok(init, hooks_applied=True, hook_on_failure_supported=True, models=[
+    ok(init, hooks_applied=True, hook_on_failure_supported=True,
+       account={"apiProvider": os.getenv("AED_TEST_PROVIDER", "fixture-host")}, models=[
         {"value": "big", "resolvedModel": "m-big", "supportedEffortLevels": ["low", "high"]},
         {"value": "small", "resolvedModel": "m-small", "supportedEffortLevels": ["low"]},
         {"value": "plain", "resolvedModel": "m-plain"},
     ])
     if "--resume" in args:
+        if os.getenv("AED_TEST_PROVIDER"):
+            assert not sys.stdin.read()
+            return
         # The recorded deck stands at m-big / low; AED applies it on resume.
         assert args[args.index("--resume") + 1] == os.environ["AED_TEST_SESSION"]
         req = control("apply_flag_settings")
@@ -204,6 +225,9 @@ def claude_fixture():
         settings("m-big", "low")
         assert not sys.stdin.read()
         return
+    if expected_home := os.getenv("AED_TEST_CLAUDE_DEFAULT"):
+        assert os.environ["CLAUDE_CONFIG_DIR"] == expected_home
+        settings("m-big", "low")
     session_id = args[args.index("--session-id") + 1]
     Path(os.environ["AED_TEST_SESSION_FILE"]).write_text(session_id)
     # Model and effort arrive in one request.
@@ -497,8 +521,9 @@ class SessionTests(unittest.TestCase):
         terminal.expect("fixture rejection")
         terminal.send(b"\r")  # Retry with the restored prompt.
         terminal.expect("fixture second result")
-        terminal.send(b"q")
-        terminal.finish(0)
+        terminal.expect("Usage limit reached")
+        terminal.send(b"\x03")
+        terminal.finish(130)
         events = self.read_events()
         phases = [row["state"]["agent"] for row in events]
         self.assertTrue(any(row["state"]["transition_rejected"] for row in phases))
@@ -525,8 +550,11 @@ class SessionTests(unittest.TestCase):
         self.assertNotIn(b"\x1b[?1049h", terminal.raw)
 
     def test_claude_guard_tools_approval_and_drift(self):
+        native_home = Path(self.tmp, "native-home")
+        native_home.mkdir()
+        native_env = {**self.env, "CLAUDE_CONFIG_DIR": str(native_home)}
         terminal = self.open("run", "claude", "--tiers", "big,small", "--cycle", "3600",
-                             "--events", str(self.event_path), env=self.env)
+                             "--events", str(self.event_path), env=native_env)
         terminal.expect("LIVE · CLAUDE CODE")
         terminal.prompt("first confidential prompt")
         terminal.expect("CLAUDE CODE APPROVAL")
@@ -561,7 +589,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(events[-1]["state"]["agent"]["usage_total"], {
             "source": "result.usage", "input_tokens": 3, "output_tokens": 4})
         drains = {row["state"]["drain"] for row in events}
-        self.assertEqual(drains, {0.25, 1.0})
+        self.assertEqual(drains, {0.0, 0.25, 1.0})
         self.assertNotIn("confidential", self.event_path.read_text())
         session_id = self.session_file.read_text()
         listed = json.loads(subprocess.check_output([BIN, "sessions", "--json"], env={
@@ -573,14 +601,19 @@ class SessionTests(unittest.TestCase):
         record = json.loads(record_path.read_text())
         record["deck"].update(charge_percent=40.0, effort=0)
         record_path.write_text(json.dumps(record))
-        # The host still offers the recorded tiers, so they cannot be replaced.
-        refused = self.open("run", "claude", "--resume", "--tiers", "big",
-                            env={**self.env, "AED_TEST_SESSION": session_id})
-        refused.expect("keeps its tiers while Claude Code still offers them")
-        refused.finish(1, restored=False)
+        wrong_home = self.open("run", "claude", "--resume", session_id, env=self.env)
+        wrong_home.expect("uses a different native home")
+        wrong_home.finish(1, restored=False)
+        changed_provider = self.open(
+            "run", "claude", "--resume", session_id,
+            env={**native_env, "AED_TEST_PROVIDER": "changed-provider"})
+        changed_provider.expect("the native provider changed")
+        changed_provider.finish(1, restored=False)
+        # Explicitly changing the saved policy preserves the current model and charge.
         resume_events = Path(self.tmp, "resume.jsonl")
-        terminal = self.open("run", "claude", "--resume", "--events", str(resume_events),
-                             env={**self.env, "AED_TEST_SESSION": session_id})
+        terminal = self.open("run", "claude", "--resume", "--tiers", "big",
+                             "--events", str(resume_events),
+                             env={**native_env, "AED_TEST_SESSION": session_id})
         terminal.expect("LIVE · CLAUDE CODE")
         # A watcher sees the open session and its deck, read-only.
         watcher = subprocess.Popen([BIN, "watch", session_id, "--json"], stdout=subprocess.PIPE,
@@ -590,18 +623,49 @@ class SessionTests(unittest.TestCase):
         finally:
             watcher.kill()
             watcher.wait()
+            watcher.stdout.close()
         self.assertEqual(seen["native_id"], session_id)
         self.assertEqual(seen["open_in_process"], terminal.pid)
         self.assertEqual(seen["target"], {"model": "m-big", "effort": "low"})
         # A second AED may not drive the same session.
         second = subprocess.run([BIN, "run", "claude", "--resume", session_id],
-                                env={**os.environ, **self.env}, capture_output=True, text=True)
+                                env={**os.environ, **native_env}, capture_output=True, text=True)
         self.assertIn("already open in another AED", second.stderr)
         terminal.send(b"\x03")
         terminal.finish(130)
         first = json.loads(resume_events.read_text().splitlines()[1])
         self.assertEqual(first["state"]["target"], {"model": "m-big", "effort": "low"})
         self.assertLessEqual(first["charge_percent"], 40.0)
+
+    def test_claude_default_model_and_multiline_draft(self):
+        home = Path(self.tmp, "native-profile")
+        home.mkdir()
+        terminal = self.open("run", "claude", "--host-home", str(home), "--compact",
+                             "--monochrome", rows=16, columns=40,
+                             env={**self.env, "AED_TEST_CLAUDE_DEFAULT": str(home)})
+        terminal.expect("m-big")
+        terminal.expect("LIVE · CLAUDE CODE")
+        terminal.send(b"\r")
+        terminal.expect("Enter Send")
+        terminal.send(b"/effort max\x1b[F\x1b\rsecond")
+        terminal.expect("/effort max")
+        terminal.expect("second")
+        terminal.send(b"\r")
+        terminal.expect("deck governs model and effort")
+        terminal.send(b"\x03")
+        terminal.finish(130)
+        self.assertNotIn(b"\x1b[38;", terminal.raw)
+
+    def test_codex_uses_configured_model_instead_of_catalog_default(self):
+        terminal = self.open("run", "codex", env={**self.env, "AED_TEST_CODEX_PREFERRED": "1"})
+        terminal.expect("model-b")
+        terminal.send(b"q")
+        terminal.finish(0)
+
+    def test_codex_sign_in_required(self):
+        terminal = self.open("run", "codex", env={**self.env, "AED_TEST_NO_AUTH": "1"})
+        terminal.expect("requires sign-in in the selected native environment")
+        terminal.finish(1, restored=False)
 
     def test_claude_capability_commands_stay_with_the_deck(self):
         terminal = self.open("run", "claude", "--tiers", "big", env=self.env)
@@ -610,6 +674,14 @@ class SessionTests(unittest.TestCase):
         terminal.expect("deck governs model and effort")
         terminal.send(b"\x03")
         terminal.finish(130)
+
+    def test_sigterm_cancels_stalled_startup(self):
+        stall = Path(self.tmp, "startup-stalled")
+        terminal = self.open("run", "codex", env={**self.env, "AED_TEST_STALL": str(stall)})
+        self.wait_for(stall.exists)
+        os.kill(terminal.pid, signal.SIGTERM)
+        terminal.finish(128 + signal.SIGTERM, restored=False)
+        self.assertNotIn(b"\x1b[?1049h", terminal.raw)
 
     def test_disconnect_restores_terminal(self):
         terminal = self.open("run", "codex", env=self.env)

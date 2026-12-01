@@ -3,7 +3,7 @@
 //! The host keeps the conversation. AED keeps what it governs: the native
 //! session ID, working directory, tiers, policy and the deck's position.
 
-use crate::engine::{Saved, Tier, Tuning};
+use crate::engine::{Deck, Saved, Tier, Tuning};
 use crate::instrument::Instrument;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,11 @@ pub struct Record {
     #[serde(default)]
     pub host_version: Option<String>,
     pub cwd: PathBuf,
+    /// The native config location, without account data or environment values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<NativeEnvironment>,
+    #[serde(default, skip_serializing_if = "NativeRouting::is_unknown")]
+    pub routing: NativeRouting,
     pub instrument: String,
     /// The instrument's stored supply, such as fuel or a wound spring.
     #[serde(default)]
@@ -39,6 +44,69 @@ pub struct Record {
     pub live: Option<serde_json::Value>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeEnvironment {
+    pub home: PathBuf,
+    /// The host can distinguish its built-in location from an explicit one.
+    custom: bool,
+}
+
+impl NativeEnvironment {
+    pub fn resolve(selected: Option<&Path>, variable: &str, default: &str) -> Result<Self> {
+        if let Some(path) = selected {
+            anyhow::ensure!(path.is_dir(), "--host-home must name an existing directory");
+        }
+        let inherited = std::env::var_os(variable).filter(|value| !value.is_empty());
+        let custom = selected
+            .map(Path::to_path_buf)
+            .or_else(|| inherited.map(PathBuf::from));
+        let home = match &custom {
+            Some(path) => std::path::absolute(path)?,
+            None => {
+                PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join(default)
+            }
+        };
+        Ok(Self {
+            home: home.canonicalize().unwrap_or(home),
+            custom: custom.is_some(),
+        })
+    }
+
+    pub fn apply(&self, command: &mut std::process::Command, variable: &str) {
+        if self.custom {
+            command.env(variable, &self.home);
+        }
+    }
+}
+
+/// Native provider and authentication kind, without an account identifier.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct NativeRouting {
+    pub provider: Option<String>,
+    pub auth_kind: Option<String>,
+}
+
+impl NativeRouting {
+    fn is_unknown(&self) -> bool {
+        self.provider.is_none() && self.auth_kind.is_none()
+    }
+
+    pub fn verify(&self, current: &Self) -> Result<()> {
+        for (label, saved, active) in [
+            ("provider", &self.provider, &current.provider),
+            ("authentication kind", &self.auth_kind, &current.auth_kind),
+        ] {
+            if let Some(saved) = saved {
+                anyhow::ensure!(
+                    active.as_ref() == Some(saved),
+                    "the native {label} changed or is unreported; restore the original native environment before resuming"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 pub fn dir() -> Result<PathBuf> {
     let base = match std::env::var_os("XDG_STATE_HOME").filter(|value| !value.is_empty()) {
         Some(path) => PathBuf::from(path),
@@ -50,7 +118,8 @@ pub fn dir() -> Result<PathBuf> {
 }
 
 fn file_name(host: &str, session_id: &str) -> Result<String> {
-    if session_id.is_empty()
+    if !matches!(host, "claude" | "codex")
+        || session_id.is_empty()
         || !session_id
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
@@ -89,14 +158,25 @@ pub fn save(record: &Record) -> Result<()> {
 pub fn list() -> Result<Vec<Record>> {
     let dir = dir()?;
     let mut records = Vec::new();
-    let Ok(entries) = fs::read_dir(&dir) else {
-        return Ok(records);
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(records),
+        Err(error) => return Err(error).with_context(|| format!("read {}", dir.display())),
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().is_some_and(|ext| ext == "json")
             && let Ok(text) = fs::read_to_string(&path)
             && let Ok(record) = serde_json::from_str::<Record>(&text)
+            && file_name(&record.host, &record.native_id).ok().as_deref()
+                == path.file_name().and_then(|name| name.to_str())
+            && record.version == 1
+            && Deck::restore(record.tiers.clone(), record.tuning, record.deck).is_ok()
+            && (0.0..=100.0).contains(&record.idle_drain_percent)
+            && record
+                .instrument_state
+                .as_ref()
+                .is_none_or(Instrument::valid)
         {
             records.push(record);
         }
@@ -106,30 +186,58 @@ pub fn list() -> Result<Vec<Record>> {
 }
 
 /// Finds a record by ID, or the latest for this host and directory.
-pub fn find(host: &str, session_id: Option<&str>, cwd: &Path) -> Result<Record> {
+pub fn find(
+    host: &str,
+    session_id: Option<&str>,
+    cwd: &Path,
+    environment: &NativeEnvironment,
+) -> Result<Record> {
     let records = list()?;
     let found = match session_id {
         Some(id) => records
             .into_iter()
             .find(|record| record.host == host && record.native_id == id),
-        None => records
-            .into_iter()
-            .find(|record| record.host == host && record.cwd == cwd),
+        None => {
+            let mut candidates = records
+                .into_iter()
+                .filter(|record| record.host == host && record.cwd == cwd);
+            let mut legacy = None;
+            candidates
+                .find(|record| {
+                    if record.environment.is_none() && legacy.is_none() {
+                        legacy = Some(record.clone());
+                    }
+                    record.environment.as_ref() == Some(environment)
+                })
+                .or(legacy)
+        }
     };
     match (found, session_id) {
-        (Some(record), _) => Ok(record),
+        (Some(record), _) => {
+            anyhow::ensure!(
+                record
+                    .environment
+                    .as_ref()
+                    .is_none_or(|saved| saved == environment),
+                "session {} uses a different native home; select {} with --host-home or restore its native environment",
+                record.native_id,
+                record.environment.as_ref().unwrap().home.display()
+            );
+            Ok(record)
+        }
         (None, Some(id)) => bail!("no managed {host} session {id}; see aed sessions"),
         (None, None) => bail!(
-            "no managed {host} session for {}; see aed sessions",
+            "no managed {host} session for {} in this native environment; see aed sessions",
             cwd.display()
         ),
     }
 }
 
-/// Marks a session as open in this process, so a second AED cannot drive
-/// the same native session. A lock left by a process that no longer runs is
-/// replaced.
+/// Holds an exclusive session lock until the owning process closes it.
 pub struct Lock {
+    #[cfg(unix)]
+    _file: fs::File,
+    #[cfg(not(unix))]
     path: PathBuf,
 }
 
@@ -140,59 +248,70 @@ impl Lock {
 
     fn acquire_in(dir: &Path, host: &str, native_id: &str) -> Result<Self> {
         fs::create_dir_all(dir)?;
-        let path = dir.join(file_name(host, native_id)?.replace(".json", ".lock"));
-        for _ in 0..2 {
-            match fs::OpenOptions::new()
+        let path = dir.join(file_name(host, native_id)?).with_extension("lock");
+        #[cfg(unix)]
+        {
+            use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
+            let mut file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(&path)?;
+            // SAFETY: The descriptor is owned by file and remains open with the lock.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::WouldBlock {
+                    bail!("this session is already open in another AED");
+                }
+                return Err(error).context("lock managed session");
+            }
+            file.set_len(0)?;
+            write!(file, "{}", std::process::id())?;
+            Ok(Self { _file: file })
+        }
+        #[cfg(not(unix))]
+        {
+            let mut file = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&path)
-            {
-                Ok(mut file) => {
-                    write!(file, "{}", std::process::id())?;
-                    return Ok(Self { path });
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let holder = fs::read_to_string(&path)
-                        .ok()
-                        .and_then(|text| text.trim().parse::<u32>().ok());
-                    if let Some(pid) = holder.filter(|pid| running(*pid)) {
-                        bail!("this session is already open in another AED (process {pid})");
-                    }
-                    let _ = fs::remove_file(&path);
-                }
-                Err(error) => return Err(error.into()),
-            }
+                .context("this session may already be open in another AED")?;
+            write!(file, "{}", std::process::id())?;
+            Ok(Self { path })
         }
-        bail!("could not lock {}", path.display())
     }
 }
 
+#[cfg(not(unix))]
 impl Drop for Lock {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
     }
 }
 
-/// The process holding a session open, if one is running.
+/// The process holding a session open.
 pub fn holder(host: &str, native_id: &str) -> Option<u32> {
+    use std::io::Read;
     let path = dir()
         .ok()?
-        .join(file_name(host, native_id).ok()?.replace(".json", ".lock"));
-    let pid = fs::read_to_string(path).ok()?.trim().parse().ok()?;
-    running(pid).then_some(pid)
-}
-
-fn running(pid: u32) -> bool {
+        .join(file_name(host, native_id).ok()?)
+        .with_extension("lock");
+    let mut file = fs::File::open(path).ok()?;
     #[cfg(unix)]
     {
-        // SAFETY: Signal 0 only checks that the process exists.
-        unsafe { libc::kill(pid as i32, 0) == 0 }
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: A shared lock succeeds only when no writer holds this file.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0
+            || std::io::Error::last_os_error().kind() != std::io::ErrorKind::WouldBlock
+        {
+            return None;
+        }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        false
-    }
+    let mut pid = String::new();
+    file.read_to_string(&mut pid).ok()?;
+    pid.trim().parse().ok()
 }
 
 /// A random version-4 UUID for a new native session.
@@ -243,6 +362,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_session_opens_once_and_a_dead_holder_is_replaced() {
         let dir = std::env::temp_dir().join(format!("aed-lock-{}", new_session_id().unwrap()));
         let held = Lock::acquire_in(&dir, "claude", "one").unwrap();
@@ -253,7 +373,7 @@ mod tests {
         fs::write(dir.join("claude-one.lock"), "4194304").unwrap();
         let again = Lock::acquire_in(&dir, "claude", "one").unwrap();
         drop(again);
-        assert!(!dir.join("claude-one.lock").exists());
+        assert!(dir.join("claude-one.lock").exists());
         fs::remove_dir_all(dir).unwrap();
     }
 }

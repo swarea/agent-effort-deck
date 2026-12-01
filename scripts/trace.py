@@ -5,7 +5,7 @@ usage: trace.py LOG [--json] [--svg OUT.svg]
 
 Each line's state holds until the next line, so every time share below is a
 sum of those intervals. AED writes a line when its state changes, at most
-once per update loop, so latencies are upper bounds at that resolution.
+once per update loop, so latencies estimate timing at that resolution.
 Usage is reported per host and source under the host's own field names and
 is never added across them. Standard library only.
 """
@@ -31,6 +31,11 @@ def load(path):
         else:
             # Logs written before the rename call charge "energy".
             row.setdefault("charge_percent", row.get("energy_percent", 0.0))
+            state = row["state"]
+            # Early recordings put host state under its own name.
+            legacy = state.get(state.get("mode"))
+            if "agent" not in state and isinstance(legacy, dict):
+                state["agent"] = legacy
             rows.append(row)
     if len(rows) < 2:
         sys.exit(f"{path}: fewer than two state lines")
@@ -65,6 +70,8 @@ def summarise(header, rows):
                  "observed": defaultdict(float)}
     phases = defaultdict(lambda: {"seconds": 0.0, "entries": 0, "longest": 0.0})
     mismatch = 0.0
+    activity_seconds = defaultdict(float)
+    blocked_seconds = defaultdict(float)
     run_phase, run_start = None, start
     for t0, t1, row in spans(rows):
         span = t1 - t0
@@ -74,6 +81,10 @@ def summarise(header, rows):
             residency["confirmed"][label(host.get("confirmed"))] += span
             residency["observed"][host.get("observed_model") or "unknown"] += span
             mismatch += span if host.get("observed_mismatch") else 0
+            activity = host.get("activity") or "unknown"
+            activity_seconds[activity] += span
+            if activity == "blocked":
+                blocked_seconds[(host.get("host_issue") or {}).get("kind", "unknown")] += span
         phase = row["state"]["phase"]
         if phase != run_phase:
             if run_phase in ("critical", "exhausted"):
@@ -111,7 +122,8 @@ def summarise(header, rows):
                             "outcome": outcome, "latency_s": latency and round(latency, 3)})
         previous = target
 
-    # A confirmed model change is observed when a response reports that model.
+    # Count a fresh observation for each confirmed model. A lingering model
+    # from a previous switch can otherwise look like an immediate observation.
     observed_switches = []
     last_model = (host_state(rows[0]).get("confirmed") or {}).get("model")
     for index, row in enumerate(rows):
@@ -120,8 +132,19 @@ def summarise(header, rows):
         if not model or model == last_model:
             continue
         t0 = row["elapsed_ms"] / 1000
-        seen = next((later["elapsed_ms"] / 1000 - t0 for later in rows[index:]
-                     if host_state(later).get("observed_model") == model), None)
+        seen = None
+        previous_host = host_state(rows[index - 1])
+        for later in rows[index:]:
+            current = host_state(later)
+            if (current.get("confirmed") or {}).get("model") != model:
+                break
+            count = current.get("observation_count")
+            fresh = (count != previous_host.get("observation_count") if count is not None
+                     else current.get("observed_model") != previous_host.get("observed_model"))
+            if fresh and current.get("observed_model") == model:
+                seen = later["elapsed_ms"] / 1000 - t0
+                break
+            previous_host = current
         observed_switches.append({"at": round(t0, 2), "model": model,
                                   "activity": host.get("activity"),
                                   "latency_s": seen and round(seen, 3)})
@@ -145,6 +168,8 @@ def summarise(header, rows):
         "operator_actions_per_minute": round(strokes / (duration / 60), 2),
         "residency_share": {view: share(table) for view, table in residency.items() if table},
         "observed_mismatch_share": round(mismatch / duration, 4),
+        "host_activity_share": share(activity_seconds),
+        "host_blocked_seconds": {key: round(value, 3) for key, value in blocked_seconds.items()},
         "phases": {phase: {"seconds": round(v["seconds"], 2), "entries": v["entries"],
                            "longest_s": round(v["longest"], 2)} for phase, v in phases.items()},
         "transitions": transitions,
@@ -154,7 +179,7 @@ def summarise(header, rows):
         "observed_switches": observed_switches,
         "usage_total_by_source": usage,
         "resource_requests": final.get("resource_request_count"),
-        "note": "Shares are of logged time. Latencies are upper bounds at the update-loop resolution.",
+        "note": "Shares are of logged time. Latencies estimate timing at the update-loop resolution.",
     }
 
 
@@ -275,6 +300,10 @@ def main(argv):
           f'({summary["operator_actions_per_minute"]}/min)')
     for view, table in summary["residency_share"].items():
         print(f"{view:>9}: " + ", ".join(f"{k} {v:.0%}" for k, v in table.items()))
+    if summary["host_activity_share"]:
+        print("     host: " + ", ".join(f"{k} {v:.0%}" for k, v in summary["host_activity_share"].items()))
+    for kind, seconds in summary["host_blocked_seconds"].items():
+        print(f"  blocked: {kind} {seconds:g} s")
     for phase, value in summary["phases"].items():
         print(f'{phase:>9}: {value["seconds"]} s over {value["entries"]} entries, longest {value["longest_s"]} s')
     latency = summary["transition_latency_s"]

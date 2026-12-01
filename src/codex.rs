@@ -5,12 +5,20 @@ use crate::{
         REQUEST_DESCRIPTION, RPC_TIMEOUT, STATUS_DESCRIPTION, Session, Usage, empty_schema,
         request_schema,
     },
-    store::Record,
+    store::{NativeEnvironment, NativeRouting, Record},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{process::Command, time::Instant};
+use std::{
+    process::Command,
+    sync::{Arc, atomic::AtomicUsize},
+    time::Instant,
+};
+
+pub fn environment(selected: Option<&std::path::Path>) -> Result<NativeEnvironment> {
+    NativeEnvironment::resolve(selected, "CODEX_HOME", ".codex")
+}
 
 struct Server {
     pipe: Pipe,
@@ -20,8 +28,12 @@ struct Server {
 }
 
 impl Server {
-    fn connect() -> Result<Self> {
+    fn connect(
+        environment: &NativeEnvironment,
+        shutdown: Option<Arc<AtomicUsize>>,
+    ) -> Result<Self> {
         let mut command = Command::new("codex");
+        environment.apply(&mut command, "CODEX_HOME");
         command.args([
             "app-server",
             "--listen",
@@ -32,7 +44,7 @@ impl Server {
             "multi_agent_v2",
         ]);
         let mut server = Self {
-            pipe: Pipe::spawn("Codex", command)?,
+            pipe: Pipe::spawn("Codex", command, shutdown)?,
             next_id: 0,
             user_agent: String::new(),
         };
@@ -77,7 +89,8 @@ impl Server {
 
     fn models(&mut self) -> Result<Vec<Model>> {
         let mut models = Vec::new();
-        let mut cursor = None;
+        let mut cursor: Option<String> = None;
+        let mut pages = std::collections::HashSet::new();
         for _ in 0..32 {
             let page: ModelPage = serde_json::from_value(self.rpc(
                 "model/list",
@@ -85,9 +98,13 @@ impl Server {
             )?)?;
             models.extend(page.data.into_iter().filter(|model| !model.hidden));
             cursor = page.next_cursor;
-            if cursor.is_none() {
+            let Some(next) = &cursor else {
                 return Ok(models);
-            }
+            };
+            ensure!(
+                pages.insert(next.clone()),
+                "Codex repeated a model catalog cursor"
+            );
         }
         bail!("Codex model catalog exceeded 32 pages")
     }
@@ -156,6 +173,7 @@ pub struct Model {
     hidden: bool,
     #[serde(default)]
     is_default: bool,
+    #[serde(default)]
     pub supported_reasoning_efforts: Vec<Effort>,
 }
 
@@ -165,18 +183,18 @@ pub struct Effort {
     pub reasoning_effort: String,
 }
 
-pub fn models() -> Result<Vec<Model>> {
-    Server::connect()?.models()
+pub fn models(environment: &NativeEnvironment) -> Result<Vec<Model>> {
+    Server::connect(environment, None)?.models()
 }
 
 fn select_tiers(models: &[Model], names: &[String]) -> Result<Vec<Tier>> {
     let selected = if names.is_empty() {
-        vec![
-            models
-                .iter()
-                .find(|model| model.is_default)
-                .context("no default Codex model; use --tiers")?,
-        ]
+        vec![match models {
+            [only] => only,
+            _ => models.iter().find(|model| model.is_default).context(
+                "Codex did not advertise a default model; select --tiers from aed models codex",
+            )?,
+        }]
     } else {
         names
             .iter()
@@ -247,9 +265,12 @@ pub struct Live {
     confirmed: Capability,
     turn_settings: Option<Capability>,
     reroute: Option<String>,
+    observation_count: u64,
     ui: Session,
     interrupt_id: Option<u64>,
     host_issue: Option<HostIssue>,
+    requires_openai_auth: bool,
+    routing: NativeRouting,
     /// Codex has saved at least one turn of this thread.
     resumable: bool,
 }
@@ -260,8 +281,24 @@ impl Live {
         names: &[String],
         tuning: crate::engine::Tuning,
         resume: Option<&Record>,
+        environment: &NativeEnvironment,
+        shutdown: Arc<AtomicUsize>,
     ) -> Result<(Self, Deck)> {
-        let mut server = Server::connect()?;
+        let mut server = Server::connect(environment, Some(shutdown))?;
+        let account = server.rpc("account/read", json!({"refreshToken":false}))?;
+        ensure!(
+            account["requiresOpenaiAuth"] != true || account["account"].is_object(),
+            "Codex requires sign-in in the selected native environment; use codex login"
+        );
+        let native_config = server.rpc("config/read", json!({"includeLayers":false}))?;
+        let config = native_config["config"]
+            .as_object()
+            .context("Codex did not report its effective configuration")?;
+        let preferred_model = config.get("model").and_then(Value::as_str);
+        let instructions = match config.get("developer_instructions").and_then(Value::as_str) {
+            Some(native) if !native.is_empty() => format!("{native}\n\n{INSTRUCTIONS}"),
+            _ => INSTRUCTIONS.to_owned(),
+        };
         let models = server.models()?;
         let deck = match resume {
             Some(record) => {
@@ -272,15 +309,20 @@ impl Live {
                     select_tiers(&models, names)
                 })?
             }
-            None => Deck::new(select_tiers(&models, names)?, tuning)?,
+            None => {
+                let selected = preferred_model
+                    .filter(|_| names.is_empty())
+                    .map(|model| [model.to_owned()]);
+                let names = selected.as_ref().map_or(names, |names| names.as_slice());
+                Deck::new(select_tiers(&models, names)?, tuning)?
+            }
         };
         let target = deck.target();
         let cwd = std::env::current_dir()?;
         let mut params = json!({
             "model":target.model, "config":{"model_reasoning_effort":target.effort},
             "cwd":cwd.to_str().context("Codex requires a UTF-8 working directory")?,
-            "sandbox":"workspace-write", "approvalPolicy":"on-request",
-            "approvalsReviewer":"user", "developerInstructions":INSTRUCTIONS,
+            "developerInstructions":instructions,
         });
         // Codex stores a thread's dynamic tools with the thread, so a resumed
         // thread keeps AED's tools.
@@ -296,6 +338,13 @@ impl Live {
                 server.rpc("thread/start", params)?
             }
         };
+        let routing = NativeRouting {
+            provider: result["modelProvider"].as_str().map(str::to_owned),
+            auth_kind: account["account"]["type"].as_str().map(str::to_owned),
+        };
+        if let Some(record) = resume {
+            record.routing.verify(&routing)?;
+        }
         let confirmed = capability(&result, "reasoningEffort")?;
         ensure!(
             confirmed == target,
@@ -305,15 +354,14 @@ impl Live {
             target.model,
             target.effort
         );
-        ensure!(
-            result["approvalPolicy"] == "on-request"
-                && result["sandbox"]["type"] == "workspaceWrite",
-            "Codex did not apply the managed workspace and approval settings"
-        );
         let thread_id = result["thread"]["id"]
             .as_str()
             .context("missing Codex thread ID")?
             .to_owned();
+        ensure!(
+            resume.is_none_or(|record| record.native_id == thread_id),
+            "Codex returned a different thread from the one requested"
+        );
         server.confirm_delegation_disabled(&thread_id)?;
         Ok((
             Self {
@@ -324,9 +372,12 @@ impl Live {
                 confirmed,
                 turn_settings: None,
                 reroute: None,
+                observation_count: 0,
                 ui: Session::default(),
                 interrupt_id: None,
                 host_issue: None,
+                requires_openai_auth: account["requiresOpenaiAuth"] == true,
+                routing,
                 resumable: resume.is_some(),
             },
             deck,
@@ -396,6 +447,18 @@ impl Live {
             return self.handle_reply(&message);
         };
         let params = &message["params"];
+        if method == "account/updated" && message.get("id").is_none() {
+            if self.requires_openai_auth && params.get("authMode").is_some_and(Value::is_null) {
+                let issue = HostIssue {
+                    kind: "auth",
+                    native: "account/updated".into(),
+                    retrying: false,
+                };
+                self.ui.notice = issue.notice("Codex");
+                self.host_issue = Some(issue);
+            }
+            return Ok(());
+        }
         if params["threadId"] != self.thread_id {
             if let Some(id) = message.get("id") {
                 self.server.unsupported(id)?;
@@ -435,6 +498,11 @@ impl Live {
                 let turn = &params["turn"];
                 let status = turn["status"].as_str().unwrap_or("unknown");
                 self.ui.turn_result = Some(status.to_owned());
+                if status == "completed" {
+                    self.host_issue = None;
+                } else if !turn["error"]["codexErrorInfo"].is_null() {
+                    self.host_issue = Some(provider_issue(&turn["error"], false));
+                }
                 self.ui.notice = match status {
                     "completed" => "Turn complete.".into(),
                     "interrupted" => "Turn interrupted.".into(),
@@ -448,20 +516,22 @@ impl Live {
             }
             "item/agentMessage/delta" if in_turn => {
                 // Output resumed, so a retry the host announced has passed.
-                if self.host_issue.as_ref().is_some_and(|issue| issue.retrying) {
-                    self.host_issue = None;
-                }
+                self.host_issue = None;
                 if let Some(delta) = params["delta"].as_str() {
                     self.ui.append_output(delta);
                 }
             }
             "item/completed" if in_turn && params["item"]["type"] == "agentMessage" => {
                 if let Some(text) = params["item"]["text"].as_str() {
+                    self.host_issue = None;
                     self.ui.finish_message(text);
                 }
             }
             "model/rerouted" if in_turn => {
                 self.reroute = params["toModel"].as_str().map(str::to_owned);
+                if self.reroute.is_some() {
+                    self.observation_count += 1;
+                }
                 self.ui.notice = "Codex reported a model reroute.".into();
             }
             "thread/tokenUsage/updated" if in_turn => {
@@ -471,38 +541,7 @@ impl Live {
             }
             "error" => {
                 let error = &params["error"];
-                let info = &error["codexErrorInfo"];
-                // Codex sends a code either as a string or as an object keyed by it.
-                let native = info
-                    .as_str()
-                    .map(str::to_owned)
-                    .or_else(|| info.as_object()?.keys().next().cloned())
-                    .unwrap_or_else(|| "other".into());
-                let kind = match native.as_str() {
-                    "usageLimitExceeded"
-                    | "sessionBudgetExceeded"
-                    | "apiKeySpendLimitExceeded"
-                    | "projectSpendLimitExceeded"
-                    | "organizationSpendLimitExceeded" => "usage_limit",
-                    "rateLimitExceeded" => "rate_limit",
-                    "serverOverloaded" | "flexUnavailable" | "policyCapacityUnavailable" => {
-                        "overloaded"
-                    }
-                    "unauthorized" => "auth",
-                    "contextWindowExceeded" => "context_limit",
-                    "httpConnectionFailed"
-                    | "responseStreamConnectionFailed"
-                    | "responseStreamDisconnected"
-                    | "responseTooManyFailedAttempts" => "connection",
-                    "internalServerError" => "server_error",
-                    "modelNotFound" => "model_unavailable",
-                    _ => "other",
-                };
-                let issue = HostIssue {
-                    kind,
-                    native,
-                    retrying: params["willRetry"] == true,
-                };
+                let issue = provider_issue(error, params["willRetry"] == true);
                 self.ui.notice = issue.notice("Codex");
                 self.host_issue = Some(issue);
             }
@@ -634,8 +673,14 @@ impl Agent for Live {
         matches!(self.phase, Phase::Idle)
     }
 
+    fn routing(&self) -> &NativeRouting {
+        &self.routing
+    }
+
     fn activity(&self) -> Activity {
-        if matches!(self.phase, Phase::Idle) || !self.ui.approvals.is_empty() {
+        if self.host_issue.as_ref().is_some_and(HostIssue::blocks_work) {
+            Activity::Blocked
+        } else if matches!(self.phase, Phase::Idle) || !self.ui.approvals.is_empty() {
             Activity::Waiting
         } else {
             Activity::Working
@@ -658,6 +703,7 @@ impl Agent for Live {
             confirmed: self.confirmed.clone(),
             turn_settings: self.turn_settings.clone(),
             observed_model: self.reroute.clone(),
+            observation_count: self.observation_count,
             transition_rejected: self.ui.rejected,
             pending: self.turn_settings.as_ref().unwrap_or(&self.confirmed) != &deck.target(),
             blocked_switches: 0,
@@ -757,6 +803,38 @@ impl Agent for Live {
             self.ui.notice = "Interrupt requested.".into();
         }
         Ok(())
+    }
+}
+
+fn provider_issue(error: &Value, retrying: bool) -> HostIssue {
+    let info = &error["codexErrorInfo"];
+    // Codex sends a code either as a string or as an object keyed by it.
+    let native = info
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| info.as_object()?.keys().next().cloned())
+        .unwrap_or_else(|| "other".into());
+    let kind = match native.as_str() {
+        "usageLimitExceeded" | "sessionBudgetExceeded" => "usage_limit",
+        "apiKeySpendLimitExceeded"
+        | "projectSpendLimitExceeded"
+        | "organizationSpendLimitExceeded" => "billing",
+        "rateLimitExceeded" => "rate_limit",
+        "serverOverloaded" | "flexUnavailable" | "policyCapacityUnavailable" => "overloaded",
+        "unauthorized" => "auth",
+        "contextWindowExceeded" => "context_limit",
+        "httpConnectionFailed"
+        | "responseStreamConnectionFailed"
+        | "responseStreamDisconnected"
+        | "responseTooManyFailedAttempts" => "connection",
+        "internalServerError" => "server_error",
+        "modelNotFound" => "model_unavailable",
+        _ => "other",
+    };
+    HostIssue {
+        kind,
+        native,
+        retrying,
     }
 }
 

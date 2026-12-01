@@ -39,17 +39,26 @@ hot for half as long. The clockwork stores up to 120 points in a spring; a
 turn adds 8 points times the spring's remaining slack, at most one turn per
 90 ms, so a held key or a mouse drag across the control winds it steadily.
 A governor releases the spring at 90% of the working drain rate until it
-runs down. The deck and the instrument advance together in steps of at
-most 50 ms, so a stalled terminal gives the same transitions as a steady
-one.
+runs down. Constant output advances analytically through depletion,
+grace, recovery and promotion. The stove splits at ignition and when
+output crosses the drain rate. Between those boundaries, AED averages the
+exact fuel release over short spans. Span length grows with the burn time
+constant to bound catch-up work. Once the instrument runs out, AED
+advances the remaining interval directly. Elapsed time comes from a
+monotonic clock and includes delays while the process is scheduled out.
+On Linux, kernel suspend time does not advance that clock. Rendering
+reads the resulting state.
 
-While the deck is critical or exhausted, supplied charge accumulates and
-ends the state only once it reaches 5%. A slow source running below the
-drain rate cannot hold the deck at zero indefinitely.
+While the deck is critical or exhausted, net charge accumulates when
+supply exceeds drain. The deck recovers at 5%. A pump stroke applies its
+charge immediately.
 
 **Deck time** runs at the working rate while the agent works, and at the
 idle rate (25% by default) while it waits for a prompt or an approval. A
-grace period runs on the same clock.
+grace period runs on the same clock. When the host reports a provider
+block, such as rate limiting or unavailable credentials, deck time pauses.
+The instrument still advances in elapsed time. A real response clears the
+block. The provider manages its own retry and usage policy.
 
 **A host adapter** (`src/claude.rs`, `src/codex.rs`) turns the deck's
 target into host settings, confirms what the host applied, and reports
@@ -118,8 +127,10 @@ MCP servers. It is the only client on that control channel.
 
 AED starts `codex app-server` over stdio with `multi_agent` and
 `multi_agent_v2` disabled, confirms both are off for the thread, and is its
-only client. The thread runs with workspace-write and on-request approvals
-reviewed by the user.
+only client. App Server resolves its native sandbox, approval policy,
+and approvals reviewer. AED supplies the thread's governed model and
+effort, appends its tool instructions to native developer instructions,
+and disables the agent's delegation features.
 
 - **Applying a target.** Before a turn whose settings differ, AED sends
   `thread/settings/update` and waits for the host's settings notification.
@@ -146,7 +157,11 @@ Codex with an `error` notification carrying `codexErrorInfo` and
 `willRetry`. AED shows the host's code with a plain grouping (usage limit,
 rate limit, overloaded, sign-in, billing, context window, connection,
 provider error, model unavailable), so an outage is not mistaken for the
-agent's behaviour at a lower tier. A retry clears once output resumes.
+agent's behaviour at a lower tier. A failed Codex turn can also carry its
+own structured error. On startup AED uses `account/read` without refreshing
+tokens to detect missing required sign-in. Account mode and rate-limit
+snapshots are separate from the model catalog. AED opens no login flow and
+does not poll the provider's quota.
 
 On exit AED closes the host's input and waits for it to finish, then asks
 its process group to terminate, and kills it only if it is still running.
@@ -156,32 +171,59 @@ sooner could cut off its last writes.
 ## Continuity
 
 Both hosts keep the conversation in their own session storage. After a
-session's first turn, AED records its native ID, working directory, tiers,
-timing, the exact deck position and the instrument with its stored supply
+session's first turn, AED records its native ID, working directory,
+native configuration location, tiers, timing, the exact deck position
+and the instrument with its stored supply
 (fuel and unlit logs, or a wound spring) in
 `$XDG_STATE_HOME/aed/sessions/<host>-<id>.json`. The record is rewritten
 atomically as it changes.
 
 `--resume` restores the deck and the instrument, so resuming never refills
 either. Deck and instrument time do not pass while AED is closed, and a
-critical state resumes with the seconds it had left. Choosing a different
-instrument on resume starts that one empty; the previous instrument's
-supply stays behind. Timing cannot change on resume. The tiers cannot
-either while the host still offers them; if the host has dropped a
-recorded model or changed its effort levels, `--tiers` chooses new ones and
-the deck keeps its tier position and charge, with the effort recomputed
-from the bottom of the new tier.
+critical state resumes with the seconds it had left. Explicitly choosing a
+different instrument on resume clears the previous instrument's stored
+supply. Timing stays as recorded. So do the tiers, unless you pass
+`--tiers` to choose a replacement. The deck keeps its charge and stays on
+the current model if it appears in the replacement. Otherwise it uses the
+same tier position, or the last tier if the policy is shorter. AED
+recomputes effort for the selected tier. Use this to recover when a
+recorded model disappears or the provider refuses an advertised model.
 
-An open session holds a lock file beside its record, so a second AED
-refuses to open it. A lock left by a process that no longer runs is
-replaced.
+Resume uses the original working directory and native configuration
+location. `--host-home` sets `CLAUDE_CONFIG_DIR` or `CODEX_HOME` in the
+child process. AED also checks the reported provider and, for Codex, the
+authentication kind when available. Account identity within the same
+native environment remains under the host's control. Older records
+acquire this metadata on their next save.
+
+On Unix the governing process holds an exclusive file lock beside the
+record. The operating system releases it when that process exits. AED
+holds it until the host has shut down.
 
 `aed watch [ID]` follows a session from another pane or a script: the deck
 target, the host's confirmed settings and served model, the instrument's
 stored supply, an open request, and whether an AED process holds the
-session. `--json` writes one line per change. It reads only the record and
-the lock, which the governing AED rewrites as they change (at most every
-two seconds), so it can neither change the deck nor reach the agent.
+session. `--json` writes one line per change. The governing AED keeps the
+record current, and the observer reads it and the lock file.
+
+## Moving between native and managed work
+
+Close the source Claude Code process, then run
+`aed run claude --fork-native SESSION` in its directory and native
+environment to carry history into a new managed session. The fork has its
+own native ID and a fresh deck. Claude's AED tools, hooks and instructions
+are launch-scoped. A later native reopen has native controls, and the
+existing transcript may still mention AED.
+
+Codex persists its dynamic tools with the thread. The installed App Server
+can resume or fork existing threads, but neither request exposes a
+dynamic-tool override. An ordinary Codex thread therefore needs a fresh
+managed thread to gain AED's tools. To leave a managed Codex thread, carry
+a handoff summary into a fresh native thread so stale AED tools are absent.
+
+AED starts and owns its protocol child. Native CLI attachment and App
+Server thread subscriptions do not transfer a running process into that
+ownership model.
 
 ## The boundary
 
@@ -202,11 +244,12 @@ AED is not a sandbox and does not try to be one.
 At the defaults, keeping a working agent charged takes about one pump
 stroke every 5.4 seconds or one log every 30 seconds.
 
-A model switch can cost prompt-cache writes on the next call. Claude
-Code's `PreModelSwitch` input estimates that cost for a full re-cache. In
-practice each model's cache stayed warm for the session through its
-lifetime (one hour reported), so switching back after a short excursion
-cost only the context added since that model's last call. A natural
-downgrade needs a full drain and grace, at least 100 seconds of working
-time apart; a quick return after a downgrade takes operator surplus. AED
-therefore has no switching cooldown. Effort changes kept the cache.
+Claude Code's `PreModelSwitch` reports an estimate for re-caching the
+context. In the recorded run, an effort change reused cached input and
+some switches back to a previously used model reused its cache. Writes
+varied across those switches. See [Compatibility](compatibility.md) for
+the measurements.
+
+At the default working rate, draining a full tier and its grace takes
+100 seconds. An operator can promote soon after a downgrade by supplying
+enough surplus. AED imposes no additional switching cooldown.

@@ -56,7 +56,7 @@ version, start time, host or simulation, tiers, timing, instrument, label)
 followed by one line per state change. `scripts/trace.py LOG` summarises
 it: operator actions, how long the deck spent at each capability as
 targeted, confirmed by the host and observed in responses, critical and
-exhausted time, how long each change took to be confirmed and then seen in
+exhausted time, provider blocks by reported kind, how long each change took to be confirmed and then seen in
 a response, and the host's own usage totals. `--svg OUT.svg` draws the
 same run as a self-contained trajectory, and `--json` prints the summary
 for tabulating repeated runs. Keep a task's verification beside its log,
@@ -73,6 +73,7 @@ scripts/record.py docs/pump.gif 42x26 "until:CRITICAL,wait:1.2,tap:3:0.22,until:
 scripts/record.py docs/stove.gif 42x26 "wait:1.5,tap:1:0.3,until:+,wait:2,tap:2:0.5,wait:0.4,key: ,wait:4,key:d,wait:6" -- target/release/aed demo --instrument stove --initial 35 --cycle 30
 HOLD=$(python3 -c "print(','.join(['key: ,wait:0.035'] * 45))")
 scripts/record.py docs/clockwork.gif 42x26 "wait:1.2,$HOLD,wait:5,$HOLD,wait:5" -- target/release/aed demo --instrument clockwork --initial 45 --cycle 30
+scripts/record.py docs/compact.gif 40x16 "tap:2:0.25,wait:1.2,key:d,wait:4" -- target/release/aed demo --instrument stove --initial 47 --cycle 80 --grace 10 --compact --monochrome
 ```
 
 `docs/live.gif` is a real Claude Code session on a small sample project,

@@ -14,14 +14,21 @@ use crate::{
         REQUEST_DESCRIPTION, RPC_TIMEOUT, STATUS_DESCRIPTION, Session, SwitchCost, Usage,
         empty_schema, request_schema,
     },
-    store::Record,
+    store::{NativeEnvironment, NativeRouting, Record},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::VecDeque, process::Command, time::Instant};
+use std::{
+    collections::VecDeque,
+    process::Command,
+    sync::{Arc, atomic::AtomicUsize},
+    time::Instant,
+};
 
-pub const DEFAULT_TIERS: [&str; 3] = ["opus", "sonnet", "haiku"];
+pub fn environment(selected: Option<&std::path::Path>) -> Result<NativeEnvironment> {
+    NativeEnvironment::resolve(selected, "CLAUDE_CONFIG_DIR", ".claude")
+}
 /// Tools that run work under a model or effort the session does not govern.
 const DELEGATION_TOOLS: [&str; 3] = ["Agent", "Task", "Workflow"];
 /// Operator commands that change capability outside the deck.
@@ -74,6 +81,7 @@ pub struct Live {
     confirmed: Capability,
     turn_settings: Option<Capability>,
     observed: Option<String>,
+    observation_count: u64,
     /// A target the host refused. AED retries once the deck moves on.
     refused: Option<Capability>,
     blocked_switches: u64,
@@ -92,6 +100,7 @@ pub struct Live {
     host_version: Option<String>,
     unguarded_switches: u64,
     host_issue: Option<HostIssue>,
+    routing: NativeRouting,
     ui: Session,
 }
 
@@ -99,12 +108,17 @@ pub struct Live {
 pub enum Launch {
     New(String),
     Resume(String),
+    Fork {
+        source: String,
+        id: String,
+    },
     /// Reads the catalog and leaves no saved session.
     Catalog,
 }
 
-fn command(launch: &Launch) -> Command {
+fn command(launch: &Launch, environment: &NativeEnvironment) -> Command {
     let mut command = Command::new("claude");
+    environment.apply(&mut command, "CLAUDE_CONFIG_DIR");
     let mcp = json!({"mcpServers":{"aed":{"type":"sdk","name":"aed"}}});
     command.args([
         "-p",
@@ -127,20 +141,27 @@ fn command(launch: &Launch) -> Command {
     match launch {
         Launch::New(id) => command.args(["--session-id", id]),
         Launch::Resume(id) => command.args(["--resume", id]),
+        Launch::Fork { source, id } => {
+            command.args(["--resume", source, "--fork-session", "--session-id", id])
+        }
         Launch::Catalog => command.arg("--no-session-persistence"),
     };
     command
 }
 
 impl Live {
-    fn connect(launch: Launch) -> Result<(Self, Value)> {
+    fn connect(
+        launch: Launch,
+        environment: &NativeEnvironment,
+        shutdown: Option<Arc<AtomicUsize>>,
+    ) -> Result<(Self, Value)> {
         let resumed = matches!(launch, Launch::Resume(_));
         let session_id = match &launch {
-            Launch::New(id) | Launch::Resume(id) => id.clone(),
+            Launch::New(id) | Launch::Resume(id) | Launch::Fork { id, .. } => id.clone(),
             Launch::Catalog => String::new(),
         };
         let mut live = Self {
-            pipe: Pipe::spawn("Claude Code", command(&launch))?,
+            pipe: Pipe::spawn("Claude Code", command(&launch, environment), shutdown)?,
             next_id: 0,
             running: false,
             queued: None,
@@ -152,6 +173,7 @@ impl Live {
             },
             turn_settings: None,
             observed: None,
+            observation_count: 0,
             refused: None,
             blocked_switches: 0,
             interrupt_id: None,
@@ -166,6 +188,7 @@ impl Live {
             host_version: None,
             unguarded_switches: 0,
             host_issue: None,
+            routing: NativeRouting::default(),
             ui: Session::default(),
         };
         let id = live.control(json!({
@@ -190,12 +213,23 @@ impl Live {
         names: &[String],
         tuning: Tuning,
         resume: Option<&Record>,
+        fork_native: Option<&str>,
+        environment: &NativeEnvironment,
+        shutdown: Arc<AtomicUsize>,
     ) -> Result<(Self, Deck)> {
-        let launch = match resume {
-            Some(record) => Launch::Resume(record.native_id.clone()),
-            None => Launch::New(crate::store::new_session_id()?),
+        let launch = match (resume, fork_native) {
+            (Some(record), _) => Launch::Resume(record.native_id.clone()),
+            (_, Some(source)) => Launch::Fork {
+                source: source.into(),
+                id: crate::store::new_session_id()?,
+            },
+            _ => Launch::New(crate::store::new_session_id()?),
         };
-        let (mut live, reply) = Self::connect(launch)?;
+        let (mut live, reply) = Self::connect(launch, environment, Some(shutdown))?;
+        live.routing.provider = reply["account"]["apiProvider"].as_str().map(str::to_owned);
+        if let Some(record) = resume {
+            record.routing.verify(&live.routing)?;
+        }
         let models: Vec<Model> = serde_json::from_value(reply["models"].clone())
             .context("Claude Code returned an unreadable model catalog")?;
         let deck = match resume {
@@ -210,6 +244,13 @@ impl Live {
                     select_tiers(&models, names)
                 })?
             }
+            None if names.is_empty() => {
+                let id = live.control(json!({"subtype":"get_settings"}))?;
+                let reply = live.wait_reply(&id, "read the current model")?;
+                let model = reply["applied"]["model"].as_str()
+                    .context("Claude Code did not report its current model; choose --tiers from aed models claude")?;
+                Deck::new(select_tiers(&models, &[model.to_owned()])?, tuning)?
+            }
             None => Deck::new(select_tiers(&models, names)?, tuning)?,
         };
         let target = deck.target();
@@ -221,12 +262,14 @@ impl Live {
         }
         ensure!(
             live.confirmed == target,
-            "Claude Code applied {} / {}, expected {} / {}",
+            "Claude Code applied {} / {}, expected {} / {}. {}",
             live.confirmed.model,
             live.confirmed.effort,
             target.model,
-            target.effort
+            target.effort,
+            live.ui.notice
         );
+        live.host_version = reply["claude_code_version"].as_str().map(str::to_owned);
         live.ui.rejected = false;
         live.ui.notice.clear();
         live.told_model = target.model;
@@ -388,6 +431,12 @@ impl Live {
             Some("system") => {
                 match message["subtype"].as_str() {
                     Some("init") => {
+                        if let Some(id) = message["session_id"].as_str() {
+                            ensure!(
+                                id == self.session_id,
+                                "Claude Code opened a different session than requested"
+                            );
+                        }
                         self.host_version =
                             message["claude_code_version"].as_str().map(str::to_owned);
                         let tools = message["tools"].as_array().context("missing tool list")?;
@@ -411,13 +460,8 @@ impl Live {
             }
             Some("assistant") if message["parent_tool_use_id"].is_null() => {
                 let reply = &message["message"];
-                match message["error"].as_str() {
-                    Some(native) => self.report(native, false),
-                    // A response arrived, so an earlier retry has passed.
-                    None if self.host_issue.as_ref().is_some_and(|issue| issue.retrying) => {
-                        self.host_issue = None;
-                    }
-                    None => {}
+                if let Some(native) = message["error"].as_str() {
+                    self.report(native, false);
                 }
                 let id = reply["id"].as_str().map(str::to_owned);
                 // A response arrives as several messages that share its ID.
@@ -426,9 +470,13 @@ impl Live {
                     .as_str()
                     .filter(|model| *model != "<synthetic>")
                 {
+                    if message["error"].is_null() {
+                        self.host_issue = None;
+                    }
                     if new_call {
                         self.last_message = id;
                         self.calls_since_confirm += 1;
+                        self.observation_count += 1;
                     }
                     // Later messages of a response carry its fuller usage.
                     if let Some(usage) = Usage::native("message.usage", &reply["usage"]) {
@@ -457,6 +505,9 @@ impl Live {
             }
             Some("result") if self.running => {
                 self.running = false;
+                if message["is_error"] == false {
+                    self.host_issue = None;
+                }
                 if let Some(usage) = Usage::native("result.usage", &message["usage"]) {
                     self.ui.usage_total = Some(usage);
                 }
@@ -709,8 +760,14 @@ impl Agent for Live {
         !self.running && self.queued.is_none()
     }
 
+    fn routing(&self) -> &NativeRouting {
+        &self.routing
+    }
+
     fn activity(&self) -> Activity {
-        if self.running && self.ui.approvals.is_empty() {
+        if self.host_issue.as_ref().is_some_and(HostIssue::blocks_work) {
+            Activity::Blocked
+        } else if self.running && self.ui.approvals.is_empty() {
             Activity::Working
         } else {
             Activity::Waiting
@@ -735,6 +792,7 @@ impl Agent for Live {
             confirmed: self.confirmed.clone(),
             turn_settings: self.turn_settings.clone(),
             observed_model: self.observed.clone(),
+            observation_count: self.observation_count,
             transition_rejected: self.ui.rejected,
             pending: self.config.is_some() || self.confirmed != deck.target(),
             blocked_switches: self.blocked_switches,
@@ -845,23 +903,13 @@ fn control_result(response: &Value) -> Result<Value> {
     Ok(response.get("response").cloned().unwrap_or(json!({})))
 }
 
-pub fn models() -> Result<Vec<Model>> {
-    let (_, reply) = Live::connect(Launch::Catalog)?;
+pub fn models(environment: &NativeEnvironment) -> Result<Vec<Model>> {
+    let (_, reply) = Live::connect(Launch::Catalog, environment, None)?;
     serde_json::from_value(reply["models"].clone())
         .context("Claude Code returned an unreadable model catalog")
 }
 
 fn select_tiers(models: &[Model], names: &[String]) -> Result<Vec<Tier>> {
-    let defaults: Vec<String>;
-    let names = if names.is_empty() {
-        defaults = DEFAULT_TIERS
-            .iter()
-            .map(|name| (*name).to_owned())
-            .collect();
-        &defaults
-    } else {
-        names
-    };
     names
         .iter()
         .map(|name| {
@@ -905,7 +953,8 @@ mod tests {
             model("haiku", "claude-haiku-x", Some(&["low"])),
             model("legacy", "claude-legacy", None),
         ];
-        let tiers = select_tiers(&catalog, &[]).unwrap();
+        let names = ["opus".into(), "sonnet".into(), "haiku".into()];
+        let tiers = select_tiers(&catalog, &names).unwrap();
         assert_eq!(tiers[0].model, "claude-opus-x");
         assert_eq!(tiers[1].efforts, ["low", "high"]);
         assert_eq!(tiers.len(), 3);

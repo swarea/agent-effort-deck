@@ -158,7 +158,12 @@ impl Deck {
             saved.tier < deck.tiers.len()
                 && saved.effort < deck.tiers[saved.tier].efforts.len()
                 && (0.0..=100.0).contains(&saved.charge_percent)
-                && (0.0..PROMOTION_SURPLUS).contains(&saved.surplus_percent),
+                && (0.0..PROMOTION_SURPLUS).contains(&saved.surplus_percent)
+                && match saved.condition {
+                    Condition::Critical { seconds_left } =>
+                        (0.0..=tuning.grace_seconds).contains(&seconds_left),
+                    _ => true,
+                },
             "saved deck state does not fit its tiers"
         );
         deck.index = saved.tier;
@@ -217,21 +222,39 @@ impl Deck {
         )
     }
 
-    pub fn advance(&mut self, elapsed: Duration) {
-        let mut seconds = elapsed.as_secs_f64();
-        while seconds > 0.0 {
+    /// Advance at a constant net rate. Charge and grace use different clocks:
+    /// inflow is supplied in real time, while `drain` scales the deck clock.
+    pub fn advance_with(&mut self, elapsed: Duration, drain: f64, inflow: f64) {
+        let mut left = elapsed.as_secs_f64();
+        if left == 0.0 {
+            return;
+        }
+        let rate = inflow / left - drain * 100.0 / self.tuning.cycle_seconds;
+        while left > 0.0 {
             match self.condition {
+                Condition::Available if rate >= 0.0 => {
+                    if rate == 0.0 {
+                        return;
+                    }
+                    let promotion = (100.0 - self.charge + PROMOTION_SURPLUS - self.surplus) / rate;
+                    if self.index == 0 || left < promotion {
+                        self.add_charge(left * rate);
+                        return;
+                    }
+                    left -= promotion;
+                    self.switch(self.index - 1);
+                }
                 Condition::Available => {
-                    let until_zero = self.charge * self.tuning.cycle_seconds / 100.0;
-                    if seconds + 1e-9 < until_zero {
-                        self.charge = (until_zero - seconds) * 100.0 / self.tuning.cycle_seconds;
+                    let zero = self.charge / -rate;
+                    if left + 1e-9 < zero {
+                        self.charge += left * rate;
                         if self.charge < PROMOTION_FLOOR {
                             self.surplus = 0.0;
                         }
                         self.update_effort();
                         return;
                     }
-                    seconds = (seconds - until_zero).max(0.0);
+                    left = (left - zero).max(0.0);
                     self.charge = 0.0;
                     self.effort = 0;
                     self.surplus = 0.0;
@@ -239,51 +262,73 @@ impl Deck {
                         seconds_left: self.tuning.grace_seconds,
                     };
                 }
-                Condition::Critical { seconds_left } if seconds + 1e-9 < seconds_left => {
-                    self.condition = Condition::Critical {
-                        seconds_left: seconds_left - seconds,
-                    };
-                    return;
-                }
                 Condition::Critical { seconds_left } => {
-                    seconds = (seconds - seconds_left).max(0.0);
-                    if self.index + 1 == self.tiers.len() {
-                        self.condition = Condition::Exhausted;
+                    let expires = if drain > 0.0 {
+                        seconds_left / drain
+                    } else {
+                        f64::INFINITY
+                    };
+                    let recovers = self.seconds_to_recover(rate);
+                    let span = left.min(expires).min(recovers);
+                    self.charge = (self.charge + span * rate).max(0.0);
+                    left -= span;
+                    if recovers <= span {
+                        self.finish_recovery();
+                    } else if expires <= span {
+                        if self.index + 1 == self.tiers.len() {
+                            self.condition = Condition::Exhausted;
+                        } else {
+                            self.switch(self.index + 1);
+                        }
+                    } else {
+                        self.condition = Condition::Critical {
+                            seconds_left: seconds_left - span * drain,
+                        };
                         return;
                     }
-                    self.switch(self.index + 1);
                 }
-                Condition::Exhausted => return,
+                Condition::Exhausted => {
+                    let recovers = self.seconds_to_recover(rate);
+                    let span = left.min(recovers);
+                    self.charge = (self.charge + span * rate).max(0.0);
+                    if recovers <= span {
+                        self.finish_recovery();
+                        left -= span;
+                    } else {
+                        return;
+                    }
+                }
             }
         }
     }
 
-    /// Advances by `elapsed` deck time while `inflow` percent arrives evenly
-    /// over the same span. Supply and drain are combined into one net rate,
-    /// so the result does not depend on which is applied first; when the net
-    /// rate reaches zero inside the span, the grace period starts at that
-    /// instant.
-    pub fn advance_with(&mut self, elapsed: Duration, inflow: f64) {
-        let seconds = elapsed.as_secs_f64();
-        let rate = 100.0 / self.tuning.cycle_seconds;
-        let drain = rate * seconds;
-        let closing = rate - inflow / seconds.max(f64::MIN_POSITIVE);
-        if self.condition != Condition::Available || inflow <= 0.0 || seconds <= 0.0 {
-            self.advance(elapsed);
-            self.supply(inflow);
-        } else if self.charge + inflow - drain > 1e-12 || closing <= 0.0 {
-            let net = inflow - drain;
-            if net >= 0.0 {
-                self.supply(net);
-            } else {
-                self.advance(Duration::from_secs_f64(-net / rate));
-            }
+    fn seconds_to_recover(&self, rate: f64) -> f64 {
+        if rate > 0.0 {
+            (RECOVERY_PERCENT - self.charge).max(0.0) / rate
         } else {
-            // The charge reaches zero at `zero` seconds into the span.
-            let zero = (self.charge / closing).min(seconds);
-            self.advance(Duration::from_secs_f64(self.charge / rate));
-            self.advance(Duration::from_secs_f64(seconds - zero));
-            self.supply(inflow * (seconds - zero) / seconds);
+            f64::INFINITY
+        }
+    }
+
+    fn finish_recovery(&mut self) {
+        self.condition = Condition::Available;
+        self.charge = self.charge.max(RECOVERY_PERCENT);
+        self.update_effort();
+    }
+
+    fn add_charge(&mut self, percent: f64) {
+        let total = self.charge + percent;
+        if self.index > 0 {
+            self.surplus += (total - 100.0).max(0.0);
+            if self.surplus >= PROMOTION_SURPLUS - 1e-9 {
+                self.switch(self.index - 1);
+                return;
+            }
+        }
+        self.charge = total.min(100.0);
+        if self.condition == Condition::Available || self.charge >= RECOVERY_PERCENT - 1e-9 {
+            self.condition = Condition::Available;
+            self.update_effort();
         }
     }
 
@@ -291,20 +336,7 @@ impl Deck {
         if !percent.is_finite() || percent <= 0.0 {
             return;
         }
-        if self.index > 0 && self.charge >= PROMOTION_FLOOR {
-            self.surplus += (self.charge + percent - 100.0).max(0.0);
-            if self.surplus >= PROMOTION_SURPLUS - 1e-9 {
-                self.switch(self.index - 1);
-                return;
-            }
-        }
-        self.charge = (self.charge + percent).min(100.0);
-        // Out of charge, the deck recovers only on a meaningful amount, so a
-        // trickle below the drain rate cannot restart the grace period forever.
-        if self.condition == Condition::Available || self.charge >= RECOVERY_PERCENT - 1e-9 {
-            self.condition = Condition::Available;
-            self.update_effort();
-        }
+        self.add_charge(percent);
     }
 
     fn switch(&mut self, index: usize) {
@@ -368,7 +400,7 @@ mod tests {
     }
 
     fn advance(deck: &mut Deck, seconds: f64) {
-        deck.advance(Duration::from_secs_f64(seconds));
+        deck.advance_with(Duration::from_secs_f64(seconds), 1.0, 0.0);
     }
 
     #[test]
@@ -481,6 +513,32 @@ mod tests {
         deck.supply(2.0);
         assert_eq!(deck.condition, Condition::Available);
         assert_eq!(deck.target().model, "Opus");
+    }
+
+    #[test]
+    fn continuous_flow_crosses_recovery_and_downgrade_without_losing_time() {
+        let check = |start, seconds: f64, supply_rate, drain, model, charge: f64| {
+            for interval in [seconds, 0.05] {
+                let mut deck = new();
+                advance(&mut deck, start);
+                for _ in 0..(seconds / interval).round() as usize {
+                    deck.advance_with(
+                        Duration::from_secs_f64(interval),
+                        drain,
+                        interval * supply_rate,
+                    );
+                }
+                assert_eq!(deck.target().model, model);
+                assert_eq!(deck.condition, Condition::Available);
+                assert!((deck.charge - charge).abs() < 1e-8, "{}", deck.charge);
+            }
+        };
+        // 4%/s net drain hits zero at 25s, grace expires at 28s, then 8% drains.
+        check(0.0, 30.0, 1.0, 1.0, "Sonnet", 92.0);
+        // 4%/s net supply recovers from critical at 1.25s, before grace expires.
+        check(20.0, 4.0, 9.0, 1.0, "Opus", 16.0);
+        // A provider block pauses deck time while the instrument can recover it.
+        check(22.9, 4.0, 4.0, 0.0, "Opus", 16.0);
     }
 
     #[test]

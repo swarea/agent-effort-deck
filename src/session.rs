@@ -8,7 +8,11 @@ use std::{
     collections::VecDeque,
     io::{self, BufRead, BufReader, Read, Write},
     process::{Child, Command, Stdio},
-    sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -22,10 +26,15 @@ pub struct Pipe {
     child: Child,
     input: Option<SyncSender<Value>>,
     output: Receiver<Result<Value>>,
+    shutdown: Option<Arc<AtomicUsize>>,
 }
 
 impl Pipe {
-    pub fn spawn(name: &'static str, mut command: Command) -> Result<Self> {
+    pub fn spawn(
+        name: &'static str,
+        mut command: Command,
+        shutdown: Option<Arc<AtomicUsize>>,
+    ) -> Result<Self> {
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -96,6 +105,7 @@ impl Pipe {
             child,
             input: Some(input),
             output,
+            shutdown,
         })
     }
 
@@ -117,9 +127,30 @@ impl Pipe {
     }
 
     pub fn next_until(&self, deadline: Instant, waiting_for: &str) -> Result<Value> {
-        self.output
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .with_context(|| format!("waiting for {} {waiting_for}", self.name))?
+        loop {
+            if self
+                .shutdown
+                .as_ref()
+                .is_some_and(|signal| signal.load(Ordering::Relaxed) != 0)
+            {
+                return Err(anyhow!(
+                    "interrupted while waiting for {} {waiting_for}",
+                    self.name
+                ));
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self
+                .output
+                .recv_timeout(left.min(Duration::from_millis(50)))
+            {
+                Ok(message) => return message,
+                Err(RecvTimeoutError::Timeout) if !left.is_zero() => continue,
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("waiting for {} {waiting_for}", self.name));
+                }
+            }
+        }
     }
 }
 
@@ -207,6 +238,7 @@ const MET_DISPLAY: Duration = Duration::from_secs(6);
 pub enum Activity {
     Working,
     Waiting,
+    Blocked,
 }
 
 /// Token counts exactly as the host reported them, under the host's own
@@ -244,6 +276,19 @@ pub struct HostIssue {
 }
 
 impl HostIssue {
+    pub fn blocks_work(&self) -> bool {
+        matches!(
+            self.kind,
+            "usage_limit"
+                | "rate_limit"
+                | "auth"
+                | "billing"
+                | "model_unavailable"
+                | "overloaded"
+                | "connection"
+        )
+    }
+
     pub fn notice(&self, host: &str) -> String {
         let what = match self.kind {
             "usage_limit" => "Usage limit reached",
@@ -311,6 +356,7 @@ pub struct HostState {
     pub turn_settings: Option<Capability>,
     /// The model the host reported serving, when it reports one.
     pub observed_model: Option<String>,
+    pub observation_count: u64,
     pub transition_rejected: bool,
     pub pending: bool,
     pub blocked_switches: u64,
@@ -458,9 +504,7 @@ impl Session {
     }
 }
 
-/// The deck for a resumed session. While the host still offers the recorded
-/// tiers they stay; when it no longer does, the operator chooses new ones
-/// with `--tiers` and the deck keeps its position and charge on them.
+/// Restore the recorded policy, or explicitly rebase it on a new selection.
 pub fn resumed_deck(
     record: &crate::store::Record,
     host: &str,
@@ -468,24 +512,30 @@ pub fn resumed_deck(
     names: &[String],
     select: impl FnOnce(&[String]) -> Result<Vec<crate::engine::Tier>>,
 ) -> Result<Deck> {
-    match (still_offered, names.is_empty()) {
-        (true, true) => Deck::restore(record.tiers.clone(), record.tuning, record.deck),
-        (true, false) => Err(anyhow!(
-            "a resumed session keeps its tiers while {host} still offers them"
-        )),
-        (false, true) => {
-            let models: Vec<_> = record
-                .tiers
+    if !names.is_empty() {
+        let tiers = select(names)?;
+        if tiers != record.tiers {
+            let mut saved = record.deck;
+            if let Some(current) = tiers
                 .iter()
-                .map(|tier| tier.model.as_str())
-                .collect();
-            Err(anyhow!(
-                "{host} no longer offers the recorded tiers ({}) with the same effort levels; resume with --tiers to choose new ones",
-                models.join(", ")
-            ))
+                .position(|tier| tier.model == record.tiers[saved.tier].model)
+            {
+                saved.tier = current;
+            }
+            return Deck::rebase(tiers, record.tuning, saved);
         }
-        (false, false) => Deck::rebase(select(names)?, record.tuning, record.deck),
+    } else if !still_offered {
+        let models: Vec<_> = record
+            .tiers
+            .iter()
+            .map(|tier| tier.model.as_str())
+            .collect();
+        return Err(anyhow!(
+            "{host} no longer offers the recorded tiers ({}) with the same effort levels; resume with --tiers to choose new ones",
+            models.join(", ")
+        ));
     }
+    Deck::restore(record.tiers.clone(), record.tuning, record.deck)
 }
 
 pub fn status(deck: &Deck, host: &HostState, note: &str) -> Value {
@@ -498,6 +548,7 @@ pub trait Agent {
     fn ui(&self) -> &Session;
     fn ui_mut(&mut self) -> &mut Session;
     fn ready(&self) -> bool;
+    fn routing(&self) -> &crate::store::NativeRouting;
     fn activity(&self) -> Activity;
     fn state(&self, deck: &Deck) -> HostState;
     fn submit(&mut self, deck: &Deck, prompt: String) -> Result<()>;

@@ -74,18 +74,25 @@ becomes the only client allowed to change its model and effort.
 ![A real Claude Code session under AED: the deck idles while the prompt is written, turns critical during the turn and downgrades Sonnet to Haiku. The host confirms Haiku while the response already in progress is still served by Sonnet.](docs/live.gif)
 
 ```sh
-aed run claude                         # opus, sonnet, haiku
+aed run claude                         # use the current native model
 aed run claude --tiers sonnet,haiku --instrument stove
 aed run codex --tiers MODEL,MODEL       # IDs from aed models codex
 aed sessions                           # resumable managed sessions
-aed run claude --resume                # the latest one in this directory
+aed run claude --resume                # latest in this directory and native home
+aed run claude --fork-native SESSION   # carry a closed conversation into a new deck
 aed watch                              # follow it read-only from another pane
 ```
 
-Press **Enter** to write a prompt and **Enter** to send it. **Tab** shows
-the response, **F2** works the instrument while you type, **Y** or **N**
-answers a tool approval, **Esc** interrupts, and **Ctrl+C** closes the
-session.
+Press **Enter** to write and send a prompt. **Alt+Enter** inserts a line
+break. Use the arrow keys to edit and **Esc** to leave the composer with
+your draft. **Tab** shows the response, **F2** works the instrument while
+you type, **Y** or **N** answers a tool approval, and **Ctrl+C** closes
+the session. Outside the composer, **Esc** interrupts the agent.
+
+`--compact` keeps the gauge horizontal. `--monochrome` uses your
+terminal's foreground color, as does `NO_COLOR`. You can also disable
+animation with `--reduced-motion` or mouse reporting with `--no-mouse`.
+[40×16 compact Stove capture](docs/compact.gif)
 
 | | Claude Code | Codex |
 | --- | --- | --- |
@@ -96,8 +103,18 @@ session.
 | Model switches from other sources | refused | not offered to the agent |
 | Resume with the same deck | yes | yes |
 
-`aed models claude` and `aed models codex` list the models and effort levels
-your installation offers.
+`aed models claude` and `aed models codex` list the advertised models and
+effort levels. Both hosts start with one model from the current native
+configuration. Choose an ordered list with `--tiers` to add model
+transitions. One reported effort is sufficient for a tier. AED requires
+the host to report at least one governable effort for the model.
+
+Use `--host-home DIRECTORY` with `run` or `models` to select an existing
+native configuration directory for that invocation. AED also honors
+`CLAUDE_CONFIG_DIR` and `CODEX_HOME`. To resume, select the same native
+home as before. If a provider refuses a saved tier, resume with
+`--tiers` to replace it without refilling the deck. Codex uses your
+native sandbox, approval, and reviewer settings.
 
 ## How the deck behaves
 
@@ -105,6 +122,8 @@ your installation offers.
   model starts it at full charge.
 - A full range drains in 90 seconds while the agent works and at a quarter
   of that rate while it waits on you (`--cycle`, `--idle-drain`).
+  A reported provider block such as a rate limit pauses drain and grace.
+  Instrument input still works and affects only AED charge.
 - At zero you have ten seconds to recover (`--grace`). Then the deck enters
   the next model. At the last one, new turns wait until you recharge.
 - Charge supplied beyond full promotes the agent back up a tier: three pump

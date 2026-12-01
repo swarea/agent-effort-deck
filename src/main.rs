@@ -22,7 +22,7 @@ Agent Effort Deck • Govern agent capability with a terminal instrument
 Usage
   aed [demo] [OPTIONS]             Open the credential-free instrument
   aed demo --json [OPTIONS]        Print the initial simulation state
-  aed models [claude|codex] [--json]  List a host's model catalog (default: codex)
+  aed models [claude|codex] [--json]  List a host's advertised catalog (default: codex)
   aed run claude [OPTIONS]         Open a managed Claude Code session
   aed run codex [OPTIONS]          Open a managed Codex thread
   aed sessions [--json]            List resumable managed sessions
@@ -35,8 +35,9 @@ Options
                           over time, a wound clockwork releases at a steady
                           rate (default: pump)
   --tiers MODEL,MODEL,...  Host model tiers, in descending order
-                          (Claude Code default: opus,sonnet,haiku;
-                           Codex default: the host default model only)
+                          (default: one model from the current native configuration)
+  --host-home DIRECTORY   Use a native config directory for this invocation
+                          (also supported by aed models)
   --cycle SECONDS         Time to drain a full tier while the agent works (default: 90)
   --idle-drain PERCENT    Drain rate while the agent waits for the operator,
                           as a share of the working rate (default: 25)
@@ -45,8 +46,11 @@ Options
   --initial PERCENT       Initial charge (default: 100)
   --resume [SESSION]      Resume a managed session with its deck, by ID or
                           the latest for this host in this directory
+  --fork-native SESSION   Fork a closed native Claude Code session into a new deck
   --events PATH           Write a new local JSON Lines file of resource and host events
   --label TEXT            Name the run in the event log's header
+  --compact               Keep the charge gauge horizontal
+  --monochrome            Use the terminal's foreground color
   --reduced-motion        Remove the instrument animation
   --no-mouse              Use keyboard controls and keep terminal mouse selection
   -h, --help              Show help
@@ -60,13 +64,25 @@ enum Host {
     Codex,
 }
 
+impl Host {
+    fn environment(&self, selected: Option<&std::path::Path>) -> Result<store::NativeEnvironment> {
+        match self {
+            Self::Claude => claude::environment(selected),
+            Self::Codex => codex::environment(selected),
+        }
+    }
+}
+
 struct Options {
     tuning: Tuning,
     tiers: Vec<String>,
+    host_home: Option<PathBuf>,
+    environment: Option<store::NativeEnvironment>,
     instrument: Option<instrument::Kind>,
     idle_drain_percent: Option<f64>,
     /// Resume a recorded session: by ID, or the latest here.
     resume: Option<Option<String>>,
+    fork_native: Option<String>,
     /// Timing flags were given, which a resumed session keeps.
     policy_flags: bool,
     /// A resumed instrument's stored supply.
@@ -77,6 +93,8 @@ struct Options {
     /// A short label for the run, recorded in the event log's header.
     label: Option<String>,
     reduced_motion: bool,
+    compact: bool,
+    monochrome: bool,
     no_mouse: bool,
     json: bool,
 }
@@ -87,15 +105,20 @@ fn parse_options(args: &[String], live: bool) -> Result<Options> {
     let mut options = Options {
         tuning: Tuning::default(),
         tiers: Vec::new(),
+        host_home: None,
+        environment: None,
         instrument: None,
         idle_drain_percent: None,
         resume: None,
+        fork_native: None,
         label: None,
         policy_flags: false,
         instrument_state: None,
         lock: None,
         events: None,
         reduced_motion: false,
+        compact: false,
+        monochrome: false,
         no_mouse: false,
         json: false,
     };
@@ -124,6 +147,8 @@ fn parse_options(args: &[String], live: bool) -> Result<Options> {
         match arg.as_str() {
             "--json" if !live => options.json = true,
             "--reduced-motion" => options.reduced_motion = true,
+            "--compact" => options.compact = true,
+            "--monochrome" => options.monochrome = true,
             "--no-mouse" => options.no_mouse = true,
             "--cycle" => options.tuning.cycle_seconds = number(value()?)?,
             "--stroke" => options.tuning.stroke_percent = number(value()?)?,
@@ -143,6 +168,8 @@ fn parse_options(args: &[String], live: bool) -> Result<Options> {
                         .context("--instrument must be pump, stove or clockwork")?,
                 );
             }
+            "--fork-native" if live => options.fork_native = Some(value()?.clone()),
+            "--host-home" if live => options.host_home = Some(PathBuf::from(value()?)),
             "--tiers" if live => {
                 options.tiers = value()?
                     .split(',')
@@ -209,13 +236,24 @@ fn run() -> Result<i32> {
             if matches!(args.first().map(String::as_str), Some("claude" | "codex")) {
                 args.remove(0);
             }
-            let machine = matches!(args.as_slice(), [arg] if arg == "--json");
-            ensure!(
-                args.is_empty() || machine,
-                "usage: aed models [claude|codex] [--json]"
-            );
+            let mut machine = false;
+            let mut home = None;
+            let mut args = args.iter();
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--json" => machine = true,
+                    "--host-home" => {
+                        home = Some(PathBuf::from(
+                            args.next().context("missing value for --host-home")?,
+                        ))
+                    }
+                    _ => bail!("usage: aed models [claude|codex] [--json] [--host-home DIRECTORY]"),
+                }
+            }
+            let host = if claude { Host::Claude } else { Host::Codex };
+            let environment = host.environment(home.as_deref())?;
             let rows: Vec<(String, Vec<String>)> = if claude {
-                let models = claude::models()?;
+                let models = claude::models(&environment)?;
                 if machine {
                     println!("{}", serde_json::to_string_pretty(&models)?);
                     return Ok(0);
@@ -231,7 +269,7 @@ fn run() -> Result<i32> {
                     })
                     .collect()
             } else {
-                let models = codex::models()?;
+                let models = codex::models(&environment)?;
                 if machine {
                     println!("{}", serde_json::to_string_pretty(&models)?);
                     return Ok(0);
@@ -249,7 +287,12 @@ fn run() -> Result<i32> {
                     .collect()
             };
             for (model, efforts) in rows {
-                println!("{model}  {}", efforts.join("  "));
+                let levels = if efforts.is_empty() {
+                    "effort unreported".into()
+                } else {
+                    efforts.join("  ")
+                };
+                println!("{model}  {levels}");
             }
             return Ok(0);
         }
@@ -300,6 +343,35 @@ fn run() -> Result<i32> {
         );
         return Ok(0);
     }
+    if let Some(id) = &options.fork_native {
+        ensure!(
+            matches!(host, Some(Host::Claude)),
+            "--fork-native is supported for Claude Code"
+        );
+        ensure!(
+            options.resume.is_none(),
+            "--fork-native creates a new deck and cannot be combined with --resume"
+        );
+        ensure!(
+            id.len() == 36
+                && id.bytes().enumerate().all(|(i, byte)| {
+                    if [8, 13, 18, 23].contains(&i) {
+                        byte == b'-'
+                    } else {
+                        byte.is_ascii_hexdigit()
+                    }
+                }),
+            "--fork-native expects a native Claude Code session UUID"
+        );
+        ensure!(
+            store::holder("claude", id).is_none(),
+            "close the source AED session before forking it"
+        );
+    }
+    options.environment = host
+        .as_ref()
+        .map(|host| host.environment(options.host_home.as_deref()))
+        .transpose()?;
     let record = match (&host, &options.resume) {
         (_, None) => None,
         (Some(host), Some(id)) => {
@@ -312,7 +384,12 @@ fn run() -> Result<i32> {
                 Host::Claude => "claude",
                 Host::Codex => "codex",
             };
-            let record = store::find(name, id.as_deref(), &cwd)?;
+            let environment = options.environment.as_ref().expect("live environment");
+            let record = store::find(name, id.as_deref(), &cwd, environment)?;
+            options.lock = Some(store::Lock::acquire(name, &record.native_id)?);
+            // Read the last saved deck under the lock in case its previous owner
+            // closed it between selection and acquisition.
+            let record = store::find(name, Some(&record.native_id), &cwd, environment)?;
             ensure!(
                 record.cwd == cwd,
                 "session {} belongs to {}; resume it from there",
@@ -320,7 +397,6 @@ fn run() -> Result<i32> {
                 record.cwd.display()
             );
             options.idle_drain_percent = Some(record.idle_drain_percent);
-            options.lock = Some(store::Lock::acquire(name, &record.native_id)?);
             options.instrument_state = record.instrument_state.clone();
             options.instrument = options
                 .instrument
@@ -333,20 +409,40 @@ fn run() -> Result<i32> {
         io::stdin().is_terminal() && io::stdout().is_terminal(),
         "interactive AED requires a terminal; try aed demo --json"
     );
-    let mut signals = tui::Signals::new()?;
-    let (deck, agent): (Deck, Option<Box<dyn session::Agent>>) = match host {
-        Some(Host::Claude) => {
-            let (agent, deck) =
-                claude::Live::start(&options.tiers, options.tuning, record.as_ref())?;
-            (deck, Some(Box::new(agent)))
-        }
-        Some(Host::Codex) => {
-            let (agent, deck) =
-                codex::Live::start(&options.tiers, options.tuning, record.as_ref())?;
-            (deck, Some(Box::new(agent)))
-        }
-        None => (Deck::demo(options.tuning)?, None),
-    };
+    let signals = tui::Signals::new()?;
+    let environment = options.environment.as_ref();
+    type Managed = (Deck, Option<Box<dyn session::Agent>>);
+    let started = (|| -> Result<Managed> {
+        let session: Managed = match host {
+            Some(Host::Claude) => {
+                let (agent, deck) = claude::Live::start(
+                    &options.tiers,
+                    options.tuning,
+                    record.as_ref(),
+                    options.fork_native.as_deref(),
+                    environment.expect("live environment"),
+                    signals.flag(),
+                )?;
+                (deck, Some(Box::new(agent)))
+            }
+            Some(Host::Codex) => {
+                let (agent, deck) = codex::Live::start(
+                    &options.tiers,
+                    options.tuning,
+                    record.as_ref(),
+                    environment.expect("live environment"),
+                    signals.flag(),
+                )?;
+                (deck, Some(Box::new(agent)))
+            }
+            None => (Deck::demo(options.tuning)?, None),
+        };
+        Ok(session)
+    })();
+    if let Some(code) = signals.exit_code() {
+        return Ok(code);
+    }
+    let (deck, agent) = started?;
     let log = options
         .events
         .as_ref()
@@ -362,7 +458,7 @@ fn run() -> Result<i32> {
                 .with_context(|| format!("create event file {}", path.display()))
         })
         .transpose()?;
-    tui::run(deck, agent, options, log, &mut signals)
+    tui::run(deck, agent, options, log, &signals)
 }
 
 fn ago(seconds: u64) -> String {
