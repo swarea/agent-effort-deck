@@ -67,6 +67,23 @@ pub enum Instrument {
     },
 }
 
+/// The longest span the deck and an instrument advance apart.
+const STEP: Duration = Duration::from_millis(50);
+
+/// Advances the deck and the instrument together over one interval. Both
+/// move in short alternating steps, so a long interval, such as a stalled
+/// terminal or a busy machine, gives the same transitions as many short
+/// ones. `drain` scales the deck's time; the instrument runs in real time.
+pub fn advance(deck: &mut Deck, instrument: &mut Instrument, elapsed: Duration, drain: f64) {
+    let mut left = elapsed;
+    while !left.is_zero() {
+        let step = left.min(STEP);
+        deck.advance(step.mul_f64(drain));
+        instrument.advance(deck, step);
+        left -= step;
+    }
+}
+
 impl Instrument {
     pub fn new(kind: Kind, tuning: Tuning) -> Self {
         match kind {
@@ -279,6 +296,39 @@ mod tests {
         assert!((one - two).abs() < 1e-9 && one > 0.0);
         while clock.actuate(&mut deck) == Response::Accepted {}
         assert!(clock.load() > 0.99);
+    }
+
+    #[test]
+    fn the_deck_and_a_stove_agree_across_tick_sizes() {
+        let tuning = Tuning {
+            initial_percent: 4.0,
+            cycle_seconds: 30.0,
+            grace_seconds: 3.0,
+            ..Tuning::default()
+        };
+        let run = |ticks: &[u64]| {
+            let mut deck = Deck::demo(tuning).unwrap();
+            let mut stove = Instrument::new(Kind::Stove, tuning);
+            stove.actuate(&mut deck);
+            stove.actuate(&mut deck);
+            let mut spent = 0;
+            let mut i = 0;
+            while spent < 20_000 {
+                let tick = ticks[i % ticks.len()].min(20_000 - spent);
+                advance(&mut deck, &mut stove, Duration::from_millis(tick), 1.0);
+                spent += tick;
+                i += 1;
+            }
+            (deck.target(), deck.snapshot().charge_percent)
+        };
+        let steady = run(&[50]);
+        // A stalled terminal used to let the deck downgrade before the fire's
+        // charge for the same interval arrived.
+        for ticks in [&[5_000][..], &[130, 7, 900, 2_400]] {
+            let (target, charge) = run(ticks);
+            assert_eq!(target, steady.0);
+            assert!((charge - steady.1).abs() < 0.5, "{charge} vs {}", steady.1);
+        }
     }
 
     #[test]

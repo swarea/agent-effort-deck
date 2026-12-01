@@ -340,6 +340,12 @@ class SessionTests(unittest.TestCase):
         self.addCleanup(terminal.close)
         return terminal
 
+    def wait_for(self, condition, seconds=6):
+        deadline = time.monotonic() + seconds
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, "condition not reached")
+            time.sleep(0.02)
+
     def read_events(self):
         return [json.loads(row) for row in self.event_path.read_text().splitlines()]
 
@@ -369,10 +375,12 @@ class SessionTests(unittest.TestCase):
         terminal.expect("50%")
         terminal.send(b" " * 12)  # Autorepeat from a held Space.
         terminal.expect("56%")
-        for _ in range(2):
+        # Each tap waits for the previous one to show, as a person's would;
+        # otherwise a stalled test machine delivers both at once.
+        for shown in ("62%", "68%"):
             time.sleep(0.15)
             terminal.send(b" ")
-        terminal.expect("68%")
+            terminal.expect(shown)
         terminal.send(b"q")
         terminal.finish(0)
         self.assertEqual(self.read_events()[-1]["state"]["strokes"], 3)
@@ -396,9 +404,12 @@ class SessionTests(unittest.TestCase):
         terminal.expect("ADD LOG")
         terminal.send(b" ")
         terminal.expect("catching")
-        for _ in range(3):
+        for count in (2, 3):
             time.sleep(0.15)
             terminal.send(b" ")
+            self.wait_for(lambda: self.read_events()[-1]["state"]["strokes"] == count)
+        time.sleep(0.15)
+        terminal.send(b" ")
         terminal.expect("FIREBOX FULL")
         deadline = time.monotonic() + 8
         while self.read_events()[-1]["charge_percent"] < 52:

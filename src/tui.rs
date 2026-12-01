@@ -1028,8 +1028,7 @@ pub fn run(
             Some(Activity::Waiting) => idle_drain,
             _ => 1.0,
         };
-        deck.advance(elapsed.mul_f64(drain));
-        instrument.advance(&mut deck, elapsed);
+        crate::instrument::advance(&mut deck, &mut instrument, elapsed, drain);
         clock = now;
         if let Some(code) = signals.exit_code() {
             break code;
