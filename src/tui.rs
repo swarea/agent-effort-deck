@@ -416,7 +416,7 @@ fn instrument(deck: &Deck, view: &View, width: usize, height: usize, animate: bo
             };
             frame.lines.push(Line::new(
                 Tone::Warning,
-                format!("CRITICAL   {warning} IN {:.1}s", seconds_left),
+                format!("CRITICAL   {warning} IN {seconds_left:.1}s"),
             ));
         }
         Condition::Exhausted => frame
@@ -607,7 +607,7 @@ fn approval(
             format!("{:.0}%", resource.energy_percent.ceil()),
         ),
         Condition::Critical { seconds_left } => {
-            (Tone::Warning, format!("CRITICAL {:.1}s", seconds_left))
+            (Tone::Warning, format!("CRITICAL {seconds_left:.1}s"))
         }
         Condition::Exhausted => (Tone::Warning, "EXHAUSTED".into()),
     };
@@ -666,7 +666,7 @@ fn layout(
         ));
         let (tone, status) = match state.condition {
             Condition::Critical { seconds_left } => {
-                (Tone::Warning, format!("CRITICAL {:.1}s", seconds_left))
+                (Tone::Warning, format!("CRITICAL {seconds_left:.1}s"))
             }
             Condition::Exhausted => (Tone::Warning, "EXHAUSTED".into()),
             Condition::Available => (Tone::Charge, "Space Pump".into()),
@@ -693,7 +693,7 @@ fn layout(
             };
             let condition = match snapshot.condition {
                 Condition::Available => format!("{:>3.0}%", snapshot.energy_percent.ceil()),
-                Condition::Critical { seconds_left } => format!("CRITICAL {:.1}s", seconds_left),
+                Condition::Critical { seconds_left } => format!("CRITICAL {seconds_left:.1}s"),
                 Condition::Exhausted => "EXHAUSTED".into(),
             };
             frame.lines.push(Line::new(
