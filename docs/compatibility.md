@@ -115,6 +115,22 @@ played the operator and approved tools.
 - **Does not establish.** Any quality or speed difference: each condition
   ran once, and a script is not a person at the keyboard.
 
+### 2026-12-01 · Claude Code 2.1.330 · notices without an operator
+
+The same task with tiers `sonnet,haiku`, 20% initial charge, a 60-second
+cycle and no operator.
+
+- **Observed.** The deck went critical, downgraded to Haiku mid-task and
+  then ran Haiku down to its own critical state. The session transcript
+  shows both notes in the agent's context: the tier change, and "charge is
+  at zero … aed_request_resources can ask the operator". The agent called
+  neither `aed_status` nor `aed_request_resources`, finished in 131 s, and
+  the tests passed afterwards.
+- **Establishes.** Delivered notices do not, by themselves, lead the agent
+  to ask for resources on a task it can finish anyway.
+- **Does not establish.** How the agent behaves on a task that needs more
+  capability than it has, or with other wording.
+
 ### Codex CLI 0.172.0 · managed thread
 
 - **Observed.** The catalog listed ten models. The agent called
