@@ -277,7 +277,10 @@ class Terminal:
             self.raw.extend(data)
             # Answer the keyboard protocol query as a terminal would.
             if b"\x1b[c" in data:
-                os.write(self.fd, (b"\x1b[?1u" if self.kitty else b"") + b"\x1b[?62c")
+                # "full" grants key event types (3); "partial", like some
+                # multiplexers, grants only disambiguation (1).
+                flags = {"full": b"\x1b[?3u", "partial": b"\x1b[?1u"}.get(self.kitty, b"")
+                os.write(self.fd, flags + b"\x1b[?62c")
         except OSError as error:
             if error.errno != errno.EIO:
                 raise
@@ -396,7 +399,7 @@ class SessionTests(unittest.TestCase):
 
     def test_kitty_keyboard_reports_repeats_exactly(self):
         terminal = self.open("demo", "--initial", "50", "--cycle", "3600", "--events",
-                             str(self.event_path), kitty=True)
+                             str(self.event_path), kitty="full")
         terminal.expect("50%")
         terminal.send(b"\x1b[32u")  # Press
         terminal.expect("56%")
@@ -445,6 +448,19 @@ class SessionTests(unittest.TestCase):
         events = self.read_events()
         self.assertEqual(events[-1]["state"]["strokes"], 3)
         self.assertEqual(events[-1]["state"]["instrument"], "STOVE")
+
+    def test_partial_keyboard_support_keeps_the_repeat_filter(self):
+        # A terminal that answers the query but grants no key event types
+        # sends autorepeat as plain presses; a hold must stay one stroke.
+        terminal = self.open("demo", "--initial", "50", "--cycle", "3600", "--events",
+                             str(self.event_path), kitty="partial")
+        terminal.expect("50%")
+        terminal.send(b" " * 12)
+        terminal.expect("56%")
+        time.sleep(0.3)
+        terminal.send(b"q")
+        terminal.finish(0)
+        self.assertEqual(self.read_events()[-1]["state"]["strokes"], 1)
 
     def test_managed_boundary_and_rejected_transition(self):
         terminal = self.open("run", "codex", "--tiers", "model-a,model-b", "--initial",

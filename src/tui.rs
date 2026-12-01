@@ -10,12 +10,12 @@ use anyhow::{Result, ensure};
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
     event::{
-        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        Event, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton,
-        MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind,
+        KeyModifiers, KeyboardEnhancementFlags, MouseButton, MouseEventKind,
+        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute, queue,
-    style::{Color, Print, SetForegroundColor},
+    style::{Attribute, Color, Print, SetAttribute, SetForegroundColor},
     terminal::{
         self, BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate,
         EnterAlternateScreen, LeaveAlternateScreen,
@@ -72,11 +72,61 @@ impl Signals {
     }
 }
 
+/// Asks the terminal which keyboard enhancement flags are in force, by the
+/// kitty protocol's query, and returns them; None where the answer cannot be
+/// read here. The device-attributes request that follows bounds the wait,
+/// since every terminal answers it.
+fn granted_keyboard_flags() -> Option<u8> {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        let mut out = io::stdout();
+        out.write_all(b"\x1b[?u\x1b[c").ok()?;
+        out.flush().ok()?;
+        let mut reply = Vec::new();
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < deadline {
+            let mut poll = libc::pollfd {
+                fd: libc::STDIN_FILENO,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let wait = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as i32;
+            // SAFETY: One valid pollfd for the duration of the call.
+            if unsafe { libc::poll(&mut poll, 1, wait) } <= 0 {
+                break;
+            }
+            let mut byte = [0u8; 64];
+            let read = io::stdin().lock().read(&mut byte).ok()?;
+            reply.extend_from_slice(&byte[..read]);
+            let text = String::from_utf8_lossy(&reply);
+            // The device-attributes reply ends with "c" after "\x1b[?".
+            if text
+                .rsplit("\x1b[?")
+                .next()
+                .is_some_and(|tail| tail.ends_with('c'))
+            {
+                let flags = text
+                    .split("\x1b[?")
+                    .find_map(|part| part.strip_suffix('u')?.parse().ok());
+                return Some(flags.unwrap_or(0));
+            }
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    None
+}
+
 struct Screen {
     out: Stdout,
     mouse: bool,
     /// The terminal reports key press, repeat and release separately.
     exact_keys: bool,
+    /// Keyboard enhancement flags were pushed and must be popped on exit.
+    pushed_keys: bool,
     color: bool,
     extended_color: bool,
     previous: Vec<Line>,
@@ -90,6 +140,7 @@ impl Screen {
             out: io::stdout(),
             mouse,
             exact_keys: terminal::supports_keyboard_enhancement().unwrap_or(false),
+            pushed_keys: false,
             color: std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty()),
             extended_color: std::env::var("TERM").is_ok_and(|term| term.contains("256color"))
                 || std::env::var_os("COLORTERM").is_some(),
@@ -104,7 +155,9 @@ impl Screen {
             EnableBracketedPaste
         )?;
         if mouse {
-            execute!(screen.out, EnableMouseCapture)?;
+            // Clicks and drags only (1000, 1002, SGR 1006): hover reports
+            // (1003) would send an event for every pointer move.
+            execute!(screen.out, Print("\x1b[?1000h\x1b[?1002h\x1b[?1006h"))?;
         }
         if screen.exact_keys {
             execute!(
@@ -114,6 +167,12 @@ impl Screen {
                         | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
                 )
             )?;
+            screen.pushed_keys = true;
+            // Some terminals and multiplexers answer the query but grant only
+            // part of the request; repeats are exact only if event types were granted.
+            screen.exact_keys = granted_keyboard_flags().is_none_or(|flags| {
+                flags & KeyboardEnhancementFlags::REPORT_EVENT_TYPES.bits() != 0
+            });
         }
         Ok(screen)
     }
@@ -142,7 +201,14 @@ impl Screen {
                                 SetForegroundColor(tone.color(self.extended_color))
                             )?;
                         }
-                        queue!(self.out, Print(text))?;
+                        // Bright text is bold in the terminal's own colour, so it
+                        // reads on light and dark backgrounds alike.
+                        if *tone == Tone::Bright {
+                            queue!(self.out, SetAttribute(Attribute::Bold), Print(text))?;
+                            queue!(self.out, SetAttribute(Attribute::NormalIntensity))?;
+                        } else {
+                            queue!(self.out, Print(text))?;
+                        }
                     }
                 }
             }
@@ -160,11 +226,11 @@ impl Screen {
 
 impl Drop for Screen {
     fn drop(&mut self) {
-        if self.exact_keys {
+        if self.pushed_keys {
             let _ = execute!(self.out, PopKeyboardEnhancementFlags);
         }
         if self.mouse {
-            let _ = execute!(self.out, DisableMouseCapture);
+            let _ = execute!(self.out, Print("\x1b[?1006l\x1b[?1002l\x1b[?1000l"));
         }
         let _ = execute!(
             self.out,
@@ -200,11 +266,12 @@ impl Tone {
         }
         match self {
             Self::Plain => Color::Reset,
+            // Mid-luminance colours that read on dark and light backgrounds.
             Self::Quiet => Color::AnsiValue(244),
-            Self::Bright => Color::AnsiValue(255),
-            Self::Charge => Color::AnsiValue(80),
-            Self::Warning => Color::AnsiValue(210),
-            Self::Accent => Color::AnsiValue(222),
+            Self::Bright => Color::Reset,
+            Self::Charge => Color::AnsiValue(37),
+            Self::Warning => Color::AnsiValue(167),
+            Self::Accent => Color::AnsiValue(172),
         }
     }
 }
@@ -534,7 +601,11 @@ fn instrument(
             };
             frame.lines.push(Line::new(
                 Tone::Warning,
-                format!("CRITICAL   {warning} IN {seconds_left:.1}s"),
+                if width >= 30 {
+                    format!("CRITICAL   {warning} IN {seconds_left:.1}s")
+                } else {
+                    format!("CRITICAL  {seconds_left:.1}s")
+                },
             ));
         }
         Condition::Exhausted => frame.lines.push(Line::new(
@@ -1107,7 +1178,7 @@ pub fn run(
             Ok::<_, anyhow::Error>(recording)
         })
         .transpose()?;
-    let mut event = None;
+    let mut events: Vec<(Event, Instant)> = Vec::new();
     let mut approval_id = None;
     let mut controls = Controls::default();
     let mut last_model = deck.tier().model.clone();
@@ -1146,16 +1217,22 @@ pub fn run(
         if size != screen.size {
             controls = Controls::default();
         }
-        if let Some(input) = event.take()
-            && let Some(code) = dispatch(
+        let mut quit = None;
+        for (input, at) in events.drain(..) {
+            if let Some(code) = dispatch(
                 input,
+                at,
                 &mut deck,
                 &mut instrument,
                 &mut agent,
                 &mut view,
                 &controls,
-            )?
-        {
+            )? {
+                quit = Some(code);
+                break;
+            }
+        }
+        if let Some(code) = quit {
             break code;
         }
         if last_model != deck.tier().model {
@@ -1185,8 +1262,13 @@ pub fn run(
         } else {
             125
         };
+        // Take every waiting event, each stamped when it was read, so the
+        // repeat filter sees arrival gaps rather than drawing delays.
         if event::poll(Duration::from_millis(interval))? {
-            event = Some(event::read()?);
+            events.push((event::read()?, Instant::now()));
+            while events.len() < 256 && event::poll(Duration::ZERO)? {
+                events.push((event::read()?, Instant::now()));
+            }
         }
     };
     if let Some(agent) = &mut agent {
@@ -1278,6 +1360,7 @@ impl Keeper {
 
 fn dispatch(
     input: Event,
+    at: Instant,
     deck: &mut Deck,
     instrument: &mut Instrument,
     agent: &mut Option<Box<Live>>,
@@ -1303,7 +1386,7 @@ fn dispatch(
                     && mouse.column.abs_diff(from) >= 2
                 {
                     view.crank = Some(mouse.column);
-                    key_stroke(deck, instrument, view);
+                    key_stroke(deck, instrument, view, at);
                 }
             }
             MouseEventKind::Up(_) => view.crank = None,
@@ -1347,7 +1430,7 @@ fn dispatch(
         return Ok(Some(130));
     }
     if key.code == KeyCode::F(2) {
-        key_stroke(deck, instrument, view);
+        key_stroke(deck, instrument, view, at);
         return Ok(None);
     }
     if let Some(live) = agent
@@ -1368,7 +1451,7 @@ fn dispatch(
             KeyCode::Esc => live.interrupt()?,
             KeyCode::PageUp => view.approval_scroll = view.approval_scroll.saturating_sub(1),
             KeyCode::PageDown => view.approval_scroll = view.approval_scroll.saturating_add(1),
-            KeyCode::Char(' ') => key_stroke(deck, instrument, view),
+            KeyCode::Char(' ') => key_stroke(deck, instrument, view, at),
             KeyCode::Char('d') | KeyCode::Char('D') => instrument.operate_secondary(),
             _ => {}
         }
@@ -1405,7 +1488,7 @@ fn dispatch(
         return Ok(None);
     }
     match key.code {
-        KeyCode::Char(' ') => key_stroke(deck, instrument, view),
+        KeyCode::Char(' ') => key_stroke(deck, instrument, view, at),
         KeyCode::Char('d') | KeyCode::Char('D') => instrument.operate_secondary(),
         KeyCode::Char('q') => return Ok(Some(0)),
         KeyCode::Esc if agent.is_none() => return Ok(Some(0)),
@@ -1430,8 +1513,7 @@ fn is_repeat(last: Option<Instant>, now: Instant) -> bool {
     last.is_some_and(|last| now.saturating_duration_since(last) < REPEAT_WINDOW)
 }
 
-fn key_stroke(deck: &mut Deck, instrument: &mut Instrument, view: &mut View) {
-    let now = Instant::now();
+fn key_stroke(deck: &mut Deck, instrument: &mut Instrument, view: &mut View, now: Instant) {
     if instrument.winds_while_held() {
         // A held key winds the clockwork one ratchet turn at a time.
         if view
