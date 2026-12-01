@@ -609,7 +609,7 @@ fn response(
     };
     let settings_note = match (host.applies_at, &host.observed_model) {
         (Boundary::NextTurn, Some(model)) => format!(" · Host rerouted to {model}"),
-        (Boundary::NextTurn, None) => " · Backend settings unverified".into(),
+        (Boundary::NextTurn, None) => " · Confirmed at turn start".into(),
         (Boundary::NextModelCall, Some(model)) => format!(" · Served by {model}"),
         (Boundary::NextModelCall, None) => " · Applies at next model call".into(),
     };

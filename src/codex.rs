@@ -541,7 +541,6 @@ impl Live {
                 let reason = params["reason"].as_str().unwrap_or_default();
                 let cwd = params["cwd"].as_str().unwrap_or_default();
                 let command = params["command"].as_str().unwrap_or_default();
-                let item = params["itemId"].as_str().unwrap_or_default();
                 let is_file = method == "item/fileChange/requestApproval";
                 let grant_root = params["grantRoot"].as_str().unwrap_or_default();
                 let offered = params["availableDecisions"]
@@ -554,8 +553,7 @@ impl Live {
                     && params["additionalPermissions"].is_null()
                     && params["networkApprovalContext"].is_null();
                 let title = if is_file { "File change" } else { "Command" };
-                let description =
-                    format!("{title} {item}\n{command}\n{cwd} {grant_root}\n{reason}");
+                let description = format!("{title}\n{command}\n{cwd} {grant_root}\n{reason}");
                 self.ui.approvals.push_back(Approval {
                     id: id.clone(),
                     description,

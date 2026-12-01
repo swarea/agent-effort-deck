@@ -121,7 +121,9 @@ reviewed by the user.
   Usage is kept as Codex reports it: `tokenUsage.last` and
   `tokenUsage.total`, under their native field names, including
   `reasoningOutputTokens`. Codex identifies itself only by the `userAgent`
-  string from `initialize`, which AED records unparsed.
+  string from `initialize`, which AED records unparsed. That string also
+  names the operating system and terminal environment, so treat event
+  logs and session records as local files.
 
 ## Continuity
 

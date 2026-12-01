@@ -26,9 +26,9 @@ Each claim below carries the strongest evidence it has reached.
 | Effort drift restored after a turn | Tested | Not offered |
 | `aed_status` and `aed_request_resources` | Observed | Observed |
 | Transition note to the agent | Observed (tier change) | Not offered |
-| One-time tool approvals | Observed | Tested |
-| Resume with the same deck | Observed | Tested |
-| Per-call token counts with cache reads and writes | Observed | Tested |
+| One-time tool approvals | Observed | Observed (declined command), Tested |
+| Resume with the same deck | Observed | Observed |
+| Host usage kept under its native field names | Observed | Observed |
 | Switch cost reported before a switch | Observed | Not offered |
 
 Versions observed: Claude Code 2.1.330 and 2.1.333, Codex CLI 0.172.0. The
@@ -122,5 +122,19 @@ played the operator and approved tools.
   `gpt-6.2-sol / low`; the next submission waited for the host's settings
   notification, recalled the marker and read a local file. No reroute
   occurred.
-- **Does not establish.** Backend model and effort execution, cache effects,
-  or resume, which is Tested only.
+- **Does not establish.** Backend model and effort execution, or cache
+  effects.
+
+### 2026-12-01 · Codex CLI 0.172.0 · continuity, usage and approval
+
+- **Observed.** A `gpt-6-luna` thread closed and resumed with
+  `aed run codex --resume` kept its thread ID and deck (`max`, 94%), and
+  the agent recalled a marker set before the restart. `tokenUsage.last`
+  reported `inputTokens` 17,112, `outputTokens` 62,
+  `reasoningOutputTokens` 45 and `totalTokens` 17,174, so in this report
+  reasoning output was counted within `outputTokens`. A request to run a
+  command writing outside the workspace reached AED as an approval with
+  the command, directory and Codex's reason; declining it left the file
+  uncreated and the turn completed.
+- **Does not establish.** How Codex counts cached input, since none was
+  cached in this run.
