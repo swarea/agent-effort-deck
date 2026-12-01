@@ -4,24 +4,21 @@ AED is one process. It runs the instrument in your terminal and owns the
 agent's CLI as a child process, speaking that CLI's own protocol over
 private pipes.
 
-```text
- operator
-    │ Space, click, prompts, approvals
-    ▼
-┌──────────────────────────── aed ─────────────────────────────┐
-│                                                               │
-│  instrument ──charge──▶ deck ──target──▶ host adapter         │
-│  pump │ stove           tiers, effort,    claude.rs │ codex.rs│
-│                         grace, promotion        │             │
-│        ▲                       ▲                │             │
-│        │ events log            │ aed_status     │             │
-│        │ session record        │ requests       │             │
-└────────┼───────────────────────┼────────────────┼─────────────┘
-         │                       │                │ stdio protocol
-         ▼                       │                ▼
-  ~/.local/state/aed     agent tools        claude -p  │  codex app-server
-                         (in the session)   your sign-in, settings, tools
+```mermaid
+flowchart LR
+    operator(["Operator"]) -- "keys, mouse" --> instrument["Instrument<br/>pump · stove · clockwork"]
+    instrument -- "charge over time" --> deck["Deck<br/>tiers, effort, grace, promotion"]
+    deck -- "target model and effort" --> adapter["Host adapter"]
+    adapter -- "settings, notes" --> host["Agent CLI<br/>claude -p · codex app-server"]
+    host -- "confirmed settings, served model, usage" --> adapter
+    host -- "aed_status, aed_request_resources" --> adapter
+    adapter -- "requests, approvals" --> operator
+    adapter -. "session record" .-> store[("~/.local/state/aed")]
 ```
+
+The operator supplies charge only through the instrument. The agent reaches
+AED only through its two tools, and AED reaches the agent only through its
+settings and short notes. Nothing the agent sends changes the deck.
 
 **The deck** (`src/engine.rs`) is deterministic. It takes elapsed time and
 charge, never wall-clock reads or render frames, so the same inputs give

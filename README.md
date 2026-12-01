@@ -7,10 +7,12 @@
 **An interactive terminal instrument for governing AI agent models and
 reasoning effort.**
 
-A coding agent works on a real task while you keep it charged. Work the
-instrument and it keeps its strongest model and effort. Leave it alone and
-the deck lowers its effort, then moves it to a smaller model. Your
-interaction changes what the agent actually runs on.
+A coding agent works on a real task while you keep its deck charged with
+an instrument: a pump you stroke, a stove you feed, or a clockwork you
+wind. While the charge holds, the agent keeps its strongest model and
+effort. As it runs down, the deck lowers the effort and then moves the
+agent to a smaller model. Your interaction changes what the agent actually
+runs on.
 
 ![The pump in the credential-free demo: charge drains to critical, the operator recovers it once, then lets Opus downgrade to Sonnet and pumps it straight back up.](docs/pump.gif)
 
@@ -52,7 +54,7 @@ look.
   moment and wastes fuel otherwise. A log about every half minute keeps an
   agent charged: longer, more relaxed operation that you plan ahead.
 
-![The stove in the demo: one log catches, two more follow, a fourth is refused, and the fire outpaces the drain.](docs/stove.gif)
+![The stove in the demo: three logs catch, a fourth is refused, and the open damper burns the remaining fuel fast to raise the deck.](docs/stove.gif)
 
 - **Clockwork.** Hold **Space**, or drag across the control with the
   mouse, to wind the key one ratchet turn at a time. A tighter spring takes
@@ -61,6 +63,8 @@ look.
   the gauge; the spring line shows what is stored and how long it runs.
   Winding about once a minute keeps it going; recovering from zero takes
   winding while it runs.
+
+![The clockwork in the demo: two held winds fill the spring with smaller gains each time, and the governor slows the deck's decline.](docs/clockwork.gif)
 
 ## Govern a real agent
 
@@ -72,7 +76,7 @@ becomes the only client allowed to change its model and effort.
 ```sh
 aed run claude                         # opus, sonnet, haiku
 aed run claude --tiers sonnet,haiku --instrument stove
-aed run codex --tiers gpt-6.2-sol,gpt-6-luna
+aed run codex --tiers MODEL,MODEL       # IDs from aed models codex
 aed sessions                           # resumable managed sessions
 aed run claude --resume                # the latest one in this directory
 ```

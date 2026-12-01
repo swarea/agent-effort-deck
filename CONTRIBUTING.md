@@ -57,7 +57,9 @@ Python packages). Regenerate them after a visible change:
 
 ```sh
 scripts/record.py docs/pump.gif 42x26 "until:CRITICAL,wait:1.2,tap:3:0.22,until:CRITICAL,until:Sonnet,wait:0.3,tap:5:0.18,until:Sonnet → Opus,wait:3" -- target/release/aed demo --initial 30 --cycle 20 --grace 3
-scripts/record.py docs/stove.gif 42x26 "wait:1.5,tap:1:0.3,until:+,wait:2.5,tap:2:0.5,wait:0.4,key: ,wait:9" -- target/release/aed demo --instrument stove --initial 35 --cycle 30
+scripts/record.py docs/stove.gif 42x26 "wait:1.5,tap:1:0.3,until:+,wait:2,tap:2:0.5,wait:0.4,key: ,wait:4,key:d,wait:6" -- target/release/aed demo --instrument stove --initial 35 --cycle 30
+HOLD=$(python3 -c "print(','.join(['key: ,wait:0.035'] * 45))")
+scripts/record.py docs/clockwork.gif 42x26 "wait:1.2,$HOLD,wait:5,$HOLD,wait:5" -- target/release/aed demo --instrument clockwork --initial 45 --cycle 30
 ```
 
 `docs/live.gif` is a real Claude Code session on a small sample project,
