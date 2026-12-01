@@ -18,6 +18,10 @@ pub const SPRING_PERCENT: f64 = 120.0;
 const TURN_PERCENT: f64 = 8.0;
 /// The governor releases the spring at this share of the working drain rate.
 const GOVERNOR_SHARE: f64 = 0.9;
+/// An open damper burns the fire this much faster.
+const DAMPER_FACTOR: f64 = 2.0;
+/// The fastest a held key turns the clockwork's key.
+pub const RATCHET: Duration = Duration::from_millis(90);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -55,6 +59,9 @@ pub enum Instrument {
         /// Seconds until each waiting log catches.
         kindling: Vec<f64>,
         burn_seconds: f64,
+        /// An open damper burns the fuel twice as fast and twice as hot.
+        #[serde(default)]
+        damper_open: bool,
         /// Charge released by the last advance, per second.
         output_per_second: f64,
     },
@@ -64,6 +71,9 @@ pub enum Instrument {
         stored_percent: f64,
         release_per_second: f64,
         output_per_second: f64,
+        /// Turns of the key so far, which set its drawn position.
+        #[serde(default)]
+        turns: u64,
     },
 }
 
@@ -94,12 +104,14 @@ impl Instrument {
                 fuel_percent: 0.0,
                 kindling: Vec::new(),
                 burn_seconds: tuning.cycle_seconds * BURN_SHARE_OF_CYCLE,
+                damper_open: false,
                 output_per_second: 0.0,
             },
             Kind::Clockwork => Self::Clockwork {
                 stored_percent: 0.0,
                 release_per_second: 100.0 / tuning.cycle_seconds * GOVERNOR_SHARE,
                 output_per_second: 0.0,
+                turns: 0,
             },
         }
     }
@@ -147,14 +159,55 @@ impl Instrument {
                 kindling.push(IGNITION_SECONDS);
                 Response::Accepted
             }
-            Self::Clockwork { stored_percent, .. } => {
+            Self::Clockwork {
+                stored_percent,
+                turns,
+                ..
+            } => {
                 let slack = 1.0 - *stored_percent / SPRING_PERCENT;
                 if slack < 0.01 {
                     return Response::Full;
                 }
                 *stored_percent = (*stored_percent + TURN_PERCENT * slack).min(SPRING_PERCENT);
+                *turns += 1;
                 Response::Accepted
             }
+        }
+    }
+
+    /// The instrument's second control, if it has one: the stove's damper.
+    pub fn secondary(&self) -> Option<&'static str> {
+        match self {
+            Self::Stove {
+                damper_open: true, ..
+            } => Some("DAMPER OPEN"),
+            Self::Stove { .. } => Some("DAMPER SHUT"),
+            _ => None,
+        }
+    }
+
+    pub fn operate_secondary(&mut self) {
+        if let Self::Stove { damper_open, .. } = self {
+            *damper_open = !*damper_open;
+        }
+    }
+
+    /// A held key keeps working this instrument: the clockwork winds while
+    /// its key is held. Others take one action per press.
+    pub fn winds_while_held(&self) -> bool {
+        matches!(self, Self::Clockwork { .. })
+    }
+
+    /// Charge stored in the instrument and not yet supplied.
+    pub fn stored_percent(&self) -> f64 {
+        match self {
+            Self::Pump { .. } => 0.0,
+            Self::Stove {
+                fuel_percent,
+                kindling,
+                ..
+            } => fuel_percent + kindling.len() as f64 * LOG_PERCENT,
+            Self::Clockwork { stored_percent, .. } => *stored_percent,
         }
     }
 
@@ -164,6 +217,7 @@ impl Instrument {
             stored_percent,
             release_per_second,
             output_per_second,
+            ..
         } = self
         {
             let seconds = elapsed.as_secs_f64();
@@ -181,10 +235,16 @@ impl Instrument {
             fuel_percent,
             kindling,
             burn_seconds,
+            damper_open,
             output_per_second,
         } = self
         else {
             return;
+        };
+        let burn_seconds = if *damper_open {
+            *burn_seconds / DAMPER_FACTOR
+        } else {
+            *burn_seconds
         };
         let total = elapsed.as_secs_f64();
         let mut left = total;
@@ -193,7 +253,7 @@ impl Instrument {
         while left > 0.0 {
             let next = kindling.iter().copied().fold(f64::INFINITY, f64::min);
             let span = next.min(left);
-            let burned = *fuel_percent * (1.0 - (-span / *burn_seconds).exp());
+            let burned = *fuel_percent * (1.0 - (-span / burn_seconds).exp());
             *fuel_percent -= burned;
             released += burned;
             left -= span;
@@ -329,6 +389,25 @@ mod tests {
             assert_eq!(target, steady.0);
             assert!((charge - steady.1).abs() < 0.5, "{charge} vs {}", steady.1);
         }
+    }
+
+    #[test]
+    fn an_open_damper_burns_hotter_and_shorter() {
+        let tuning = Tuning::default();
+        let burn = |open: bool| {
+            let mut deck = deck();
+            let mut stove = Instrument::new(Kind::Stove, tuning);
+            stove.actuate(&mut deck);
+            if open {
+                stove.operate_secondary();
+            }
+            stove.advance(&mut deck, Duration::from_secs(13));
+            (deck.snapshot().charge_percent, stove.stored_percent())
+        };
+        let (shut_charge, shut_left) = burn(false);
+        let (open_charge, open_left) = burn(true);
+        assert!(open_charge > shut_charge && open_left < shut_left);
+        assert!((shut_charge + shut_left - (open_charge + open_left)).abs() < 1e-9);
     }
 
     #[test]

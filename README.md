@@ -46,17 +46,21 @@ look.
   agent charged takes about a stroke every five seconds: short, attentive
   operation.
 - **Stove.** A log holds 35 points, catches after three seconds and burns
-  down, strongest at first. The firebox holds three logs. A log about
-  every half minute keeps an agent charged: longer, more relaxed operation
-  that you plan ahead.
+  down, strongest at first. The firebox holds three logs, and the line
+  under the gauge shows the fuel left in it. **D** opens the damper: the
+  fire burns twice as hot for half as long, which helps out of a critical
+  moment and wastes fuel otherwise. A log about every half minute keeps an
+  agent charged: longer, more relaxed operation that you plan ahead.
 
 ![The stove in the demo: one log catches, two more follow, a fourth is refused, and the fire outpaces the drain.](docs/stove.gif)
 
-- **Clockwork.** Each turn of the key winds the spring, and a tighter
-  spring takes less per turn. A governor lets it out at a steady 90% of
-  the working drain rate, so a wound clockwork slows the decline rather
-  than refilling the gauge. A burst of winding about once a minute keeps
-  it running; recovering from zero takes winding while it runs.
+- **Clockwork.** Hold **Space**, or drag across the control with the
+  mouse, to wind the key one ratchet turn at a time. A tighter spring takes
+  less per turn. A governor lets it out at a steady 90% of the working
+  drain rate, so a wound clockwork slows the decline rather than refilling
+  the gauge; the spring line shows what is stored and how long it runs.
+  Winding about once a minute keeps it going; recovering from zero takes
+  winding while it runs.
 
 ## Govern a real agent
 

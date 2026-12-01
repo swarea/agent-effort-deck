@@ -562,6 +562,16 @@ impl Live {
     /// changed or a critical period began since it was last told.
     fn transition_note(&mut self, deck: &Deck) -> Option<String> {
         let state = deck.snapshot();
+        if let Some(open) = &mut self.ui.resource_request
+            && open.met_at.is_some()
+            && !open.told
+        {
+            open.told = true;
+            return Some(format!(
+                "AED: the operator recovered the deck after your resource request; it now targets {} / {}.",
+                state.target.model, state.target.effort
+            ));
+        }
         if state.target.model != self.told_model {
             let note = format!(
                 "AED: the operator's deck moved from {} to {} / {}. Your next model call runs on it. aed_status has details.",

@@ -36,10 +36,15 @@ points promote one tier.
 over time. The pump adds its stroke at once. The stove queues a log, which
 catches after three seconds and then releases its fuel exponentially with a
 time constant of 25/90 of the cycle; the firebox refuses a fourth log.
-Burning is computed exactly, so tick size does not change the result. The
-clockwork stores up to 120 points in a spring; a turn adds 8 points times
-the spring's remaining slack, and a governor releases it at 90% of the
-working drain rate until it runs down.
+Burning is computed exactly, so tick size does not change the result. An open
+damper halves the stove's time constant, so the same fuel burns twice as
+hot for half as long. The clockwork stores up to 120 points in a spring; a
+turn adds 8 points times the spring's remaining slack, at most one turn per
+90 ms, so a held key or a mouse drag across the control winds it steadily.
+A governor releases the spring at 90% of the working drain rate until it
+runs down. The deck and the instrument advance together in steps of at
+most 50 ms, so a stalled terminal gives the same transitions as a steady
+one.
 
 While the deck is critical or exhausted, supplied charge accumulates and
 ends the state only once it reaches 5%. A slow source running below the
@@ -97,8 +102,9 @@ MCP servers. It is the only client on that control channel.
   still lists one. AED sets ultracode off with every effort change.
 - **Agent awareness.** An in-process MCP server offers `aed_status` and
   `aed_request_resources`, pre-approved. After a tool call, a `PostToolUse`
-  hook adds one short note to the agent's context when its tier changed or
-  a critical period began since it was last told. Ticks add nothing.
+  hook adds one short note to the agent's context when its tier changed, a
+  critical period began, or the operator recovered the deck after its
+  resource request, each since it was last told. Ticks add nothing.
 - **Approvals.** Other tools ask through `can_use_tool`; AED shows the
   request and answers allow-once or decline.
 - **Observation.** Each response carries the model that served it. AED

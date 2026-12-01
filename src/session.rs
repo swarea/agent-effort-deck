@@ -176,6 +176,8 @@ pub struct OpenRequest {
     pub rank: usize,
     pub repeats: u64,
     pub met_at: Option<Instant>,
+    /// The agent has been told the request was met.
+    pub told: bool,
 }
 
 /// How long a met request stays on the instrument.
@@ -387,6 +389,7 @@ impl Session {
                                 rank: deck.rank(),
                                 repeats: 0,
                                 met_at: None,
+                                told: false,
                             });
                             "Delivered to the operator. Charge and capability are unchanged. aed_status shows when a recovery meets it.".into()
                         }

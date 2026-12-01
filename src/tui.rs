@@ -313,6 +313,8 @@ struct View {
     last_key: Option<Instant>,
     exact_keys: bool,
     full_at: Option<Instant>,
+    /// The column where a drag across the clockwork's control last turned it.
+    crank: Option<u16>,
     model_change: Option<(Instant, String)>,
     strokes: u64,
 }
@@ -339,7 +341,15 @@ struct Frame {
 #[derive(Default)]
 struct Controls {
     pump: Option<(usize, usize, usize)>,
+    /// The instrument's second control, such as the stove's damper.
+    secondary: Option<(usize, usize, usize)>,
     approval: Option<(Value, bool)>,
+}
+
+fn hit(region: Option<(usize, usize, usize)>, row: u16, column: u16) -> bool {
+    region.is_some_and(|(at, left, right)| {
+        row as usize == at && (left..right).contains(&(column as usize))
+    })
 }
 
 impl Frame {
@@ -386,8 +396,11 @@ fn spring(instrument: &Instrument) -> Option<Line> {
     let mut line = Line::new(Tone::Quiet, "SPRING  [");
     line.add(Tone::Accent, "■".repeat(wound));
     line.add(Tone::Quiet, format!("{}]", "·".repeat(cells - wound)));
-    if *stored_percent > 0.0 && *output_per_second > 0.005 {
-        line.add(Tone::Accent, format!("  +{output_per_second:.1}%/s"));
+    if *stored_percent > 0.05 && *output_per_second > 0.005 {
+        // Stored supply and the time it lasts at the governor's rate.
+        let seconds = stored_percent / output_per_second;
+        line.add(Tone::Accent, format!("  {stored_percent:.0}"));
+        line.add(Tone::Quiet, format!(" · runs {seconds:.0}s"));
     }
     Some(line)
 }
@@ -418,6 +431,10 @@ fn firebox(instrument: &Instrument) -> Option<Line> {
     let mut line = Line::new(Tone::Quiet, "FIREBOX [");
     line.add(Tone::Accent, cells);
     line.add(Tone::Quiet, "]");
+    let stored = instrument.stored_percent();
+    if stored > 0.05 {
+        line.add(Tone::Accent, format!("  {stored:.0}"));
+    }
     if *output_per_second > 0.005 {
         line.add(Tone::Accent, format!("  +{output_per_second:.1}%/s"));
     }
@@ -581,13 +598,28 @@ fn instrument(
     let control = match (gauge.instrument.kind(), animate) {
         (Kind::Pump, true) => format!(" [ SPACE ↓ ]   {action} "),
         (Kind::Pump, false) => format!(" [ SPACE ↑ ]   {action} "),
-        (Kind::Stove, true) => format!(" [ SPACE ▼ ]   {action} "),
-        (Kind::Stove, false) => format!(" [ SPACE ]   {action} "),
-        (Kind::Clockwork, true) => format!(" [ SPACE ⟲ ]   {action} "),
-        (Kind::Clockwork, false) => format!(" [ SPACE ⟳ ]   {action} "),
+        (Kind::Stove, true) => format!(" [ SPACE ▼ ] {action} "),
+        (Kind::Stove, false) => format!(" [ SPACE ] {action} "),
+        (Kind::Clockwork, _) => {
+            // The key turns a quarter with each turn of winding.
+            let turns = match gauge.instrument {
+                Instrument::Clockwork { turns, .. } => *turns,
+                _ => 0,
+            };
+            let key = ["◴", "◷", "◶", "◵"][(turns % 4) as usize];
+            format!(" [ SPACE {key} ]   {action} ")
+        }
     };
-    frame.controls.pump = Some((frame.lines.len(), 0, control.width().min(width)));
-    frame.lines.push(Line::new(Tone::Charge, control));
+    let row = frame.lines.len();
+    let start = control.width().min(width);
+    frame.controls.pump = Some((row, 0, start));
+    let mut line = Line::new(Tone::Charge, control);
+    if let Some(label) = gauge.instrument.secondary().filter(|_| width >= 36) {
+        let damper = format!("[ D ] {label}");
+        frame.controls.secondary = Some((row, start, (start + damper.width()).min(width)));
+        line.add(Tone::Accent, damper);
+    }
+    frame.lines.push(line);
     frame
 }
 
@@ -885,6 +917,10 @@ fn layout(
             frame.controls.pump = instrument
                 .controls
                 .pump
+                .map(|(row, left, right)| (row + 2, left, right));
+            frame.controls.secondary = instrument
+                .controls
+                .secondary
                 .map(|(row, left, right)| (row + 2, left, right));
             if side_by_side {
                 let mut right = Frame::new();
@@ -1204,12 +1240,29 @@ fn dispatch(
     controls: &Controls,
 ) -> Result<Option<i32>> {
     if let Event::Mouse(mouse) = input {
-        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
-            && controls.pump.is_some_and(|(row, left, right)| {
-                mouse.row as usize == row && (left..right).contains(&(mouse.column as usize))
-            })
-        {
-            stroke(deck, instrument, view);
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left)
+                if hit(controls.pump, mouse.row, mouse.column) =>
+            {
+                stroke(deck, instrument, view);
+                // Dragging across the clockwork's control turns its key.
+                view.crank = instrument.winds_while_held().then_some(mouse.column);
+            }
+            MouseEventKind::Down(MouseButton::Left)
+                if hit(controls.secondary, mouse.row, mouse.column) =>
+            {
+                instrument.operate_secondary();
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(from) = view.crank
+                    && mouse.column.abs_diff(from) >= 2
+                {
+                    view.crank = Some(mouse.column);
+                    key_stroke(deck, instrument, view);
+                }
+            }
+            MouseEventKind::Up(_) => view.crank = None,
+            _ => {}
         }
         return Ok(None);
     }
@@ -1239,7 +1292,10 @@ fn dispatch(
     };
     // Held keys repeat while typing and scrolling; nothing else acts twice.
     let editing = view.composing && matches!(key.code, KeyCode::Char(_) | KeyCode::Backspace);
-    if repeat && !(editing || matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)) {
+    let winding = !view.composing
+        && instrument.winds_while_held()
+        && matches!(key.code, KeyCode::Char(' ') | KeyCode::F(2));
+    if repeat && !(editing || winding || matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)) {
         return Ok(None);
     }
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
@@ -1268,6 +1324,7 @@ fn dispatch(
             KeyCode::PageUp => view.approval_scroll = view.approval_scroll.saturating_sub(1),
             KeyCode::PageDown => view.approval_scroll = view.approval_scroll.saturating_add(1),
             KeyCode::Char(' ') => key_stroke(deck, instrument, view),
+            KeyCode::Char('d') | KeyCode::Char('D') => instrument.operate_secondary(),
             _ => {}
         }
         return Ok(None);
@@ -1304,6 +1361,7 @@ fn dispatch(
     }
     match key.code {
         KeyCode::Char(' ') => key_stroke(deck, instrument, view),
+        KeyCode::Char('d') | KeyCode::Char('D') => instrument.operate_secondary(),
         KeyCode::Char('q') => return Ok(Some(0)),
         KeyCode::Esc if agent.is_none() => return Ok(Some(0)),
         KeyCode::Esc => agent.as_deref_mut().expect("live session").interrupt()?,
@@ -1329,6 +1387,17 @@ fn is_repeat(last: Option<Instant>, now: Instant) -> bool {
 
 fn key_stroke(deck: &mut Deck, instrument: &mut Instrument, view: &mut View) {
     let now = Instant::now();
+    if instrument.winds_while_held() {
+        // A held key winds the clockwork one ratchet turn at a time.
+        if view
+            .last_key
+            .is_none_or(|last| now.saturating_duration_since(last) >= crate::instrument::RATCHET)
+        {
+            view.last_key = Some(now);
+            stroke(deck, instrument, view);
+        }
+        return;
+    }
     // Without the kitty protocol, a press soon after the previous one is autorepeat.
     let repeat = !view.exact_keys && is_repeat(view.last_key, now);
     view.last_key = Some(now);

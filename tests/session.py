@@ -398,6 +398,20 @@ class SessionTests(unittest.TestCase):
         terminal.finish(0)
         self.assertEqual(self.read_events()[-1]["state"]["strokes"], 2)
 
+    def test_clockwork_winds_while_held(self):
+        terminal = self.open("demo", "--instrument", "clockwork", "--initial", "50",
+                             "--cycle", "3600", "--events", str(self.event_path))
+        terminal.expect("WIND")
+        for _ in range(25):  # A held key repeating at about 25 Hz for a second.
+            terminal.send(b" ")
+            time.sleep(0.04)
+        terminal.expect("runs")
+        terminal.send(b"q")
+        terminal.finish(0)
+        turns = self.read_events()[-1]["state"]["strokes"]
+        # One ratchet turn per 90 ms at most, and the hold keeps winding.
+        self.assertTrue(3 <= turns <= 12, turns)
+
     def test_stove_burns_logs_over_time(self):
         terminal = self.open("demo", "--instrument", "stove", "--initial", "50",
                              "--events", str(self.event_path))
@@ -411,6 +425,8 @@ class SessionTests(unittest.TestCase):
         time.sleep(0.15)
         terminal.send(b" ")
         terminal.expect("FIREBOX FULL")
+        terminal.send(b"d")
+        terminal.expect("DAMPER OPEN")
         deadline = time.monotonic() + 8
         while self.read_events()[-1]["charge_percent"] < 52:
             self.assertLess(time.monotonic(), deadline, "the stove never released charge")
