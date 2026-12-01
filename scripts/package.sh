@@ -47,6 +47,9 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 mkdir "$stage/$name"
 cp "target/$target/release/$exe" README.md LICENSE CHANGELOG.md "$stage/$name/"
+# The README links to these documents and recordings.
+mkdir "$stage/$name/docs"
+cp docs/*.md docs/*.gif "$stage/$name/docs/"
 python3 scripts/third-party-licenses.py "$target" > "$stage/$name/THIRD-PARTY-LICENSES.txt"
 
 mkdir -p "$out"
@@ -71,15 +74,29 @@ case $archive in
   *) tar -C "$check" -xzf "$out/$archive" ;;
 esac
 listed=$(cd "$check/$name" && ls | sort | tr '\n' ' ')
-expected="CHANGELOG.md LICENSE README.md THIRD-PARTY-LICENSES.txt $exe "
+expected=$(printf '%s\n' CHANGELOG.md LICENSE README.md THIRD-PARTY-LICENSES.txt docs "$exe" | sort | tr '\n' ' ')
 [ "$listed" = "$expected" ] || { echo "package: unexpected contents: $listed" >&2; exit 1; }
+# Every relative link in the packaged documents must resolve inside it.
+python3 - "$check/$name" <<'PY'
+import re, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+broken = []
+for doc in [root / "README.md", root / "CHANGELOG.md", *root.glob("docs/*.md")]:
+    for target in re.findall(r"\]\(([^)\s]+)\)", doc.read_text()):
+        path = target.split("#")[0]
+        if path and "://" not in path and not (doc.parent / path).exists():
+            broken.append(f"{doc.relative_to(root)} -> {target}")
+if broken:
+    sys.exit("package: broken links: " + ", ".join(broken))
+PY
 if [ "$target" = "$(rustc -vV | sed -n 's/^host: //p')" ] || [ "$target" = x86_64-unknown-linux-musl ]; then
   bin=$check/$name/$exe
   (cd "$check" && env -i HOME="$check" PATH=/usr/bin:/bin "$bin" --version) | grep -qx "aed $version"
   (cd "$check" && env -i HOME="$check" PATH=/usr/bin:/bin "$bin" --help) | grep -q "aed demo"
   (cd "$check" && env -i HOME="$check" PATH=/usr/bin:/bin "$bin" demo --json) |
     python3 -c 'import json,sys; assert json.load(sys.stdin)["mode"] == "simulation"'
-  echo "verified $archive: contents, checksum, --version, --help and demo --json outside the checkout"
+  echo "verified $archive: contents, links, checksum, --version, --help and demo --json outside the checkout"
 else
   echo "packaged $archive; cross-built, so its executable was not run here"
 fi
