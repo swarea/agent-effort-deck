@@ -391,6 +391,8 @@ struct Gauge<'a> {
     instrument: &'a Instrument,
     /// The deck's drain rate as a share of the working rate.
     drain: f64,
+    /// Motion is allowed; with reduced motion, effects show their end state.
+    motion: bool,
 }
 
 impl Gauge<'_> {
@@ -553,21 +555,27 @@ fn instrument(
             labels[row] = Some(label);
         }
         let fill = state.charge_percent * rows as f64 / 100.0;
+        // Out of charge, the gauge's frame takes the warning colour.
+        let edge = if state.condition == Condition::Available {
+            Tone::Quiet
+        } else {
+            Tone::Warning
+        };
         frame.lines.push(Line::new(
-            Tone::Quiet,
+            edge,
             format!("  ┌{}┐   EFFORT", "─".repeat(gauge_width)),
         ));
         for (row, label) in labels.into_iter().enumerate() {
             let units = ((fill - (rows - row - 1) as f64) * 8.0)
                 .round()
                 .clamp(0.0, 8.0) as usize;
-            let mut line = Line::new(Tone::Quiet, "  │");
+            let mut line = Line::new(edge, "  │");
             let bar = ["░", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"][units];
             line.add(
                 if units == 0 { Tone::Quiet } else { tone },
                 bar.repeat(gauge_width),
             );
-            line.add(Tone::Quiet, "│");
+            line.add(edge, "│");
             if let Some(label) = label {
                 let selected = label == &state.target.effort;
                 line.add(
@@ -581,10 +589,9 @@ fn instrument(
             }
             frame.lines.push(line);
         }
-        frame.lines.push(Line::new(
-            Tone::Quiet,
-            format!("  └{}┘", "─".repeat(gauge_width)),
-        ));
+        frame
+            .lines
+            .push(Line::new(edge, format!("  └{}┘", "─".repeat(gauge_width))));
     } else {
         let cells = width.clamp(1, 48);
         let fill = (state.charge_percent * cells as f64 / 100.0).round() as usize;
@@ -599,8 +606,11 @@ fn instrument(
             } else {
                 "EXHAUSTION"
             };
+            // The countdown pulses once a second, tied to the time left, so it
+            // needs no state of its own; reduced motion keeps it steady.
+            let pulse = gauge.motion && seconds_left.fract() < 0.5;
             frame.lines.push(Line::new(
-                Tone::Warning,
+                if pulse { Tone::Bright } else { Tone::Warning },
                 if width >= 30 {
                     format!("CRITICAL   {warning} IN {seconds_left:.1}s")
                 } else {
@@ -1244,6 +1254,7 @@ pub fn run(
         let gauge = Gauge {
             instrument: &instrument,
             drain,
+            motion: !options.reduced_motion,
         };
         if let Some(recording) = &mut recording {
             recording.write(&deck, &gauge, agent.as_deref(), &view, false)?;
@@ -1278,6 +1289,7 @@ pub fn run(
         let gauge = Gauge {
             instrument: &instrument,
             drain: 1.0,
+            motion: false,
         };
         recording.write(&deck, &gauge, agent.as_deref(), &view, true)?;
     }
