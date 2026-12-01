@@ -20,7 +20,8 @@ The first version, not yet released.
 - Sessions continue with their exact deck and the instrument's stored
   fuel or spring: `aed run claude --resume`, `aed run codex --resume`,
   `aed sessions`. If the host has dropped a recorded model, `--tiers`
-  chooses new ones without refilling the deck.
+  chooses new ones without refilling the deck. `aed watch` follows a
+  session read-only from another pane, or as JSON lines.
 - The agent can read the deck and ask the operator for resources. A
   request never adds charge. Claude Code tells the agent when its tier
   changes or a critical period begins.

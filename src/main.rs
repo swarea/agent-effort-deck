@@ -5,6 +5,7 @@ mod instrument;
 mod session;
 mod store;
 mod tui;
+mod watch;
 
 use anyhow::{Context, Result, bail, ensure};
 use engine::{Deck, Tuning};
@@ -25,6 +26,8 @@ Usage
   aed run claude [OPTIONS]         Open a managed Claude Code session
   aed run codex [OPTIONS]          Open a managed Codex thread
   aed sessions [--json]            List resumable managed sessions
+  aed watch [SESSION] [--json]     Follow a managed session read-only, from
+                                   another pane or a script
 
 Options
   --instrument pump|stove|clockwork
@@ -233,6 +236,13 @@ fn run() -> Result<i32> {
                 println!("{model}  {}", efforts.join("  "));
             }
             return Ok(0);
+        }
+        Some("watch") => {
+            let rest = &args[1..];
+            let json_lines = rest.iter().any(|arg| arg == "--json");
+            let ids: Vec<_> = rest.iter().filter(|arg| *arg != "--json").collect();
+            ensure!(ids.len() <= 1, "usage: aed watch [SESSION] [--json]");
+            return watch::run(ids.first().map(|id| id.as_str()), json_lines);
         }
         Some("sessions") => {
             let machine = matches!(&args[1..], [arg] if arg == "--json");

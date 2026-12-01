@@ -1190,17 +1190,22 @@ impl Keeper {
         now: bool,
     ) {
         let state = agent.state(deck);
-        let Some(native_id) = state.native_id else {
+        let Some(native_id) = state.native_id.clone() else {
             return;
         };
         if self.lock.is_none() {
             self.lock = store::Lock::acquire(state.host, &native_id).ok();
         }
+        let live = serde_json::json!({
+            "host": &state,
+            "resource_request": agent.ui().request_status(),
+        });
         let record = store::Record {
             version: 1,
+            live: Some(live),
             host: state.host.into(),
             native_id,
-            host_version: state.host_version,
+            host_version: state.host_version.clone(),
             cwd: self.cwd.clone(),
             instrument: instrument.name().to_ascii_lowercase(),
             instrument_state: Some(instrument.clone()),

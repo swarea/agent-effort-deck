@@ -538,6 +538,17 @@ class SessionTests(unittest.TestCase):
         terminal = self.open("run", "claude", "--resume", "--events", str(resume_events),
                              env={**self.env, "AED_TEST_SESSION": session_id})
         terminal.expect("LIVE · CLAUDE CODE")
+        # A watcher sees the open session and its deck, read-only.
+        watcher = subprocess.Popen([BIN, "watch", session_id, "--json"], stdout=subprocess.PIPE,
+                                   env={**os.environ, **self.env}, text=True)
+        try:
+            seen = json.loads(watcher.stdout.readline())
+        finally:
+            watcher.kill()
+            watcher.wait()
+        self.assertEqual(seen["native_id"], session_id)
+        self.assertEqual(seen["open_in_process"], terminal.pid)
+        self.assertEqual(seen["target"], {"model": "m-big", "effort": "low"})
         # A second AED may not drive the same session.
         second = subprocess.run([BIN, "run", "claude", "--resume", session_id],
                                 env={**os.environ, **self.env}, capture_output=True, text=True)

@@ -79,6 +79,7 @@ aed run claude --tiers sonnet,haiku --instrument stove
 aed run codex --tiers MODEL,MODEL       # IDs from aed models codex
 aed sessions                           # resumable managed sessions
 aed run claude --resume                # the latest one in this directory
+aed watch                              # follow it read-only from another pane
 ```
 
 Press **Enter** to write a prompt and **Enter** to send it. **Tab** shows

@@ -34,6 +34,9 @@ pub struct Record {
     pub idle_drain_percent: f64,
     pub deck: Saved,
     pub updated_unix: u64,
+    /// The host's state when the record was written, for `aed watch`.
+    #[serde(default)]
+    pub live: Option<serde_json::Value>,
 }
 
 pub fn dir() -> Result<PathBuf> {
@@ -168,6 +171,15 @@ impl Drop for Lock {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
     }
+}
+
+/// The process holding a session open, if one is running.
+pub fn holder(host: &str, native_id: &str) -> Option<u32> {
+    let path = dir()
+        .ok()?
+        .join(file_name(host, native_id).ok()?.replace(".json", ".lock"));
+    let pid = fs::read_to_string(path).ok()?.trim().parse().ok()?;
+    running(pid).then_some(pid)
 }
 
 fn running(pid: u32) -> bool {

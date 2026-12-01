@@ -158,6 +158,13 @@ An open session holds a lock file beside its record, so a second AED
 refuses to open it. A lock left by a process that no longer runs is
 replaced.
 
+`aed watch [ID]` follows a session from another pane or a script: the deck
+target, the host's confirmed settings and served model, the instrument's
+stored supply, an open request, and whether an AED process holds the
+session. `--json` writes one line per change. It reads only the record and
+the lock, which the governing AED rewrites as they change (at most every
+two seconds), so it can neither change the deck nor reach the agent.
+
 ## The boundary
 
 AED governs the session it starts, through the host's supported
