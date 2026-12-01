@@ -1,17 +1,20 @@
 //! A managed Claude Code session over the CLI's stream-json control protocol.
 //!
 //! AED owns a `claude -p` process with the operator's existing sign-in. It
-//! applies the target with `set_model` and `apply_flag_settings`, which the
-//! host uses from the next internal model call, and confirms the result with
-//! `get_settings`. A `PreModelSwitch` hook refuses model switches that AED did
-//! not issue. Each response reports the model that served it.
+//! applies model and effort together in one `apply_flag_settings` request,
+//! which the host uses from the next internal model call, and confirms the
+//! result with `get_settings`. A `PreModelSwitch` hook refuses model switches
+//! that AED did not issue. Each response reports the model that served it.
+//! The native session is saved, so AED can resume it later.
 
 use crate::{
     engine::{Capability, Condition, Deck, Tier, Tuning},
     session::{
-        Agent, Approval, Boundary, HostState, INSTRUCTIONS, Pipe, REQUEST_DESCRIPTION, RPC_TIMEOUT,
-        STATUS_DESCRIPTION, Session, empty_schema, request_schema,
+        Activity, Agent, Approval, Boundary, HostState, INSTRUCTIONS, Pipe, REQUEST_DESCRIPTION,
+        RPC_TIMEOUT, STATUS_DESCRIPTION, Session, SwitchCost, Usage, add_usage, empty_schema,
+        request_schema,
     },
+    store::Record,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -75,10 +78,26 @@ pub struct Live {
     refused: Option<Capability>,
     blocked_switches: u64,
     interrupt_id: Option<String>,
+    session_id: String,
+    last_switch: Option<SwitchCost>,
+    last_message: Option<String>,
+    /// Distinct responses since the host last confirmed its settings.
+    calls_since_confirm: u32,
+    observed_mismatch: bool,
+    /// The host has saved at least one turn of this session.
+    resumable: bool,
     ui: Session,
 }
 
-fn command() -> Command {
+/// Starts a new native session with this ID, or resumes one.
+pub enum Launch {
+    New(String),
+    Resume(String),
+    /// Reads the catalog and leaves no saved session.
+    Catalog,
+}
+
+fn command(launch: &Launch) -> Command {
     let mut command = Command::new("claude");
     let mcp = json!({"mcpServers":{"aed":{"type":"sdk","name":"aed"}}});
     command.args([
@@ -88,7 +107,6 @@ fn command() -> Command {
         "--output-format",
         "stream-json",
         "--verbose",
-        "--no-session-persistence",
         "--permission-prompt-tool",
         "stdio",
         "--disallowedTools",
@@ -100,13 +118,23 @@ fn command() -> Command {
         "--append-system-prompt",
         INSTRUCTIONS,
     ]);
+    match launch {
+        Launch::New(id) => command.args(["--session-id", id]),
+        Launch::Resume(id) => command.args(["--resume", id]),
+        Launch::Catalog => command.arg("--no-session-persistence"),
+    };
     command
 }
 
 impl Live {
-    fn connect() -> Result<(Self, Value)> {
+    fn connect(launch: Launch) -> Result<(Self, Value)> {
+        let resumed = matches!(launch, Launch::Resume(_));
+        let session_id = match &launch {
+            Launch::New(id) | Launch::Resume(id) => id.clone(),
+            Launch::Catalog => String::new(),
+        };
         let mut live = Self {
-            pipe: Pipe::spawn("Claude Code", command())?,
+            pipe: Pipe::spawn("Claude Code", command(&launch))?,
             next_id: 0,
             running: false,
             queued: None,
@@ -121,6 +149,12 @@ impl Live {
             refused: None,
             blocked_switches: 0,
             interrupt_id: None,
+            session_id,
+            last_switch: None,
+            last_message: None,
+            calls_since_confirm: 0,
+            observed_mismatch: false,
+            resumable: resumed,
             ui: Session::default(),
         };
         let id = live.control(json!({
@@ -136,11 +170,35 @@ impl Live {
         Ok((live, reply))
     }
 
-    pub fn start(names: &[String], tuning: Tuning) -> Result<(Self, Deck)> {
-        let (mut live, reply) = Self::connect()?;
+    /// Starts a new managed session, or resumes a recorded one with its deck.
+    pub fn start(
+        names: &[String],
+        tuning: Tuning,
+        resume: Option<&Record>,
+    ) -> Result<(Self, Deck)> {
+        let launch = match resume {
+            Some(record) => Launch::Resume(record.session_id.clone()),
+            None => Launch::New(crate::store::new_session_id()?),
+        };
+        let (mut live, reply) = Self::connect(launch)?;
         let models: Vec<Model> = serde_json::from_value(reply["models"].clone())
             .context("Claude Code returned an unreadable model catalog")?;
-        let deck = Deck::new(select_tiers(&models, names)?, tuning)?;
+        let deck = match resume {
+            Some(record) => {
+                for tier in &record.tiers {
+                    let offered = models.iter().find(|model| model.id() == tier.model);
+                    ensure!(
+                        offered
+                            .is_some_and(|model| model.supported_effort_levels.as_ref()
+                                == Some(&tier.efforts)),
+                        "Claude Code no longer offers {} with the recorded effort levels",
+                        tier.model
+                    );
+                }
+                Deck::restore(record.tiers.clone(), record.tuning, record.deck)?
+            }
+            None => Deck::new(select_tiers(&models, names)?, tuning)?,
+        };
         let target = deck.target();
         live.begin_config(target.clone())?;
         let deadline = Instant::now() + RPC_TIMEOUT;
@@ -193,13 +251,15 @@ impl Live {
     fn begin_config(&mut self, target: Capability) -> Result<()> {
         let mut steps = VecDeque::new();
         let verify = target == self.configured;
-        if target.model != self.configured.model {
-            steps.push_back(json!({"subtype":"set_model","model":target.model}));
-        }
-        if target != self.configured {
-            // A model switch can restore that model's default effort.
-            steps.push_back(json!({"subtype":"apply_flag_settings",
-                "settings":{"effortLevel":target.effort,"ultracode":false}}));
+        if !verify {
+            // One request carries model and effort, so no model call can start
+            // between them. The host ignores some invalid values without an
+            // error, so get_settings decides what was applied.
+            let mut settings = json!({"effortLevel":target.effort,"ultracode":false});
+            if target.model != self.configured.model {
+                settings["model"] = json!(target.model);
+            }
+            steps.push_back(json!({"subtype":"apply_flag_settings","settings":settings}));
         }
         steps.push_back(json!({"subtype":"get_settings"}));
         let first = steps.pop_front().expect("settings read");
@@ -269,6 +329,7 @@ impl Live {
             );
         }
         self.configured = applied;
+        self.calls_since_confirm = 0;
         if !config.verify && !config.failed && self.configured != config.target {
             self.ui.rejected = true;
             self.ui.notice = "Claude Code reported different settings.".into();
@@ -283,6 +344,7 @@ impl Live {
             "parent_tool_use_id":null,"session_id":""}),
         )?;
         self.running = true;
+        self.resumable = true;
         self.turn_settings = Some(self.configured.clone());
         self.interrupt_id = None;
         self.ui.begin_turn();
@@ -329,10 +391,36 @@ impl Live {
             }
             Some("assistant") if message["parent_tool_use_id"].is_null() => {
                 let reply = &message["message"];
+                let id = reply["id"].as_str().map(str::to_owned);
+                // A response arrives as several messages that share its ID.
+                let new_call = id.is_some() && id != self.last_message;
                 if let Some(model) = reply["model"]
                     .as_str()
                     .filter(|model| *model != "<synthetic>")
                 {
+                    if new_call {
+                        self.last_message = id;
+                        self.calls_since_confirm += 1;
+                        let usage = &reply["usage"];
+                        let call = Usage {
+                            input: usage["input_tokens"].as_u64().unwrap_or(0),
+                            cache_read: usage["cache_read_input_tokens"].as_u64().unwrap_or(0),
+                            cache_write: usage["cache_creation_input_tokens"].as_u64().unwrap_or(0),
+                            output: usage["output_tokens"].as_u64().unwrap_or(0),
+                        };
+                        self.ui.last_call = Some(call);
+                        add_usage(&mut self.ui.turn_usage, call);
+                    }
+                    // The first response after a confirmation may have started before it.
+                    let settled = self.config.is_none() && self.calls_since_confirm >= 2;
+                    let mismatch = model != self.configured.model;
+                    if mismatch && settled && !self.observed_mismatch {
+                        self.ui.notice = format!(
+                            "Claude Code served {model} while configured for {}.",
+                            self.configured.model
+                        );
+                    }
+                    self.observed_mismatch = mismatch && (settled || self.observed_mismatch);
                     self.observed = Some(model.to_owned());
                 }
                 for block in reply["content"].as_array().into_iter().flatten() {
@@ -370,18 +458,6 @@ impl Live {
                         "Turn complete.".into()
                     };
                 }
-                let usage = &message["usage"];
-                self.ui.usage_total = Some(
-                    [
-                        "input_tokens",
-                        "cache_creation_input_tokens",
-                        "cache_read_input_tokens",
-                        "output_tokens",
-                    ]
-                    .iter()
-                    .filter_map(|field| usage[field].as_u64())
-                    .sum(),
-                );
                 self.verify()
             }
             _ => Ok(()),
@@ -400,7 +476,15 @@ impl Live {
                         .config
                         .as_ref()
                         .is_some_and(|config| !config.verify && config.target.model == to_model);
-                if !expected {
+                if expected {
+                    self.last_switch = Some(SwitchCost {
+                        from_model: input["from_model"].as_str().unwrap_or_default().into(),
+                        to_model: to_model.into(),
+                        context_tokens: input["context_tokens"].as_u64(),
+                        prompt_cache_warm: input["prompt_cache_warm"].as_bool(),
+                        estimated_cache_write_usd: input["estimated_cache_write_usd"].as_f64(),
+                    });
+                } else {
                     self.blocked_switches += 1;
                     self.ui.notice = format!(
                         "Blocked a {} model switch to {to_model}.",
@@ -478,7 +562,7 @@ impl Live {
                     Some(deck) => {
                         let status = crate::session::status(deck, &self.state(deck), NOTE);
                         self.ui
-                            .tool_call(tool, &message["params"]["arguments"], status)
+                            .tool_call(tool, &message["params"]["arguments"], deck, status)
                     }
                     None => (false, "AED is starting.".into()),
                 };
@@ -510,6 +594,14 @@ impl Agent for Live {
         !self.running && self.queued.is_none()
     }
 
+    fn activity(&self) -> Activity {
+        if self.running && self.ui.approvals.is_empty() {
+            Activity::Working
+        } else {
+            Activity::Waiting
+        }
+    }
+
     fn state(&self, deck: &Deck) -> HostState {
         let phase = if self.running && !self.ui.approvals.is_empty() {
             "approval"
@@ -531,6 +623,10 @@ impl Agent for Live {
             transition_rejected: self.ui.rejected,
             pending: self.config.is_some() || self.configured != deck.target(),
             blocked_switches: self.blocked_switches,
+            activity: self.activity(),
+            observed_mismatch: self.observed_mismatch,
+            last_switch: self.last_switch.clone(),
+            session_id: self.resumable.then(|| self.session_id.clone()),
         }
     }
 
@@ -543,7 +639,8 @@ impl Agent for Live {
             self.ui
                 .reject(prompt, "The deck governs model and effort in this session.");
         } else if deck.snapshot().condition == Condition::Exhausted {
-            self.ui.reject(prompt, "Pump to enable a new turn.");
+            self.ui
+                .reject(prompt, "Recharge the deck to enable a new turn.");
         } else {
             self.refused = None;
             self.queued = Some(prompt);
@@ -589,7 +686,7 @@ impl Agent for Live {
             if exhausted {
                 self.ui.reject(
                     prompt,
-                    "Exhausted while configuring. Pump before resubmitting.",
+                    "Exhausted while configuring. Recharge before resubmitting.",
                 );
             } else if self.configured == target {
                 self.send_turn(prompt)?;
@@ -634,7 +731,7 @@ fn control_result(response: &Value) -> Result<Value> {
 }
 
 pub fn models() -> Result<Vec<Model>> {
-    let (_, reply) = Live::connect()?;
+    let (_, reply) = Live::connect(Launch::Catalog)?;
     serde_json::from_value(reply["models"].clone())
         .context("Claude Code returned an unreadable model catalog")
 }

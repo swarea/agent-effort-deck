@@ -154,6 +154,46 @@ pub struct ResourceRequest {
     pub urgent: bool,
 }
 
+/// A request the operator has seen, until a recovery meets it.
+pub struct OpenRequest {
+    pub request: ResourceRequest,
+    pub at: Instant,
+    /// The deck's capability rank when the agent asked.
+    pub rank: usize,
+    pub repeats: u64,
+    pub met_at: Option<Instant>,
+}
+
+/// How long a met request stays on the instrument.
+const MET_DISPLAY: Duration = Duration::from_secs(6);
+
+/// Whether the agent is working or waiting on the operator.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Activity {
+    Working,
+    Waiting,
+}
+
+/// Token counts the host reported, kept separate for cache analysis.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize)]
+pub struct Usage {
+    pub input: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub output: u64,
+}
+
+/// What the host reported about the cost of a model switch before making it.
+#[derive(Clone, PartialEq, Debug, Serialize)]
+pub struct SwitchCost {
+    pub from_model: String,
+    pub to_model: String,
+    pub context_tokens: Option<u64>,
+    pub prompt_cache_warm: Option<bool>,
+    pub estimated_cache_write_usd: Option<f64>,
+}
+
 pub fn parse_resource_request(args: &Value) -> Option<ResourceRequest> {
     let text = |field| {
         let value = args[field].as_str()?.trim();
@@ -196,6 +236,12 @@ pub struct HostState {
     pub transition_rejected: bool,
     pub pending: bool,
     pub blocked_switches: u64,
+    pub activity: Activity,
+    /// The host served a model other than the one it confirmed.
+    pub observed_mismatch: bool,
+    pub last_switch: Option<SwitchCost>,
+    /// The host's native session or thread, when it can be resumed.
+    pub session_id: Option<String>,
 }
 
 /// Operator-facing state shared by every host adapter.
@@ -205,11 +251,14 @@ pub struct Session {
     pub rejected: bool,
     pub restored_prompt: Option<String>,
     pub approvals: VecDeque<Approval>,
-    pub resource_request: Option<ResourceRequest>,
+    pub resource_request: Option<OpenRequest>,
     pub output: String,
     message_start: usize,
     pub turn_result: Option<String>,
-    pub usage_total: Option<u64>,
+    /// The latest model call.
+    pub last_call: Option<Usage>,
+    /// The current or last turn, summed over its model calls.
+    pub turn_usage: Option<Usage>,
     pub resource_requests: u64,
     pub status_reads: u64,
 }
@@ -224,9 +273,34 @@ impl Session {
     pub fn begin_turn(&mut self) {
         self.output.clear();
         self.message_start = 0;
-        self.resource_request = None;
         self.turn_result = None;
-        self.usage_total = None;
+        self.last_call = None;
+        self.turn_usage = None;
+    }
+
+    /// Marks an open request met once the deck rises above where it stood,
+    /// and clears it after a short display.
+    pub fn track_request(&mut self, deck: &Deck) {
+        if let Some(open) = &mut self.resource_request {
+            if open.met_at.is_none() && deck.rank() > open.rank {
+                open.met_at = Some(Instant::now());
+            }
+            if open.met_at.is_some_and(|at| at.elapsed() >= MET_DISPLAY) {
+                self.resource_request = None;
+            }
+        }
+    }
+
+    pub fn request_status(&self) -> Value {
+        match &self.resource_request {
+            None => Value::Null,
+            Some(open) => json!({
+                "capability": open.request.capability,
+                "age_seconds": open.at.elapsed().as_secs(),
+                "repeats": open.repeats,
+                "status": if open.met_at.is_some() { "met" } else { "open" },
+            }),
+        }
     }
 
     pub fn append_output(&mut self, text: &str) {
@@ -249,20 +323,43 @@ impl Session {
     }
 
     /// Answers an AED tool call. Returns success and the text for the agent.
-    pub fn tool_call(&mut self, tool: &str, args: &Value, status: Value) -> (bool, String) {
+    pub fn tool_call(
+        &mut self,
+        tool: &str,
+        args: &Value,
+        deck: &Deck,
+        mut status: Value,
+    ) -> (bool, String) {
         match tool {
             "aed_status" => {
                 self.status_reads += 1;
+                status["resource_request"] = self.request_status();
                 (true, status.to_string())
             }
             "aed_request_resources" => match parse_resource_request(args) {
                 Some(request) => {
-                    self.resource_request = Some(request);
                     self.resource_requests += 1;
-                    (
-                        true,
-                        "Delivered to the operator. Charge and capability are unchanged.".into(),
-                    )
+                    let reply = match &mut self.resource_request {
+                        Some(open) if open.met_at.is_none() => {
+                            open.request = request;
+                            open.repeats += 1;
+                            format!(
+                                "Your request from {}s ago is still open; it now shows this text. Charge and capability are unchanged.",
+                                open.at.elapsed().as_secs()
+                            )
+                        }
+                        _ => {
+                            self.resource_request = Some(OpenRequest {
+                                request,
+                                at: Instant::now(),
+                                rank: deck.rank(),
+                                repeats: 0,
+                                met_at: None,
+                            });
+                            "Delivered to the operator. Charge and capability are unchanged. aed_status shows when a recovery meets it.".into()
+                        }
+                    };
+                    (true, reply)
                 }
                 None => (
                     false,
@@ -278,12 +375,22 @@ pub fn status(deck: &Deck, host: &HostState, note: &str) -> Value {
     json!({"active":true,"resources":deck.snapshot(),"host":host,"effective_note":note})
 }
 
+/// Sums the usage of a turn's model calls.
+pub fn add_usage(total: &mut Option<Usage>, call: Usage) {
+    let sum = total.get_or_insert_with(Usage::default);
+    sum.input += call.input;
+    sum.cache_read += call.cache_read;
+    sum.cache_write += call.cache_write;
+    sum.output += call.output;
+}
+
 /// A managed agent session driven by the terminal instrument.
 pub trait Agent {
     fn name(&self) -> &'static str;
     fn ui(&self) -> &Session;
     fn ui_mut(&mut self) -> &mut Session;
     fn ready(&self) -> bool;
+    fn activity(&self) -> Activity;
     fn state(&self, deck: &Deck) -> HostState;
     fn submit(&mut self, deck: &Deck, prompt: String) -> Result<()>;
     fn poll(&mut self, deck: &Deck) -> Result<()>;

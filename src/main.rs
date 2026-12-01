@@ -1,7 +1,9 @@
 mod claude;
 mod codex;
 mod engine;
+mod instrument;
 mod session;
+mod store;
 mod tui;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -14,30 +16,37 @@ use std::{
 };
 
 const HELP: &str = "\
-Agent Effort Deck • Govern agent capability with a terminal pump
+Agent Effort Deck • Govern agent capability with a terminal instrument
 
 Usage
-  aed [demo] [OPTIONS]             Open the credential-free pump
+  aed [demo] [OPTIONS]             Open the credential-free instrument
   aed demo --json [OPTIONS]        Print the initial simulation state
   aed models [claude|codex] [--json]  List a host's model catalog (default: codex)
-  aed run claude [OPTIONS]         Open a new managed Claude Code session
+  aed run claude [OPTIONS]         Open a managed Claude Code session
   aed run codex [OPTIONS]          Open a new managed Codex thread
+  aed sessions [--json]            List resumable managed sessions
 
 Options
+  --instrument pump|stove  Pump strokes charge at once; stove logs burn
+                          down over time (default: pump)
   --tiers MODEL,MODEL,...  Host model tiers, in descending order
                           (Claude Code default: opus,sonnet,haiku;
                            Codex default: the host default model only)
-  --cycle SECONDS         Time to drain a full tier (default: 90)
-  --stroke PERCENT        Charge per stroke (default: 6)
+  --cycle SECONDS         Time to drain a full tier while the agent works (default: 90)
+  --idle-drain PERCENT    Drain rate while the agent waits for the operator,
+                          as a share of the working rate (default: 25)
+  --stroke PERCENT        Charge per pump stroke (default: 6)
   --grace SECONDS         Zero-charge grace period (default: 10)
   --initial PERCENT       Initial charge (default: 100)
+  --resume [SESSION]      Resume a managed Claude Code session with its deck,
+                          by ID or the latest in this directory
   --events PATH           Write a new local JSON Lines file of resource and host events
-  --reduced-motion        Remove the pump stroke animation
+  --reduced-motion        Remove the instrument animation
   --no-mouse              Use keyboard controls and keep terminal mouse selection
   -h, --help              Show help
   -V, --version           Show version
 
-Space pumps. Enter opens the agent prompt. Tab switches between pump and response.
+Space works the instrument. Enter opens the agent prompt. Tab switches views.
 ";
 
 enum Host {
@@ -45,20 +54,49 @@ enum Host {
     Codex,
 }
 
-#[derive(Default)]
 struct Options {
     tuning: Tuning,
     tiers: Vec<String>,
+    instrument: Option<instrument::Kind>,
+    idle_drain_percent: Option<f64>,
+    /// Resume a recorded session: by ID, or the latest here.
+    resume: Option<Option<String>>,
+    /// Timing or tier flags were given, which a resumed session keeps.
+    policy_flags: bool,
     events: Option<PathBuf>,
     reduced_motion: bool,
     no_mouse: bool,
     json: bool,
 }
 
+pub const DEFAULT_IDLE_DRAIN: f64 = 25.0;
+
 fn parse_options(args: &[String], live: bool) -> Result<Options> {
-    let mut options = Options::default();
-    let mut args = args.iter();
+    let mut options = Options {
+        tuning: Tuning::default(),
+        tiers: Vec::new(),
+        instrument: None,
+        idle_drain_percent: None,
+        resume: None,
+        policy_flags: false,
+        events: None,
+        reduced_motion: false,
+        no_mouse: false,
+        json: false,
+    };
+    let mut args = args.iter().peekable();
     while let Some(arg) = args.next() {
+        if matches!(
+            arg.as_str(),
+            "--cycle" | "--stroke" | "--grace" | "--initial" | "--tiers" | "--idle-drain"
+        ) {
+            options.policy_flags = true;
+        }
+        if arg == "--resume" && live {
+            let id = args.next_if(|next| !next.starts_with('-')).cloned();
+            options.resume = Some(id);
+            continue;
+        }
         let mut value = || {
             args.next()
                 .with_context(|| format!("missing value for {arg}"))
@@ -76,6 +114,20 @@ fn parse_options(args: &[String], live: bool) -> Result<Options> {
             "--stroke" => options.tuning.stroke_percent = number(value()?)?,
             "--grace" => options.tuning.grace_seconds = number(value()?)?,
             "--initial" => options.tuning.initial_percent = number(value()?)?,
+            "--idle-drain" if live => {
+                let percent = number(value()?)?;
+                ensure!(
+                    (0.0..=100.0).contains(&percent),
+                    "--idle-drain must be 0–100 percent"
+                );
+                options.idle_drain_percent = Some(percent);
+            }
+            "--instrument" => {
+                options.instrument = Some(
+                    instrument::Kind::parse(value()?)
+                        .context("--instrument must be pump or stove")?,
+                );
+            }
             "--tiers" if live => {
                 options.tiers = value()?
                     .split(',')
@@ -173,10 +225,36 @@ fn run() -> Result<i32> {
             }
             return Ok(0);
         }
+        Some("sessions") => {
+            let machine = matches!(&args[1..], [arg] if arg == "--json");
+            ensure!(args.len() == 1 || machine, "usage: aed sessions [--json]");
+            let records = store::list()?;
+            if machine {
+                println!("{}", serde_json::to_string_pretty(&records)?);
+            } else if records.is_empty() {
+                println!("No managed sessions. Start one with aed run claude.");
+            } else {
+                for record in records {
+                    let tier = &record.tiers[record.deck.tier];
+                    let age = store::now_unix().saturating_sub(record.updated_unix);
+                    println!(
+                        "{}  {}  {} / {} {:.0}%  {} ago  {}",
+                        record.session_id,
+                        record.host,
+                        tier.model,
+                        tier.efforts[record.deck.effort],
+                        record.deck.energy_percent,
+                        ago(age),
+                        record.cwd.display()
+                    );
+                }
+            }
+            return Ok(0);
+        }
         Some(arg) if !arg.starts_with('-') => bail!("unknown command; see aed --help"),
         _ => None,
     };
-    let options = parse_options(&args, host.is_some())?;
+    let mut options = parse_options(&args, host.is_some())?;
     if options.json {
         let deck = Deck::demo(options.tuning)?;
         println!(
@@ -187,6 +265,29 @@ fn run() -> Result<i32> {
         );
         return Ok(0);
     }
+    let record = match (&host, &options.resume) {
+        (_, None) => None,
+        (Some(Host::Claude), Some(id)) => {
+            ensure!(
+                !options.policy_flags,
+                "a resumed session keeps its tiers, timing and idle drain"
+            );
+            let cwd = std::env::current_dir()?;
+            let record = store::find("claude", id.as_deref(), &cwd)?;
+            ensure!(
+                record.cwd == cwd,
+                "session {} belongs to {}; resume it from there",
+                record.session_id,
+                record.cwd.display()
+            );
+            options.idle_drain_percent = Some(record.idle_drain_percent);
+            options.instrument = options
+                .instrument
+                .or_else(|| instrument::Kind::parse(&record.instrument));
+            Some(record)
+        }
+        _ => bail!("--resume applies to aed run claude"),
+    };
     ensure!(
         io::stdin().is_terminal() && io::stdout().is_terminal(),
         "interactive AED requires a terminal; try aed demo --json"
@@ -194,7 +295,8 @@ fn run() -> Result<i32> {
     let mut signals = tui::Signals::new()?;
     let (deck, agent): (Deck, Option<Box<dyn session::Agent>>) = match host {
         Some(Host::Claude) => {
-            let (agent, deck) = claude::Live::start(&options.tiers, options.tuning)?;
+            let (agent, deck) =
+                claude::Live::start(&options.tiers, options.tuning, record.as_ref())?;
             (deck, Some(Box::new(agent)))
         }
         Some(Host::Codex) => {
@@ -219,6 +321,15 @@ fn run() -> Result<i32> {
         })
         .transpose()?;
     tui::run(deck, agent, options, log, &mut signals)
+}
+
+fn ago(seconds: u64) -> String {
+    match seconds {
+        0..=119 => format!("{seconds}s"),
+        120..=7199 => format!("{}m", seconds / 60),
+        7200..=172_799 => format!("{}h", seconds / 3600),
+        _ => format!("{}d", seconds / 86_400),
+    }
 }
 
 fn main() -> std::process::ExitCode {

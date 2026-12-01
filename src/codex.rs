@@ -1,8 +1,8 @@
 use crate::{
     engine::{Capability, Condition, Deck, Tier},
     session::{
-        Agent, Approval, Boundary, HostState, INSTRUCTIONS, Pipe, REQUEST_DESCRIPTION, RPC_TIMEOUT,
-        STATUS_DESCRIPTION, Session, empty_schema, request_schema,
+        Activity, Agent, Approval, Boundary, HostState, INSTRUCTIONS, Pipe, REQUEST_DESCRIPTION,
+        RPC_TIMEOUT, STATUS_DESCRIPTION, Session, Usage, empty_schema, request_schema,
     },
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -336,7 +336,8 @@ impl Live {
             }),
         )?;
         self.ui.turn_result = None;
-        self.ui.usage_total = None;
+        self.ui.last_call = None;
+        self.ui.turn_usage = None;
         self.turn_settings = None;
         self.reroute = None;
         self.interrupt_id = None;
@@ -419,7 +420,17 @@ impl Live {
                 self.ui.notice = "Codex reported a model reroute.".into();
             }
             "thread/tokenUsage/updated" if in_turn => {
-                self.ui.usage_total = params["tokenUsage"]["last"]["totalTokens"].as_u64();
+                let last = &params["tokenUsage"]["last"];
+                let count = |field: &str| last[field].as_u64().unwrap_or(0);
+                // Codex counts cached input inside its input total.
+                let call = Usage {
+                    input: count("inputTokens").saturating_sub(count("cachedInputTokens")),
+                    cache_read: count("cachedInputTokens"),
+                    cache_write: count("cacheWriteInputTokens"),
+                    output: count("outputTokens"),
+                };
+                self.ui.last_call = Some(call);
+                crate::session::add_usage(&mut self.ui.turn_usage, call);
             }
             "serverRequest/resolved" => self
                 .ui
@@ -492,7 +503,7 @@ impl Live {
                         "Codex reports configuration and model reroutes, with no backend effort attestation.",
                     );
                     let tool = params["tool"].as_str().unwrap_or_default();
-                    self.ui.tool_call(tool, &params["arguments"], status)
+                    self.ui.tool_call(tool, &params["arguments"], deck, status)
                 } else {
                     (false, "AED tool unavailable.".into())
                 };
@@ -549,6 +560,14 @@ impl Agent for Live {
         matches!(self.phase, Phase::Idle)
     }
 
+    fn activity(&self) -> Activity {
+        if matches!(self.phase, Phase::Idle) || !self.ui.approvals.is_empty() {
+            Activity::Waiting
+        } else {
+            Activity::Working
+        }
+    }
+
     fn state(&self, deck: &Deck) -> HostState {
         let phase = match self.phase {
             Phase::Idle => "idle",
@@ -568,13 +587,17 @@ impl Agent for Live {
             transition_rejected: self.ui.rejected,
             pending: self.turn_settings.as_ref().unwrap_or(&self.configured) != &deck.target(),
             blocked_switches: 0,
+            activity: self.activity(),
+            observed_mismatch: false,
+            last_switch: None,
+            session_id: None,
         }
     }
 
     fn submit(&mut self, deck: &Deck, prompt: String) -> Result<()> {
         ensure!(self.ready(), "Codex already has an active request");
         if deck.snapshot().condition == Condition::Exhausted {
-            self.reject(prompt, "Pump to enable a new turn.");
+            self.reject(prompt, "Recharge the deck to enable a new turn.");
         } else {
             self.configure(deck.target(), prompt)?;
         }
@@ -607,7 +630,7 @@ impl Agent for Live {
             if deck.snapshot().condition == Condition::Exhausted {
                 self.reject(
                     prompt,
-                    "Exhausted while configuring. Pump before resubmitting.",
+                    "Exhausted while configuring. Recharge before resubmitting.",
                 );
             } else if current == target && current == self.configured {
                 self.start_turn(current, prompt)?;

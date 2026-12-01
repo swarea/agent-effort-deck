@@ -1,14 +1,14 @@
 use anyhow::{Result, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, time::Duration};
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capability {
     pub model: String,
     pub effort: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Tier {
     pub model: String,
     pub efforts: Vec<String>,
@@ -23,7 +23,7 @@ impl Tier {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Tuning {
     pub cycle_seconds: f64,
     pub stroke_percent: f64,
@@ -64,7 +64,7 @@ impl Tuning {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "phase", rename_all = "snake_case")]
 pub enum Condition {
     Available,
@@ -79,11 +79,24 @@ pub struct Snapshot {
     pub energy_percent: f64,
     pub condition: Condition,
     pub target: Capability,
-    pub promotion_strokes: Option<u8>,
+    /// Progress toward promotion, 0–1, below the top tier.
+    pub promotion: Option<f64>,
 }
 
-pub const PROMOTION_STROKES: u8 = 3;
-const PROMOTION_FLOOR: f64 = 95.0;
+/// The deck's position, restored exactly when a managed session resumes.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Saved {
+    pub tier: usize,
+    pub energy_percent: f64,
+    pub effort: usize,
+    pub condition: Condition,
+    pub surplus_percent: f64,
+}
+
+/// Charge supplied beyond full, in the top band, that promotes one tier.
+/// With the default pump this is three strokes at full charge.
+pub const PROMOTION_SURPLUS: f64 = 18.0;
+pub const PROMOTION_FLOOR: f64 = 95.0;
 const HYSTERESIS: f64 = 2.0;
 
 pub struct Deck {
@@ -93,7 +106,7 @@ pub struct Deck {
     energy: f64,
     effort: usize,
     condition: Condition,
-    promotion_strokes: u8,
+    surplus: f64,
 }
 
 impl Deck {
@@ -132,8 +145,48 @@ impl Deck {
             energy,
             effort,
             condition,
-            promotion_strokes: 0,
+            surplus: 0.0,
         })
+    }
+
+    pub fn restore(tiers: Vec<Tier>, tuning: Tuning, saved: Saved) -> Result<Self> {
+        let mut deck = Self::new(tiers, tuning)?;
+        ensure!(
+            saved.tier < deck.tiers.len()
+                && saved.effort < deck.tiers[saved.tier].efforts.len()
+                && (0.0..=100.0).contains(&saved.energy_percent)
+                && (0.0..PROMOTION_SURPLUS).contains(&saved.surplus_percent),
+            "saved deck state does not fit its tiers"
+        );
+        deck.index = saved.tier;
+        deck.energy = saved.energy_percent;
+        deck.effort = saved.effort;
+        deck.condition = saved.condition;
+        deck.surplus = saved.surplus_percent;
+        Ok(deck)
+    }
+
+    pub fn save(&self) -> Saved {
+        Saved {
+            tier: self.index,
+            energy_percent: self.energy,
+            effort: self.effort,
+            condition: self.condition,
+            surplus_percent: self.surplus,
+        }
+    }
+
+    pub fn tiers(&self) -> &[Tier] {
+        &self.tiers
+    }
+
+    pub fn tuning(&self) -> Tuning {
+        self.tuning
+    }
+
+    /// Orders targets by capability: a higher tier outranks any effort below it.
+    pub fn rank(&self) -> usize {
+        (self.tiers.len() - self.index) * 1000 + self.effort
     }
 
     pub fn demo(tuning: Tuning) -> Result<Self> {
@@ -156,7 +209,7 @@ impl Deck {
                     if seconds + 1e-9 < until_zero {
                         self.energy = (until_zero - seconds) * 100.0 / self.tuning.cycle_seconds;
                         if self.energy < PROMOTION_FLOOR {
-                            self.promotion_strokes = 0;
+                            self.surplus = 0.0;
                         }
                         self.update_effort();
                         return;
@@ -164,7 +217,7 @@ impl Deck {
                     seconds = (seconds - until_zero).max(0.0);
                     self.energy = 0.0;
                     self.effort = 0;
-                    self.promotion_strokes = 0;
+                    self.surplus = 0.0;
                     self.condition = Condition::Critical {
                         seconds_left: self.tuning.grace_seconds,
                     };
@@ -192,9 +245,9 @@ impl Deck {
         if !percent.is_finite() || percent <= 0.0 {
             return;
         }
-        if self.index > 0 && self.energy >= PROMOTION_FLOOR && self.energy + percent >= 100.0 {
-            self.promotion_strokes += 1;
-            if self.promotion_strokes == PROMOTION_STROKES {
+        if self.index > 0 && self.energy >= PROMOTION_FLOOR {
+            self.surplus += (self.energy + percent - 100.0).max(0.0);
+            if self.surplus >= PROMOTION_SURPLUS - 1e-9 {
                 self.switch(self.index - 1);
                 return;
             }
@@ -209,7 +262,7 @@ impl Deck {
         self.energy = 100.0;
         self.effort = self.tier().efforts.len() - 1;
         self.condition = Condition::Available;
-        self.promotion_strokes = 0;
+        self.surplus = 0.0;
     }
 
     fn update_effort(&mut self) {
@@ -242,29 +295,13 @@ impl Deck {
             energy_percent: self.energy,
             condition: self.condition,
             target: self.target(),
-            promotion_strokes: (self.index > 0).then_some(self.promotion_strokes),
+            promotion: (self.index > 0).then_some(self.surplus / PROMOTION_SURPLUS),
         }
     }
 }
 
 pub fn effort_threshold(index: usize, count: usize) -> f64 {
     100.0 * index as f64 / count as f64
-}
-
-pub struct Pump {
-    percent: f64,
-}
-
-impl Pump {
-    pub fn new(tuning: Tuning) -> Self {
-        Self {
-            percent: tuning.stroke_percent,
-        }
-    }
-
-    pub fn stroke(&self, deck: &mut Deck) {
-        deck.supply(self.percent);
-    }
 }
 
 #[cfg(test)]
@@ -319,9 +356,9 @@ mod tests {
         advance(&mut deck, 23.0);
         deck.supply(6.0);
         advance(&mut deck, 1.2);
-        assert_eq!(deck.promotion_strokes, 0);
+        assert_eq!(deck.surplus, 0.0);
         deck.supply(6.0);
-        assert_eq!(deck.promotion_strokes, 0);
+        assert_eq!(deck.surplus, 0.0);
         for _ in 0..2 {
             deck.supply(6.0);
         }
@@ -340,6 +377,24 @@ mod tests {
         assert_eq!(deck.target().effort, "high");
         deck.supply(1.0);
         assert_eq!(deck.target().effort, "max");
+    }
+
+    #[test]
+    fn surplus_from_small_supplies_promotes_and_restore_is_exact() {
+        let mut deck = new();
+        advance(&mut deck, 23.0);
+        assert_eq!(deck.target().model, "Sonnet");
+        // A continuous source supplies many small additions at full charge.
+        for _ in 0..17 {
+            deck.supply(1.0);
+        }
+        assert_eq!(deck.target().model, "Sonnet");
+        let saved = deck.save();
+        let mut copy = Deck::restore(deck.tiers().to_vec(), deck.tuning(), saved).unwrap();
+        assert_eq!(copy.save(), saved);
+        copy.supply(1.0);
+        assert_eq!(copy.target().model, "Opus");
+        assert!(copy.rank() > deck.rank());
     }
 
     #[test]

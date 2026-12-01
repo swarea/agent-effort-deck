@@ -1,14 +1,18 @@
 use crate::session::{Agent, Boundary};
 use crate::{
     Options,
-    engine::{Condition, Deck, PROMOTION_STROKES, Pump, effort_threshold},
+    engine::{Condition, Deck, PROMOTION_FLOOR, effort_threshold},
+    instrument::{Instrument, Kind, LOG_PERCENT, Response},
+    session::Activity,
+    store,
 };
 use anyhow::{Result, ensure};
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
     event::{
         self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+        Event, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton,
+        MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute, queue,
     style::{Color, Print, SetForegroundColor},
@@ -71,6 +75,8 @@ impl Signals {
 struct Screen {
     out: Stdout,
     mouse: bool,
+    /// The terminal reports key press, repeat and release separately.
+    exact_keys: bool,
     color: bool,
     extended_color: bool,
     previous: Vec<Line>,
@@ -83,6 +89,7 @@ impl Screen {
         let mut screen = Self {
             out: io::stdout(),
             mouse,
+            exact_keys: terminal::supports_keyboard_enhancement().unwrap_or(false),
             color: std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty()),
             extended_color: std::env::var("TERM").is_ok_and(|term| term.contains("256color"))
                 || std::env::var_os("COLORTERM").is_some(),
@@ -98,6 +105,15 @@ impl Screen {
         )?;
         if mouse {
             execute!(screen.out, EnableMouseCapture)?;
+        }
+        if screen.exact_keys {
+            execute!(
+                screen.out,
+                PushKeyboardEnhancementFlags(
+                    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                        | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+                )
+            )?;
         }
         Ok(screen)
     }
@@ -144,6 +160,9 @@ impl Screen {
 
 impl Drop for Screen {
     fn drop(&mut self) {
+        if self.exact_keys {
+            let _ = execute!(self.out, PopKeyboardEnhancementFlags);
+        }
         if self.mouse {
             let _ = execute!(self.out, DisableMouseCapture);
         }
@@ -292,8 +311,17 @@ struct View {
     approval_scroll: usize,
     last_stroke: Option<Instant>,
     last_key: Option<Instant>,
+    exact_keys: bool,
+    full_at: Option<Instant>,
     model_change: Option<(Instant, String)>,
     strokes: u64,
+}
+
+/// What the instrument shows besides the deck.
+struct Gauge<'a> {
+    instrument: &'a Instrument,
+    /// The deck's drain rate as a share of the working rate.
+    drain: f64,
 }
 
 struct Frame {
@@ -337,7 +365,49 @@ fn header(frame: &mut Frame, mode: &str, width: usize) {
     frame.lines.push(Line::new(Tone::Quiet, "─".repeat(width)));
 }
 
-fn instrument(deck: &Deck, view: &View, width: usize, height: usize, animate: bool) -> Frame {
+fn firebox(instrument: &Instrument) -> Option<Line> {
+    let Instrument::Stove {
+        fuel_percent,
+        kindling,
+        output_per_second,
+        ..
+    } = instrument
+    else {
+        return None;
+    };
+    let logs = fuel_percent / LOG_PERCENT;
+    let burning = logs.ceil() as usize;
+    let mut cells = String::new();
+    for slot in 0..3 {
+        let share = (logs - slot as f64).clamp(0.0, 1.0);
+        cells.push_str(if slot < burning {
+            ["▁", "▃", "▅", "▇", "█"][((share * 4.0).ceil() as usize).min(4)]
+        } else if slot < burning + kindling.len() {
+            "▒"
+        } else {
+            "░"
+        });
+    }
+    let mut line = Line::new(Tone::Quiet, "FIREBOX [");
+    line.add(Tone::Accent, cells);
+    line.add(Tone::Quiet, "]");
+    if *output_per_second > 0.005 {
+        line.add(Tone::Accent, format!("  +{output_per_second:.1}%/s"));
+    }
+    if !kindling.is_empty() {
+        line.add(Tone::Quiet, "  catching");
+    }
+    Some(line)
+}
+
+fn instrument(
+    deck: &Deck,
+    gauge: &Gauge,
+    view: &View,
+    width: usize,
+    height: usize,
+    animate: bool,
+) -> Frame {
     let mut frame = Frame::new();
     let state = deck.snapshot();
     let tone = if state.condition == Condition::Available {
@@ -358,8 +428,10 @@ fn instrument(deck: &Deck, view: &View, width: usize, height: usize, animate: bo
     );
     frame.lines.push(charge);
     let efforts = &deck.tier().efforts;
-    if height >= 15 && width >= 25 && efforts.len() <= height - 9 {
-        let rows = (height - 7).clamp(8, 22);
+    let firebox = firebox(gauge.instrument);
+    let extra = usize::from(firebox.is_some());
+    if height >= 15 + extra && width >= 25 && efforts.len() <= height - 9 - extra {
+        let rows = (height - 7 - extra).clamp(8, 22);
         let gauge_width = if width >= 39 { 13 } else { 8 };
         let mut labels = vec![None; rows];
         for (i, label) in efforts.iter().enumerate() {
@@ -419,36 +491,59 @@ fn instrument(deck: &Deck, view: &View, width: usize, height: usize, animate: bo
                 format!("CRITICAL   {warning} IN {seconds_left:.1}s"),
             ));
         }
-        Condition::Exhausted => frame
-            .lines
-            .push(Line::new(Tone::Warning, "EXHAUSTED   Pump to recover")),
+        Condition::Exhausted => frame.lines.push(Line::new(
+            Tone::Warning,
+            match gauge.instrument.kind() {
+                Kind::Pump => "EXHAUSTED   Pump to recover",
+                Kind::Stove => "EXHAUSTED   Add a log to recover",
+            },
+        )),
         Condition::Available => {
             let transition = view
                 .model_change
                 .as_ref()
                 .filter(|(at, _)| at.elapsed() < Duration::from_secs(4));
-            let status = if animate {
-                "CHARGING".into()
+            let full = view
+                .full_at
+                .is_some_and(|at| at.elapsed() < Duration::from_millis(900));
+            let status = if full {
+                "FIREBOX FULL".into()
+            } else if animate {
+                match gauge.instrument.kind() {
+                    Kind::Pump => "CHARGING".into(),
+                    Kind::Stove => "LOG IN".into(),
+                }
             } else if let Some((_, text)) = transition {
                 text.clone()
-            } else if let Some(strokes) = state
-                .promotion_strokes
-                .filter(|_| state.energy_percent >= 95.0)
+            } else if let Some(progress) = state
+                .promotion
+                .filter(|_| state.energy_percent >= PROMOTION_FLOOR)
             {
-                format!("PROMOTION  {strokes}/{PROMOTION_STROKES} strokes")
+                format!("PROMOTION  {:.0}%", progress * 100.0)
+            } else if gauge.drain < 1.0 {
+                format!("IDLE   {:.0}% DRAIN", gauge.drain * 100.0)
             } else {
                 "DRAINING".into()
             };
             frame.lines.push(Line::new(
-                if animate { Tone::Charge } else { Tone::Quiet },
+                if animate || full {
+                    Tone::Charge
+                } else {
+                    Tone::Quiet
+                },
                 status,
             ));
         }
     }
-    let control = if animate {
-        " [ SPACE ↓ ]   PUMP "
-    } else {
-        " [ SPACE ↑ ]   PUMP "
+    if let Some(line) = firebox {
+        frame.lines.push(line);
+    }
+    let action = gauge.instrument.action();
+    let control = match (gauge.instrument.kind(), animate) {
+        (Kind::Pump, true) => format!(" [ SPACE ↓ ]   {action} "),
+        (Kind::Pump, false) => format!(" [ SPACE ↑ ]   {action} "),
+        (Kind::Stove, true) => format!(" [ SPACE ▼ ]   {action} "),
+        (Kind::Stove, false) => format!(" [ SPACE ]   {action} "),
     };
     frame.controls.pump = Some((frame.lines.len(), 0, control.width().min(width)));
     frame.lines.push(Line::new(Tone::Charge, control));
@@ -523,10 +618,23 @@ fn response(
                 }),
         );
     }
-    if let Some(request) = &agent.ui().resource_request {
+    if let Some(open) = &agent.ui().resource_request {
+        let request = &open.request;
+        let label = if open.met_at.is_some() {
+            "REQUEST MET"
+        } else if request.urgent {
+            "URGENT REQUEST"
+        } else {
+            "POWER REQUEST"
+        };
+        let repeats = if open.repeats > 0 {
+            format!(" ×{}", open.repeats + 1)
+        } else {
+            String::new()
+        };
         let text = format!(
-            "{} REQUEST  {} · {}",
-            if request.urgent { "URGENT" } else { "POWER" },
+            "{label}{repeats}  {}s · {} · {}",
+            open.at.elapsed().as_secs(),
             request.capability,
             request.reason
         );
@@ -642,6 +750,7 @@ fn approval(
 
 fn layout(
     deck: &Deck,
+    gauge: &Gauge,
     agent: Option<&Live>,
     view: &View,
     size: (u16, u16),
@@ -669,7 +778,13 @@ fn layout(
                 (Tone::Warning, format!("CRITICAL {seconds_left:.1}s"))
             }
             Condition::Exhausted => (Tone::Warning, "EXHAUSTED".into()),
-            Condition::Available => (Tone::Charge, "Space Pump".into()),
+            Condition::Available => (
+                Tone::Charge,
+                match gauge.instrument.kind() {
+                    Kind::Pump => "Space Pump".into(),
+                    Kind::Stove => "Space Log".into(),
+                },
+            ),
         };
         frame.lines.push(Line::new(tone, status));
     } else {
@@ -708,7 +823,8 @@ fn layout(
             } else {
                 0
             };
-            let mut instrument = instrument(deck, view, instrument_width, room - reserve, animate);
+            let mut instrument =
+                instrument(deck, gauge, view, instrument_width, room - reserve, animate);
             if agent.is_some() {
                 instrument.lines[0].add(Tone::Quiet, "  TARGET");
             }
@@ -749,10 +865,14 @@ fn layout(
             frame.lines.push(Line::default());
         }
         frame.lines.truncate(height - 1);
+        let verb = match gauge.instrument.kind() {
+            Kind::Pump => "pump",
+            Kind::Stove => "add a log",
+        };
         let shortcuts = if agent.is_some() {
-            "Space Pump   Tab View   Ctrl+C Quit"
+            format!("Space {verb}   Tab View   Ctrl+C Quit")
         } else {
-            "Q Quit   ·   Space or click to pump"
+            format!("Q Quit   ·   Space or click to {verb}")
         };
         frame.lines.push(Line::new(Tone::Quiet, shortcuts));
     }
@@ -770,7 +890,14 @@ struct Recording {
 }
 
 impl Recording {
-    fn write(&mut self, deck: &Deck, agent: Option<&Live>, view: &View, end: bool) -> Result<()> {
+    fn write(
+        &mut self,
+        deck: &Deck,
+        gauge: &Gauge,
+        agent: Option<&Live>,
+        view: &View,
+        end: bool,
+    ) -> Result<()> {
         let snapshot = deck.snapshot();
         let phase = match snapshot.condition {
             Condition::Available => "available",
@@ -780,10 +907,13 @@ impl Recording {
         let state = json!({
             "mode": agent.map_or("simulation", |agent| agent.state(deck).host),
             "target":snapshot.target, "phase":phase, "strokes":view.strokes,
-            "promotion_strokes":snapshot.promotion_strokes,
+            "promotion":snapshot.promotion, "drain":gauge.drain,
+            "instrument":gauge.instrument.name(), "instrument_load":gauge.instrument.load(),
             "agent":agent.map(|agent| json!({
                 "state":agent.state(deck), "turn_result":agent.ui().turn_result,
-                "usage_last":agent.ui().usage_total, "resource_request_count":agent.ui().resource_requests,
+                "last_call":agent.ui().last_call, "turn_usage":agent.ui().turn_usage,
+                "resource_request":agent.ui().request_status(),
+                "resource_request_count":agent.ui().resource_requests,
                 "status_read_count":agent.ui().status_reads,
             }))
         });
@@ -815,8 +945,16 @@ pub fn run(
         return Ok(code);
     }
     let mut screen = Screen::open(!options.no_mouse)?;
-    let pump = Pump::new(options.tuning);
-    let mut view = View::default();
+    let mut instrument = Instrument::new(options.instrument.unwrap_or(Kind::Pump), deck.tuning());
+    let idle_drain = options
+        .idle_drain_percent
+        .unwrap_or(crate::DEFAULT_IDLE_DRAIN)
+        / 100.0;
+    let mut view = View {
+        exact_keys: screen.exact_keys,
+        ..View::default()
+    };
+    let mut keeper = Keeper::new(&options)?;
     let start = Instant::now();
     let mut clock = start;
     let mut recording = log.map(|file| Recording {
@@ -830,13 +968,22 @@ pub fn run(
     let mut last_model = deck.tier().model.clone();
     let code = loop {
         let now = Instant::now();
-        deck.advance(now.duration_since(clock));
+        let elapsed = now.duration_since(clock);
+        // Deck time runs slower while the agent waits on the operator.
+        let drain = match agent.as_deref().map(Agent::activity) {
+            Some(Activity::Waiting) => idle_drain,
+            _ => 1.0,
+        };
+        deck.advance(elapsed.mul_f64(drain));
+        instrument.advance(&mut deck, elapsed);
         clock = now;
         if let Some(code) = signals.exit_code() {
             break code;
         }
         if let Some(agent) = &mut agent {
             agent.poll(&deck)?;
+            agent.ui_mut().track_request(&deck);
+            keeper.keep(&deck, &instrument, idle_drain, agent.as_mut(), false);
             if let Some(draft) = agent.ui_mut().restored_prompt.take() {
                 view.draft = draft;
                 view.composing = true;
@@ -856,7 +1003,14 @@ pub fn run(
             controls = Controls::default();
         }
         if let Some(input) = event.take()
-            && let Some(code) = dispatch(input, &mut deck, &pump, &mut agent, &mut view, &controls)?
+            && let Some(code) = dispatch(
+                input,
+                &mut deck,
+                &mut instrument,
+                &mut agent,
+                &mut view,
+                &controls,
+            )?
         {
             break code;
         }
@@ -866,14 +1020,18 @@ pub fn run(
             view.model_change = Some((now, transition));
             last_model.clone_from(next);
         }
+        let gauge = Gauge {
+            instrument: &instrument,
+            drain,
+        };
         if let Some(recording) = &mut recording {
-            recording.write(&deck, agent.as_deref(), &view, false)?;
+            recording.write(&deck, &gauge, agent.as_deref(), &view, false)?;
         }
         let animate = !options.reduced_motion
             && view
                 .last_stroke
                 .is_some_and(|stroke| stroke.elapsed() < Duration::from_millis(165));
-        let frame = layout(&deck, agent.as_deref(), &view, size, animate);
+        let frame = layout(&deck, &gauge, agent.as_deref(), &view, size, animate);
         screen.draw(size, frame.lines)?;
         controls = frame.controls;
         let interval = if animate {
@@ -887,17 +1045,85 @@ pub fn run(
             event = Some(event::read()?);
         }
     };
+    if let Some(agent) = &mut agent {
+        keeper.keep(&deck, &instrument, idle_drain, agent.as_mut(), true);
+    }
     if let Some(recording) = &mut recording {
-        recording.write(&deck, agent.as_deref(), &view, true)?;
+        let gauge = Gauge {
+            instrument: &instrument,
+            drain: 1.0,
+        };
+        recording.write(&deck, &gauge, agent.as_deref(), &view, true)?;
     }
     drop(screen);
     Ok(code)
 }
 
+/// Saves a resumable session's governing state as it changes.
+struct Keeper {
+    cwd: std::path::PathBuf,
+    last: Option<(Instant, Value)>,
+    failed: bool,
+}
+
+impl Keeper {
+    fn new(_options: &Options) -> Result<Self> {
+        Ok(Self {
+            cwd: std::env::current_dir()?,
+            last: None,
+            failed: false,
+        })
+    }
+
+    fn keep(
+        &mut self,
+        deck: &Deck,
+        instrument: &Instrument,
+        idle_drain: f64,
+        agent: &mut Live,
+        now: bool,
+    ) {
+        let state = agent.state(deck);
+        let Some(session_id) = state.session_id else {
+            return;
+        };
+        let record = store::Record {
+            version: 1,
+            host: state.host.into(),
+            session_id,
+            cwd: self.cwd.clone(),
+            instrument: instrument.name().to_ascii_lowercase(),
+            tiers: deck.tiers().to_vec(),
+            tuning: deck.tuning(),
+            idle_drain_percent: idle_drain * 100.0,
+            deck: deck.save(),
+            updated_unix: 0,
+        };
+        let value = serde_json::to_value(&record).unwrap_or(Value::Null);
+        let due = self.last.as_ref().is_none_or(|(at, last)| {
+            *last != value && (now || at.elapsed() >= Duration::from_secs(2))
+        });
+        if !(due || now) || self.failed {
+            return;
+        }
+        let record = store::Record {
+            updated_unix: store::now_unix(),
+            ..record
+        };
+        match store::save(&record) {
+            Ok(()) => self.last = Some((Instant::now(), value)),
+            Err(error) => {
+                self.failed = true;
+                agent.ui_mut().notice = format!("Could not save the session deck. {error:#}");
+            }
+        }
+    }
+}
+
 fn dispatch(
     input: Event,
     deck: &mut Deck,
-    pump: &Pump,
+    instrument: &mut Instrument,
     agent: &mut Option<Box<Live>>,
     view: &mut View,
     controls: &Controls,
@@ -908,7 +1134,7 @@ fn dispatch(
                 mouse.row as usize == row && (left..right).contains(&(mouse.column as usize))
             })
         {
-            stroke(deck, pump, view);
+            stroke(deck, instrument, view);
         }
         return Ok(None);
     }
@@ -930,14 +1156,22 @@ fn dispatch(
     let Event::Key(key) = input else {
         return Ok(None);
     };
-    if key.kind != KeyEventKind::Press {
+    // Terminals with the kitty keyboard protocol mark repeats and releases.
+    let repeat = match key.kind {
+        KeyEventKind::Press => false,
+        KeyEventKind::Repeat => true,
+        KeyEventKind::Release => return Ok(None),
+    };
+    // Held keys repeat while typing and scrolling; nothing else acts twice.
+    let editing = view.composing && matches!(key.code, KeyCode::Char(_) | KeyCode::Backspace);
+    if repeat && !(editing || matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)) {
         return Ok(None);
     }
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         return Ok(Some(130));
     }
     if key.code == KeyCode::F(2) {
-        key_stroke(deck, pump, view);
+        key_stroke(deck, instrument, view);
         return Ok(None);
     }
     if let Some(live) = agent
@@ -958,7 +1192,7 @@ fn dispatch(
             KeyCode::Esc => live.interrupt()?,
             KeyCode::PageUp => view.approval_scroll = view.approval_scroll.saturating_sub(1),
             KeyCode::PageDown => view.approval_scroll = view.approval_scroll.saturating_add(1),
-            KeyCode::Char(' ') => key_stroke(deck, pump, view),
+            KeyCode::Char(' ') => key_stroke(deck, instrument, view),
             _ => {}
         }
         return Ok(None);
@@ -994,7 +1228,7 @@ fn dispatch(
         return Ok(None);
     }
     match key.code {
-        KeyCode::Char(' ') => key_stroke(deck, pump, view),
+        KeyCode::Char(' ') => key_stroke(deck, instrument, view),
         KeyCode::Char('q') => return Ok(Some(0)),
         KeyCode::Esc if agent.is_none() => return Ok(Some(0)),
         KeyCode::Esc => agent.as_deref_mut().expect("live session").interrupt()?,
@@ -1018,19 +1252,24 @@ fn is_repeat(last: Option<Instant>, now: Instant) -> bool {
     last.is_some_and(|last| now.saturating_duration_since(last) < REPEAT_WINDOW)
 }
 
-fn key_stroke(deck: &mut Deck, pump: &Pump, view: &mut View) {
+fn key_stroke(deck: &mut Deck, instrument: &mut Instrument, view: &mut View) {
     let now = Instant::now();
-    let repeat = is_repeat(view.last_key, now);
+    // Without the kitty protocol, a press soon after the previous one is autorepeat.
+    let repeat = !view.exact_keys && is_repeat(view.last_key, now);
     view.last_key = Some(now);
     if !repeat {
-        stroke(deck, pump, view);
+        stroke(deck, instrument, view);
     }
 }
 
-fn stroke(deck: &mut Deck, pump: &Pump, view: &mut View) {
-    pump.stroke(deck);
-    view.last_stroke = Some(Instant::now());
-    view.strokes += 1;
+fn stroke(deck: &mut Deck, instrument: &mut Instrument, view: &mut View) {
+    match instrument.actuate(deck) {
+        Response::Accepted => {
+            view.last_stroke = Some(Instant::now());
+            view.strokes += 1;
+        }
+        Response::Full => view.full_at = Some(Instant::now()),
+    }
 }
 
 #[cfg(test)]

@@ -135,7 +135,7 @@ def claude_fixture():
     """A strict stream-json fixture invoked in place of Claude Code."""
     args = sys.argv[1:]
     assert args[args.index("--disallowedTools") + 1] == "Agent,Task,Workflow", args
-    assert "--no-session-persistence" in args and "stdio" in args
+    assert "--no-session-persistence" not in args and "stdio" in args
     source = iter(sys.stdin)
     counter = iter(range(1, 100))
 
@@ -179,12 +179,24 @@ def claude_fixture():
         {"value": "small", "resolvedModel": "m-small", "supportedEffortLevels": ["low"]},
         {"value": "plain", "resolvedModel": "m-plain"},
     ])
-    req = control("set_model")
-    assert req["request"]["model"] == "m-big"
-    assert switch("m-big", "sdk") == "allow"
-    ok(req, model="m-big")
+    if "--resume" in args:
+        # The recorded deck stands at m-big / low; AED applies it on resume.
+        assert args[args.index("--resume") + 1] == os.environ["AED_TEST_SESSION"]
+        req = control("apply_flag_settings")
+        assert req["request"]["settings"] == {
+            "model": "m-big", "effortLevel": "low", "ultracode": False}, req
+        assert switch("m-big", "sdk") == "allow"
+        ok(req)
+        settings("m-big", "low")
+        assert not sys.stdin.read()
+        return
+    session_id = args[args.index("--session-id") + 1]
+    Path(os.environ["AED_TEST_SESSION_FILE"]).write_text(session_id)
+    # Model and effort arrive in one request.
     req = control("apply_flag_settings")
-    assert req["request"]["settings"] == {"effortLevel": "high", "ultracode": False}
+    assert req["request"]["settings"] == {
+        "model": "m-big", "effortLevel": "high", "ultracode": False}, req
+    assert switch("m-big", "sdk") == "allow"
     ok(req)
     settings("m-big", "high")
 
@@ -207,20 +219,24 @@ def claude_fixture():
     decision = ask(subtype="can_use_tool", tool_name="Bash", input={"command": "printf fixture-only"})
     assert decision["behavior"] == "deny", decision
     emit(type="assistant", parent_tool_use_id=None, message={
-        "model": "m-served", "content": [{"type": "text", "text": "fixture first result"}]})
+        "id": "msg-1", "model": "m-served",
+        "usage": {"input_tokens": 2, "cache_read_input_tokens": 900,
+                  "cache_creation_input_tokens": 40, "output_tokens": 7},
+        "content": [{"type": "text", "text": "fixture first result"}]})
     emit(type="result", subtype="success", is_error=False,
          usage={"input_tokens": 3, "output_tokens": 4})
     # After the turn AED re-reads the host and restores drifted settings.
     settings("m-big", "low")
     req = control("apply_flag_settings")
-    assert req["request"]["settings"]["effortLevel"] == "high"
+    assert req["request"]["settings"] == {"effortLevel": "high", "ultracode": False}, req
     ok(req)
     settings("m-big", "high")
     assert not sys.stdin.read()
 
 
 class Terminal:
-    def __init__(self, args, env=None, rows=30, columns=105):
+    def __init__(self, args, env=None, rows=30, columns=105, kitty=False):
+        self.kitty = kitty
         self.pid, self.fd = pty.fork()
         if not self.pid:
             self.resize(rows, columns, 0)
@@ -240,7 +256,11 @@ class Terminal:
         if not select.select([self.fd], [], [], timeout)[0]:
             return
         try:
-            self.raw.extend(os.read(self.fd, 65536))
+            data = os.read(self.fd, 65536)
+            self.raw.extend(data)
+            # Answer the keyboard protocol query as a terminal would.
+            if b"\x1b[c" in data:
+                os.write(self.fd, (b"\x1b[?1u" if self.kitty else b"") + b"\x1b[?62c")
         except OSError as error:
             if error.errno != errno.EIO:
                 raise
@@ -293,7 +313,9 @@ class SessionTests(unittest.TestCase):
         for host in ("codex", "claude"):
             Path(self.tmp, host).symlink_to(Path(__file__).resolve())
         env_path = str(Path(self.tmp)) + ":" + os.environ["PATH"]
-        self.env = {"PATH": env_path}
+        self.session_file = Path(self.tmp, "session-id")
+        self.env = {"PATH": env_path, "XDG_STATE_HOME": str(Path(self.tmp, "state")),
+                    "AED_TEST_SESSION_FILE": str(self.session_file)}
         self.event_path = Path(self.tmp, "events.jsonl")
 
     def open(self, *args, **kwargs):
@@ -338,9 +360,43 @@ class SessionTests(unittest.TestCase):
         terminal.finish(0)
         self.assertEqual(self.read_events()[-1]["state"]["strokes"], 3)
 
+    def test_kitty_keyboard_reports_repeats_exactly(self):
+        terminal = self.open("demo", "--initial", "50", "--cycle", "3600", "--events",
+                             str(self.event_path), kitty=True)
+        terminal.expect("50%")
+        terminal.send(b"\x1b[32u")  # Press
+        terminal.expect("56%")
+        terminal.send(b"\x1b[32;1:2u" * 5 + b"\x1b[32;1:3u")  # Repeats and release
+        terminal.send(b"\x1b[32u")  # A quick second press still counts.
+        terminal.expect("62%")
+        terminal.send(b"q")
+        terminal.finish(0)
+        self.assertEqual(self.read_events()[-1]["state"]["strokes"], 2)
+
+    def test_stove_burns_logs_over_time(self):
+        terminal = self.open("demo", "--instrument", "stove", "--initial", "50",
+                             "--events", str(self.event_path))
+        terminal.expect("ADD LOG")
+        terminal.send(b" ")
+        terminal.expect("catching")
+        for _ in range(3):
+            time.sleep(0.15)
+            terminal.send(b" ")
+        terminal.expect("FIREBOX FULL")
+        deadline = time.monotonic() + 8
+        while self.read_events()[-1]["energy_percent"] < 52:
+            self.assertLess(time.monotonic(), deadline, "the stove never released charge")
+            time.sleep(0.1)
+        terminal.send(b"q")
+        terminal.finish(0)
+        events = self.read_events()
+        self.assertEqual(events[-1]["state"]["strokes"], 3)
+        self.assertEqual(events[-1]["state"]["instrument"], "STOVE")
+
     def test_managed_boundary_and_rejected_transition(self):
         terminal = self.open("run", "codex", "--tiers", "model-a,model-b", "--initial",
-                             "0", "--grace", "1.5", "--cycle", "30", "--events",
+                             "0", "--grace", "1.5", "--cycle", "30", "--idle-drain", "100",
+                             "--events",
                              str(self.event_path), env=self.env)
         terminal.expect("LIVE")
         terminal.prompt("first confidential prompt")
@@ -397,11 +453,39 @@ class SessionTests(unittest.TestCase):
             time.sleep(0.05)
         terminal.send(b"q")
         terminal.finish(0)
-        host = self.read_events()[-1]["state"]["agent"]["state"]
+        events = self.read_events()
+        host = events[-1]["state"]["agent"]["state"]
         self.assertEqual(host["configured"], {"model": "m-big", "effort": "high"})
         self.assertEqual(host["observed_model"], "m-served")
         self.assertEqual(host["blocked_switches"], 1)
+        self.assertEqual(host["last_switch"]["to_model"], "m-big")
+        self.assertEqual(events[-1]["state"]["agent"]["last_call"],
+                         {"input": 2, "cache_read": 900, "cache_write": 40, "output": 7})
+        drains = {row["state"]["drain"] for row in events}
+        self.assertEqual(drains, {0.25, 1.0})
         self.assertNotIn("confidential", self.event_path.read_text())
+        session_id = self.session_file.read_text()
+        listed = json.loads(subprocess.check_output([BIN, "sessions", "--json"], env={
+            **os.environ, **self.env}))
+        self.assertEqual([row["session_id"] for row in listed], [session_id])
+
+        # Change the recorded deck and resume: AED restores it, never a fresh one.
+        record_path = Path(self.tmp, "state", "aed", "sessions", f"claude-{session_id}.json")
+        record = json.loads(record_path.read_text())
+        record["deck"].update(energy_percent=40.0, effort=0)
+        record_path.write_text(json.dumps(record))
+        refused = subprocess.run([BIN, "run", "claude", "--resume", "--tiers", "big"],
+                                 env={**os.environ, **self.env}, capture_output=True, text=True)
+        self.assertIn("keeps its tiers", refused.stderr)
+        resume_events = Path(self.tmp, "resume.jsonl")
+        terminal = self.open("run", "claude", "--resume", "--events", str(resume_events),
+                             env={**self.env, "AED_TEST_SESSION": session_id})
+        terminal.expect("LIVE · CLAUDE CODE")
+        terminal.send(b"\x03")
+        terminal.finish(130)
+        first = json.loads(resume_events.read_text().splitlines()[0])
+        self.assertEqual(first["state"]["target"], {"model": "m-big", "effort": "low"})
+        self.assertLessEqual(first["energy_percent"], 40.0)
 
     def test_claude_capability_commands_stay_with_the_deck(self):
         terminal = self.open("run", "claude", "--tiers", "big", env=self.env)
