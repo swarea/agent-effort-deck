@@ -80,19 +80,25 @@ aed run codex --tiers MODEL,MODEL       # IDs from aed models codex
 aed sessions                           # resumable managed sessions
 aed run claude --resume                # latest in this directory and native home
 aed run claude --fork-native SESSION   # carry a closed conversation into a new deck
-aed watch                              # follow it read-only from another pane
+aed watch claude:SESSION               # follow it read-only from another pane
 ```
 
 Press **Enter** to write and send a prompt. **Alt+Enter** inserts a line
 break. Use the arrow keys to edit and **Esc** to leave the composer with
 your draft. **Tab** shows the response, **F2** works the instrument while
 you type, **Y** or **N** answers a tool approval, and **Ctrl+C** closes
-the session. Outside the composer, **Esc** interrupts the agent.
+the session. **Alt+↑** and **Alt+↓** recall prompts within the current
+process. Outside the composer, **Esc** interrupts the agent.
+
+**F4** toggles an instrument-focused view with the current host status.
+**Tab** opens the conversation. **F3** opens provider details, including
+reported subscription or account rate-limit windows when available.
+Those windows are separate from AED charge.
 
 `--compact` keeps the gauge horizontal. `--monochrome` uses your
 terminal's foreground color, as does `NO_COLOR`. You can also disable
 animation with `--reduced-motion` or mouse reporting with `--no-mouse`.
-[40×16 compact Stove capture](docs/compact.gif)
+[40×16 compact Stove](docs/compact.gif) · [31×14 Stove with a separate damper control](docs/stove-narrow.gif)
 
 | | Claude Code | Codex |
 | --- | --- | --- |
@@ -115,6 +121,48 @@ native configuration directory for that invocation. AED also honors
 home as before. If a provider refuses a saved tier, resume with
 `--tiers` to replace it without refilling the deck. Codex uses your
 native sandbox, approval, and reviewer settings.
+
+## Save a deck policy
+
+`aed run claude` and `aed run codex` start on the effective native model.
+For a reusable multi-tier deck, add a preset to
+`$XDG_CONFIG_HOME/aed/config.toml` (default `~/.config/aed/config.toml`).
+Use the advertised IDs or aliases from `aed models HOST`, in the order
+you want the deck to use them.
+
+```toml
+[presets.standard]
+host = "claude"
+tiers = ["sonnet", "haiku"]
+
+[appearance]
+gauge = "auto"          # auto, horizontal, vertical
+palette = "auto"       # auto, terminal, monochrome
+view = "combined"      # combined, instrument
+motion = "normal"      # normal, reduced
+
+[appearance.colors]
+charge = "#79bcc6"
+warning = "#d99452"
+
+[controls]
+mouse = true
+```
+
+`aed presets` lists the policies. Start one with
+`aed run claude --preset standard`. A preset controls tier order only,
+and you select the native environment separately with `--host-home`.
+On resume, AED keeps the saved tiers unless you pass `--preset` or
+`--tiers`. An alias is resolved against the current catalog when you
+select a policy. Use a resolved ID when you want to pin a model.
+
+The file is optional. Presentation flags such as `--gauge horizontal`,
+`--instrument-only`, and `--palette monochrome` override the file for
+that invocation. The `auto` palette uses the terminal's available colors,
+including custom semantic colors on 256-color and truecolor terminals.
+The `terminal` palette uses the standard terminal colors. `NO_COLOR`
+takes precedence over both. Appearance and control settings leave the
+deck policy and native agent settings intact.
 
 ## How the deck behaves
 
@@ -149,7 +197,8 @@ per-call token counts, without prompts or replies. Session records live in
 
 ```sh
 scripts/check.sh                       # format, lint, unit and terminal tests
-scripts/package.sh --snapshot          # archive, checksum and a smoke test
+scripts/package.sh --snapshot          # build for the Rust host target
+scripts/package.sh --snapshot --target x86_64-unknown-linux-musl # static Linux
 ```
 
 `scripts/package.sh` builds from a clean committed tree, includes the

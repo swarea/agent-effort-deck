@@ -1,5 +1,6 @@
 mod claude;
 mod codex;
+mod config;
 mod engine;
 mod instrument;
 mod session;
@@ -25,8 +26,10 @@ Usage
   aed models [claude|codex] [--json]  List a host's advertised catalog (default: codex)
   aed run claude [OPTIONS]         Open a managed Claude Code session
   aed run codex [OPTIONS]          Open a managed Codex thread
+  aed presets [--json]             List named tier policies
   aed sessions [--json]            List resumable managed sessions
-  aed watch [SESSION] [--json]     Follow a managed session read-only, from
+  aed watch [HOST:ID] [--json] [--once]
+                                   Follow a managed session read-only, from
                                    another pane or a script
 
 Options
@@ -36,6 +39,7 @@ Options
                           rate (default: pump)
   --tiers MODEL,MODEL,...  Host model tiers, in descending order
                           (default: one model from the current native configuration)
+  --preset NAME            Use an ordered tier policy from aed/config.toml
   --host-home DIRECTORY   Use a native config directory for this invocation
                           (also supported by aed models)
   --cycle SECONDS         Time to drain a full tier while the agent works (default: 90)
@@ -49,22 +53,37 @@ Options
   --fork-native SESSION   Fork a closed native Claude Code session into a new deck
   --events PATH           Write a new local JSON Lines file of resource and host events
   --label TEXT            Name the run in the event log's header
-  --compact               Keep the charge gauge horizontal
+  --gauge auto|vertical|horizontal
+  --palette auto|terminal|monochrome
+  --motion normal|reduced
+  --instrument-only       Open the focused instrument view (F4 toggles it)
+  --combined              Start with the instrument and conversation
+  --compact              Keep the charge gauge horizontal
   --monochrome            Use the terminal's foreground color
   --reduced-motion        Remove the instrument animation
-  --no-mouse              Use keyboard controls and keep terminal mouse selection
+  --mouse, --no-mouse     Enable or disable mouse controls
   -h, --help              Show help
   -V, --version           Show version
 
 Space works the instrument. Enter opens the agent prompt. Tab switches views.
+F3 opens provider details. F4 toggles the focused instrument view.
 ";
 
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 enum Host {
     Claude,
     Codex,
 }
 
 impl Host {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+        }
+    }
+
     fn environment(&self, selected: Option<&std::path::Path>) -> Result<store::NativeEnvironment> {
         match self {
             Self::Claude => claude::environment(selected),
@@ -76,6 +95,7 @@ impl Host {
 struct Options {
     tuning: Tuning,
     tiers: Vec<String>,
+    preset: Option<String>,
     host_home: Option<PathBuf>,
     environment: Option<store::NativeEnvironment>,
     instrument: Option<instrument::Kind>,
@@ -92,19 +112,20 @@ struct Options {
     events: Option<PathBuf>,
     /// A short label for the run, recorded in the event log's header.
     label: Option<String>,
-    reduced_motion: bool,
-    compact: bool,
-    monochrome: bool,
-    no_mouse: bool,
+    appearance: config::Appearance,
+    mouse: bool,
     json: bool,
 }
 
 pub const DEFAULT_IDLE_DRAIN: f64 = 25.0;
 
-fn parse_options(args: &[String], live: bool) -> Result<Options> {
+fn parse_options(args: &[String], host: Option<Host>) -> Result<Options> {
+    let live = host.is_some();
+    let config = config::Config::load()?;
     let mut options = Options {
         tuning: Tuning::default(),
         tiers: Vec::new(),
+        preset: None,
         host_home: None,
         environment: None,
         instrument: None,
@@ -116,10 +137,8 @@ fn parse_options(args: &[String], live: bool) -> Result<Options> {
         instrument_state: None,
         lock: None,
         events: None,
-        reduced_motion: false,
-        compact: false,
-        monochrome: false,
-        no_mouse: false,
+        appearance: config.appearance,
+        mouse: config.controls.mouse,
         json: false,
     };
     let mut args = args.iter().peekable();
@@ -146,10 +165,37 @@ fn parse_options(args: &[String], live: bool) -> Result<Options> {
         };
         match arg.as_str() {
             "--json" if !live => options.json = true,
-            "--reduced-motion" => options.reduced_motion = true,
-            "--compact" => options.compact = true,
-            "--monochrome" => options.monochrome = true,
-            "--no-mouse" => options.no_mouse = true,
+            "--reduced-motion" => options.appearance.motion = config::Motion::Reduced,
+            "--compact" => options.appearance.gauge = config::GaugeStyle::Horizontal,
+            "--monochrome" => options.appearance.palette = config::Palette::Monochrome,
+            "--instrument-only" => options.appearance.view = config::View::Instrument,
+            "--combined" => options.appearance.view = config::View::Combined,
+            "--no-mouse" => options.mouse = false,
+            "--mouse" => options.mouse = true,
+            "--gauge" => {
+                options.appearance.gauge = match value()?.as_str() {
+                    "auto" => config::GaugeStyle::Auto,
+                    "vertical" => config::GaugeStyle::Vertical,
+                    "horizontal" => config::GaugeStyle::Horizontal,
+                    _ => bail!("--gauge must be auto, vertical or horizontal"),
+                };
+            }
+            "--palette" => {
+                options.appearance.palette = match value()?.as_str() {
+                    "auto" => config::Palette::Auto,
+                    "terminal" => config::Palette::Terminal,
+                    "monochrome" => config::Palette::Monochrome,
+                    _ => bail!("--palette must be auto, terminal or monochrome"),
+                };
+            }
+            "--motion" => {
+                options.appearance.motion = match value()?.as_str() {
+                    "normal" => config::Motion::Normal,
+                    "reduced" => config::Motion::Reduced,
+                    _ => bail!("--motion must be normal or reduced"),
+                };
+            }
+            "--preset" if live => options.preset = Some(value()?.clone()),
             "--cycle" => options.tuning.cycle_seconds = number(value()?)?,
             "--stroke" => options.tuning.stroke_percent = number(value()?)?,
             "--grace" => options.tuning.grace_seconds = number(value()?)?,
@@ -192,6 +238,23 @@ fn parse_options(args: &[String], live: bool) -> Result<Options> {
             }
             _ => bail!("unknown option {arg}; see aed --help"),
         }
+    }
+    if let Some(name) = &options.preset {
+        ensure!(
+            options.tiers.is_empty(),
+            "choose either --preset or --tiers"
+        );
+        let preset = config
+            .presets
+            .get(name)
+            .with_context(|| format!("unknown preset {name:?}; see aed presets"))?;
+        ensure!(
+            Some(preset.host) == host,
+            "preset {name} is for {}; use aed run {} --preset {name}",
+            preset.host.name(),
+            preset.host.name()
+        );
+        options.tiers.clone_from(&preset.tiers);
     }
     options.tuning.validate()?;
     ensure!(
@@ -252,7 +315,7 @@ fn run() -> Result<i32> {
             }
             let host = if claude { Host::Claude } else { Host::Codex };
             let environment = host.environment(home.as_deref())?;
-            let rows: Vec<(String, Vec<String>)> = if claude {
+            let rows: Vec<(String, Vec<String>, bool)> = if claude {
                 let models = claude::models(&environment)?;
                 if machine {
                     println!("{}", serde_json::to_string_pretty(&models)?);
@@ -265,7 +328,11 @@ fn run() -> Result<i32> {
                             Some(id) if *id != model.value => format!("{} ({id})", model.value),
                             _ => model.value,
                         };
-                        (name, model.supported_effort_levels.unwrap_or_default())
+                        (
+                            name,
+                            model.supported_effort_levels.unwrap_or_default(),
+                            false,
+                        )
                     })
                     .collect()
             } else {
@@ -277,31 +344,68 @@ fn run() -> Result<i32> {
                 models
                     .into_iter()
                     .map(|model| {
-                        let efforts = model
+                        let efforts = model.managed_efforts().map(str::to_owned).collect();
+                        let excludes_effort = model
                             .supported_reasoning_efforts
-                            .into_iter()
-                            .map(|entry| entry.reasoning_effort)
-                            .collect();
-                        (model.model, efforts)
+                            .iter()
+                            .any(|effort| effort.reasoning_effort == "ultra");
+                        let name = if model.is_default {
+                            format!("{} (catalog default)", model.model)
+                        } else {
+                            model.model
+                        };
+                        (name, efforts, excludes_effort)
                     })
                     .collect()
             };
-            for (model, efforts) in rows {
-                let levels = if efforts.is_empty() {
-                    "effort unreported".into()
-                } else {
-                    efforts.join("  ")
+            for (model, efforts, has_excluded) in rows {
+                let levels = match efforts.as_slice() {
+                    [] if has_excluded => "no governed effort".into(),
+                    [] => "effort unreported".into(),
+                    [fixed] => format!("{fixed} (fixed)"),
+                    _ => efforts.join("  "),
                 };
-                println!("{model}  {levels}");
+                let note = if has_excluded {
+                    "  · ultra excluded"
+                } else {
+                    ""
+                };
+                println!("{model}  {levels}{note}");
             }
             return Ok(0);
         }
         Some("watch") => {
-            let rest = &args[1..];
-            let json_lines = rest.iter().any(|arg| arg == "--json");
-            let ids: Vec<_> = rest.iter().filter(|arg| *arg != "--json").collect();
-            ensure!(ids.len() <= 1, "usage: aed watch [SESSION] [--json]");
-            return watch::run(ids.first().map(|id| id.as_str()), json_lines);
+            let mut json = false;
+            let mut once = false;
+            let mut id = None;
+            for arg in &args[1..] {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    "--once" => once = true,
+                    value if !value.starts_with('-') && id.is_none() => id = Some(value),
+                    _ => bail!("usage: aed watch [HOST:ID] [--json] [--once]"),
+                }
+            }
+            return watch::run(id, json, once);
+        }
+        Some("presets") => {
+            let machine = matches!(&args[1..], [arg] if arg == "--json");
+            ensure!(args.len() == 1 || machine, "usage: aed presets [--json]");
+            let presets = config::Config::load()?.presets;
+            if machine {
+                println!("{}", serde_json::to_string_pretty(&presets)?);
+            } else if presets.is_empty() {
+                println!("No presets. Add one to aed/config.toml in your user config directory.");
+            } else {
+                for (name, preset) in presets {
+                    println!(
+                        "{name}  {}  {}",
+                        preset.host.name(),
+                        preset.tiers.join(" → ")
+                    );
+                }
+            }
+            return Ok(0);
         }
         Some("sessions") => {
             let machine = matches!(&args[1..], [arg] if arg == "--json");
@@ -316,14 +420,23 @@ fn run() -> Result<i32> {
                     let tier = &record.tiers[record.deck.tier];
                     let age = store::now_unix().saturating_sub(record.updated_unix);
                     println!(
-                        "{}  {}  {} / {} {:.0}%  {} ago  {}",
-                        record.native_id,
+                        "{}:{}  {} / {} {:.0}%  {}  {} ago  {}{}",
                         record.host,
+                        record.native_id,
                         tier.model,
                         tier.efforts[record.deck.effort],
                         record.deck.charge_percent,
+                        if store::holder(&record.host, &record.native_id).is_some() {
+                            "open"
+                        } else {
+                            "closed"
+                        },
                         ago(age),
-                        record.cwd.display()
+                        record.cwd.display(),
+                        record.environment.as_ref().map_or_else(
+                            || "  [native home unrecorded]".into(),
+                            |environment| format!("  [{}]", environment.home.display()),
+                        ),
                     );
                 }
             }
@@ -332,7 +445,7 @@ fn run() -> Result<i32> {
         Some(arg) if !arg.starts_with('-') => bail!("unknown command; see aed --help"),
         _ => None,
     };
-    let mut options = parse_options(&args, host.is_some())?;
+    let mut options = parse_options(&args, host)?;
     if options.json {
         let deck = Deck::demo(options.tuning)?;
         println!(
@@ -380,10 +493,7 @@ fn run() -> Result<i32> {
                 "a resumed session keeps its timing and idle drain"
             );
             let cwd = std::env::current_dir()?;
-            let name = match host {
-                Host::Claude => "claude",
-                Host::Codex => "codex",
-            };
+            let name = host.name();
             let environment = options.environment.as_ref().expect("live environment");
             let record = store::find(name, id.as_deref(), &cwd, environment)?;
             options.lock = Some(store::Lock::acquire(name, &record.native_id)?);

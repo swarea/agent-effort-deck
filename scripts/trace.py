@@ -151,6 +151,12 @@ def summarise(header, rows):
         last_model = model
 
     strokes = rows[-1]["state"].get("strokes", 0) - rows[0]["state"].get("strokes", 0)
+    actions_by_activity = defaultdict(int)
+    for before, after in zip(rows, rows[1:]):
+        count = after["state"].get("strokes", 0) - before["state"].get("strokes", 0)
+        if count > 0:
+            activity = host_state(after).get("activity") or after["state"].get("mode", "unknown")
+            actions_by_activity[activity] += count
     final = rows[-1]["state"].get("agent") or {}
     usage = {}
     for row in rows:
@@ -165,6 +171,7 @@ def summarise(header, rows):
         "run": header or {"schema": 0},
         "duration_s": round(duration, 2),
         "operator_actions": strokes,
+        "operator_actions_by_activity": dict(actions_by_activity),
         "operator_actions_per_minute": round(strokes / (duration / 60), 2),
         "residency_share": {view: share(table) for view, table in residency.items() if table},
         "observed_mismatch_share": round(mismatch / duration, 4),
@@ -298,6 +305,8 @@ def main(argv):
         return
     print(f'{summary["duration_s"]} s · {summary["operator_actions"]} operator actions '
           f'({summary["operator_actions_per_minute"]}/min)')
+    if summary["operator_actions_by_activity"]:
+        print("  actions: " + ", ".join(f"{activity} {n}" for activity, n in summary["operator_actions_by_activity"].items()))
     for view, table in summary["residency_share"].items():
         print(f"{view:>9}: " + ", ".join(f"{k} {v:.0%}" for k, v in table.items()))
     if summary["host_activity_share"]:

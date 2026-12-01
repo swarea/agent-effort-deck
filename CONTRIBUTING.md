@@ -31,7 +31,8 @@ models and settings, and what the run does not establish.
 | `src/session.rs` | What every host adapter shares: the process pipe, operator-facing session state, AED's agent tools, the `Agent` trait. |
 | `src/claude.rs`, `src/codex.rs` | Everything host-specific: launch, catalog, configuration and confirmation, protocol messages, usage, versions. |
 | `src/store.rs` | Session records for `--resume`. |
-| `src/tui.rs` | Rendering and input. It reads `HostState`, never a host protocol. |
+| `src/tui.rs` | Rendering and input. It uses host state and adapter-provided readouts. |
+| `src/config.rs` | User appearance, controls and reusable tier lists. |
 
 ## When a host changes
 
@@ -55,8 +56,8 @@ usually touches only those:
 version, start time, host or simulation, tiers, timing, instrument, label)
 followed by one line per state change. `scripts/trace.py LOG` summarises
 it: operator actions, how long the deck spent at each capability as
-targeted, confirmed by the host and observed in responses, critical and
-exhausted time, provider blocks by reported kind, how long each change took to be confirmed and then seen in
+targeted, confirmed by the host and observed in responses, operator actions by
+host activity, critical and exhausted time, provider blocks by reported kind, how long each change took to be confirmed and then seen in
 a response, and the host's own usage totals. `--svg OUT.svg` draws the
 same run as a self-contained trajectory, and `--json` prints the summary
 for tabulating repeated runs. Keep a task's verification beside its log,
@@ -83,7 +84,8 @@ it only when the session view changes.
 
 ## Packaging
 
-`scripts/package.sh --snapshot` builds an archive for the host target, or
-`--target x86_64-unknown-linux-musl` for a static Linux binary, from a
+`scripts/package.sh --snapshot` defaults to the Rust host target (usually
+GNU on Linux). Pass `--target x86_64-unknown-linux-musl` to verify and
+package the static Linux build. Both build from a
 clean committed tree. It verifies the archive outside the checkout. Do
 not upload the result; there is no release yet.

@@ -170,6 +170,7 @@ impl Instrument {
             } => {
                 (0.0..=FIREBOX_PERCENT + 1e-9).contains(fuel_percent)
                     && kindling.len() <= 3
+                    && fuel_percent + kindling.len() as f64 * LOG_PERCENT <= FIREBOX_PERCENT + 1e-9
                     && kindling
                         .iter()
                         .all(|wait| (0.0..=IGNITION_SECONDS).contains(wait))
@@ -329,8 +330,12 @@ impl Instrument {
         let total = elapsed.as_secs_f64();
         let mut left = total;
         let mut released = 0.0;
-        // Burn piecewise between ignitions so the result is independent of tick size.
-        while left > 0.0 {
+        // Each iteration consumes the remainder or at least one pending
+        // ignition. The bounded firebox puts a hard limit on these splits.
+        for _ in 0..=kindling.len() {
+            if left <= 0.0 {
+                break;
+            }
             let next = kindling.iter().copied().fold(f64::INFINITY, f64::min);
             let span = next.min(left);
             let burned = *fuel_percent * -(-span / burn_seconds).exp_m1();
@@ -543,6 +548,29 @@ mod tests {
             };
             assert!(apart <= 125, "{frame} ms frames: {other:?} vs {steady:?}");
         }
+    }
+
+    #[test]
+    fn a_full_firebox_can_prepare_a_promotion_while_drain_is_paused() {
+        let tuning = Tuning {
+            cycle_seconds: 18.0,
+            grace_seconds: 2.0,
+            ..Tuning::default()
+        };
+        let mut deck = Deck::demo(tuning).unwrap();
+        let mut stove = Instrument::new(Kind::Stove, tuning);
+        advance(&mut deck, &mut stove, Duration::from_secs(20), 1.0);
+        assert_eq!(deck.target().model, "Sonnet");
+        for _ in 0..3 {
+            assert_eq!(stove.actuate(&mut deck), Response::Accepted);
+        }
+        assert_eq!(stove.actuate(&mut deck), Response::Full);
+        advance(&mut deck, &mut stove, Duration::from_millis(3_000), 0.0);
+        assert_eq!(deck.target().model, "Sonnet");
+        assert!((stove.stored_percent() - FIREBOX_PERCENT).abs() < 1e-8);
+        advance(&mut deck, &mut stove, Duration::from_secs(2), 0.0);
+        assert_eq!(deck.target().model, "Opus");
+        assert!(stove.stored_percent() < FIREBOX_PERCENT - 18.0);
     }
 
     #[test]

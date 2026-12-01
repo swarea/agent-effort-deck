@@ -155,6 +155,45 @@ pub fn save(record: &Record) -> Result<()> {
     Ok(())
 }
 
+fn parse_record(path: &Path, text: &str) -> Result<Record> {
+    let record: Record = serde_json::from_str(text)?;
+    anyhow::ensure!(
+        file_name(&record.host, &record.native_id)?
+            == path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(""),
+        "saved session has a different identity from its file"
+    );
+    anyhow::ensure!(
+        record.version == 1,
+        "unsupported session record version {}",
+        record.version
+    );
+    Deck::restore(record.tiers.clone(), record.tuning, record.deck)?;
+    anyhow::ensure!(
+        (0.0..=100.0).contains(&record.idle_drain_percent)
+            && record
+                .instrument_state
+                .as_ref()
+                .is_none_or(Instrument::valid),
+        "invalid saved idle drain or instrument state"
+    );
+    Ok(record)
+}
+
+pub fn read(host: &str, native_id: &str) -> Result<Option<Record>> {
+    let path = dir()?.join(file_name(host, native_id)?);
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+    };
+    parse_record(&path, &text)
+        .map(Some)
+        .with_context(|| format!("read {}", path.display()))
+}
+
 pub fn list() -> Result<Vec<Record>> {
     let dir = dir()?;
     let mut records = Vec::new();
@@ -163,25 +202,24 @@ pub fn list() -> Result<Vec<Record>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(records),
         Err(error) => return Err(error).with_context(|| format!("read {}", dir.display())),
     };
+    let mut ordered = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().is_some_and(|ext| ext == "json")
             && let Ok(text) = fs::read_to_string(&path)
-            && let Ok(record) = serde_json::from_str::<Record>(&text)
-            && file_name(&record.host, &record.native_id).ok().as_deref()
-                == path.file_name().and_then(|name| name.to_str())
-            && record.version == 1
-            && Deck::restore(record.tiers.clone(), record.tuning, record.deck).is_ok()
-            && (0.0..=100.0).contains(&record.idle_drain_percent)
-            && record
-                .instrument_state
-                .as_ref()
-                .is_none_or(Instrument::valid)
+            && let Ok(record) = parse_record(&path, &text)
         {
-            records.push(record);
+            let modified = entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .ok();
+            ordered.push((modified, record));
         }
     }
-    records.sort_by_key(|record| std::cmp::Reverse(record.updated_unix));
+    ordered.sort_by(|(a_time, a), (b_time, b)| {
+        (b.updated_unix, b_time, &b.native_id).cmp(&(a.updated_unix, a_time, &a.native_id))
+    });
+    records.extend(ordered.into_iter().map(|(_, record)| record));
     Ok(records)
 }
 
@@ -192,25 +230,24 @@ pub fn find(
     cwd: &Path,
     environment: &NativeEnvironment,
 ) -> Result<Record> {
-    let records = list()?;
     let found = match session_id {
-        Some(id) => records
-            .into_iter()
-            .find(|record| record.host == host && record.native_id == id),
-        None => {
-            let mut candidates = records
-                .into_iter()
-                .filter(|record| record.host == host && record.cwd == cwd);
-            let mut legacy = None;
-            candidates
-                .find(|record| {
-                    if record.environment.is_none() && legacy.is_none() {
-                        legacy = Some(record.clone());
-                    }
-                    record.environment.as_ref() == Some(environment)
-                })
-                .or(legacy)
+        Some(id) => {
+            let id = if let Some((selected_host, id)) = id.split_once(':') {
+                anyhow::ensure!(
+                    selected_host == host,
+                    "session {id} belongs to {selected_host}; use aed run {selected_host}"
+                );
+                id
+            } else {
+                id
+            };
+            read(host, id)?
         }
+        None => list()?.into_iter().find(|record| {
+            record.host == host
+                && record.cwd == cwd
+                && record.environment.as_ref() == Some(environment)
+        }),
     };
     match (found, session_id) {
         (Some(record), _) => {
@@ -219,7 +256,7 @@ pub fn find(
                     .environment
                     .as_ref()
                     .is_none_or(|saved| saved == environment),
-                "session {} uses a different native home; select {} with --host-home or restore its native environment",
+                "session {} uses a different native home; restore its native environment ({})",
                 record.native_id,
                 record.environment.as_ref().unwrap().home.display()
             );

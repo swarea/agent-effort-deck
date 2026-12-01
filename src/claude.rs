@@ -20,7 +20,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     process::Command,
     sync::{Arc, atomic::AtomicUsize},
     time::Instant,
@@ -71,6 +71,30 @@ struct Config {
     deadline: Instant,
 }
 
+#[derive(Default)]
+struct Provider {
+    subscription: Option<String>,
+    reading: Option<(String, Instant)>,
+    note: Option<&'static str>,
+    windows: BTreeMap<String, UsageWindow>,
+    last_event: Option<RateEvent>,
+}
+
+#[derive(Deserialize)]
+struct UsageWindow {
+    utilization: Option<f64>,
+    resets_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RateEvent {
+    status: String,
+    rate_limit_type: Option<String>,
+    resets_at: Option<u64>,
+    overage_status: Option<String>,
+}
+
 pub struct Live {
     pipe: Pipe,
     next_id: u64,
@@ -101,6 +125,7 @@ pub struct Live {
     unguarded_switches: u64,
     host_issue: Option<HostIssue>,
     routing: NativeRouting,
+    provider: Provider,
     ui: Session,
 }
 
@@ -189,6 +214,7 @@ impl Live {
             unguarded_switches: 0,
             host_issue: None,
             routing: NativeRouting::default(),
+            provider: Provider::default(),
             ui: Session::default(),
         };
         let id = live.control(json!({
@@ -227,6 +253,9 @@ impl Live {
         };
         let (mut live, reply) = Self::connect(launch, environment, Some(shutdown))?;
         live.routing.provider = reply["account"]["apiProvider"].as_str().map(str::to_owned);
+        live.provider.subscription = reply["account"]["subscriptionType"]
+            .as_str()
+            .map(str::to_owned);
         if let Some(record) = resume {
             record.routing.verify(&live.routing)?;
         }
@@ -415,6 +444,37 @@ impl Live {
                 let response = &message["response"];
                 let id = &response["request_id"];
                 if self
+                    .provider
+                    .reading
+                    .as_ref()
+                    .is_some_and(|(wait, _)| id == wait)
+                {
+                    self.provider.reading = None;
+                    match control_result(response) {
+                        Ok(result) => {
+                            self.provider.windows.clear();
+                            if result["rate_limits_available"] == true
+                                && let Some(windows) = result["rate_limits"].as_object()
+                            {
+                                for (name, value) in windows {
+                                    if let Ok(window) =
+                                        serde_json::from_value::<UsageWindow>(value.clone())
+                                    {
+                                        self.provider.windows.insert(name.clone(), window);
+                                    }
+                                }
+                            }
+                            self.provider.note =
+                                self.provider.windows.is_empty().then_some(
+                                    "Claude Code reported no subscription usage windows.",
+                                );
+                        }
+                        Err(_) => {
+                            self.provider.note =
+                                Some("Claude Code could not read subscription usage.")
+                        }
+                    }
+                } else if self
                     .config
                     .as_ref()
                     .is_some_and(|config| *id == config.waiting)
@@ -455,6 +515,12 @@ impl Live {
                         self.ui.notice = "Claude Code reported a model refusal fallback.".into();
                     }
                     _ => {}
+                }
+                Ok(())
+            }
+            Some("rate_limit_event") => {
+                if let Ok(event) = serde_json::from_value(message["rate_limit_info"].clone()) {
+                    self.provider.last_event = Some(event);
                 }
                 Ok(())
             }
@@ -764,6 +830,60 @@ impl Agent for Live {
         &self.routing
     }
 
+    fn provider_details(&self) -> Vec<String> {
+        let mut lines = vec![format!(
+            "Provider  {}",
+            self.routing.provider.as_deref().unwrap_or("unreported")
+        )];
+        if let Some(plan) = &self.provider.subscription {
+            lines.push(format!("Subscription  {plan}"));
+        }
+        if let Some(issue) = &self.host_issue {
+            lines.push(issue.notice("Claude Code"));
+        }
+        if let Some(event) = &self.provider.last_event {
+            let kind = event.rate_limit_type.as_deref().unwrap_or("rate limit");
+            let reset = event.resets_at.map_or_else(String::new, |epoch| {
+                format!(" · {}", crate::session::reset_remaining(epoch))
+            });
+            lines.push(format!("Last event  {kind} · {}{reset}", event.status));
+            if let Some(status) = &event.overage_status {
+                lines.push(format!("Overage status  {status}"));
+            }
+        }
+        for (name, window) in &self.provider.windows {
+            let usage = window.utilization.map_or_else(
+                || "utilization unreported".into(),
+                |value| format!("{value:.1}% used"),
+            );
+            let reset = window
+                .resets_at
+                .as_ref()
+                .map_or_else(String::new, |time| format!(" · resets {time}"));
+            lines.push(format!("{name}  {usage}{reset}"));
+        }
+        if self.provider.reading.is_some() {
+            lines.push("Reading Claude Code subscription usage…".into());
+        } else if let Some(note) = self.provider.note {
+            lines.push(note.into());
+        }
+        lines
+    }
+
+    fn refresh_provider_details(&mut self) -> Result<()> {
+        if self.provider.reading.is_some() {
+            return Ok(());
+        }
+        if self.provider.subscription.is_some() {
+            let id = self.control(json!({"subtype":"get_usage", "skip_behaviors":true}))?;
+            self.provider.reading = Some((id, Instant::now() + RPC_TIMEOUT));
+        } else {
+            self.provider.note =
+                Some("Claude Code did not report a subscription for this session.");
+        }
+        Ok(())
+    }
+
     fn activity(&self) -> Activity {
         if self.host_issue.as_ref().is_some_and(HostIssue::blocks_work) {
             Activity::Blocked
@@ -833,6 +953,15 @@ impl Agent for Live {
             }
         }
         if self
+            .provider
+            .reading
+            .as_ref()
+            .is_some_and(|(_, deadline)| Instant::now() >= *deadline)
+        {
+            self.provider.reading = None;
+            self.provider.note = Some("Claude Code did not reply to the subscription usage read.");
+        }
+        if self
             .config
             .as_ref()
             .is_some_and(|config| Instant::now() >= config.deadline)
@@ -848,7 +977,13 @@ impl Agent for Live {
         {
             self.refused = None;
         }
-        if self.config.is_none() && self.confirmed != target && self.refused.is_none() && !exhausted
+        let can_configure =
+            self.queued.is_some() || !self.host_issue.as_ref().is_some_and(HostIssue::blocks_work);
+        if self.config.is_none()
+            && self.confirmed != target
+            && self.refused.is_none()
+            && !exhausted
+            && can_configure
         {
             self.begin_config(target.clone())?;
         }

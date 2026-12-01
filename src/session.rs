@@ -282,6 +282,7 @@ impl HostIssue {
             "usage_limit"
                 | "rate_limit"
                 | "auth"
+                | "auth_changed"
                 | "billing"
                 | "model_unavailable"
                 | "overloaded"
@@ -295,6 +296,7 @@ impl HostIssue {
             "rate_limit" => "Rate limited",
             "overloaded" => "Provider overloaded",
             "auth" => "Sign-in or authorization failed",
+            "auth_changed" => "Authentication changed. Reopen with the original native environment",
             "billing" => "Billing or account problem",
             "context_limit" => "Context window full",
             "connection" => "Connection to the provider failed",
@@ -531,7 +533,7 @@ pub fn resumed_deck(
             .map(|tier| tier.model.as_str())
             .collect();
         return Err(anyhow!(
-            "{host} no longer offers the recorded tiers ({}) with the same effort levels; resume with --tiers to choose new ones",
+            "{host} no longer offers the recorded tiers ({}) with the same effort levels; resume with --tiers or --preset to choose new ones",
             models.join(", ")
         ));
     }
@@ -543,12 +545,26 @@ pub fn status(deck: &Deck, host: &HostState, note: &str) -> Value {
 }
 
 /// A managed agent session driven by the terminal instrument.
+/// Render a native epoch-second reset as time remaining, without using it to
+/// infer whether the provider will accept another request.
+pub fn reset_remaining(reset: u64) -> String {
+    let seconds = reset.saturating_sub(crate::store::now_unix());
+    match seconds {
+        0 => "reset time passed".into(),
+        1..=59 => format!("resets in {seconds}s"),
+        60..=3599 => format!("resets in {}m", seconds.div_ceil(60)),
+        _ => format!("resets in {}h {}m", seconds / 3600, seconds % 3600 / 60),
+    }
+}
+
 pub trait Agent {
     fn name(&self) -> &'static str;
     fn ui(&self) -> &Session;
     fn ui_mut(&mut self) -> &mut Session;
     fn ready(&self) -> bool;
     fn routing(&self) -> &crate::store::NativeRouting;
+    fn provider_details(&self) -> Vec<String>;
+    fn refresh_provider_details(&mut self) -> Result<()>;
     fn activity(&self) -> Activity;
     fn state(&self, deck: &Deck) -> HostState;
     fn submit(&mut self, deck: &Deck, prompt: String) -> Result<()>;

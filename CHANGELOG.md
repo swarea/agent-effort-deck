@@ -4,6 +4,12 @@
 
 The first version, not yet released.
 
+- Save named host-specific tier policies and presentation preferences.
+- Inspect native provider and rate-limit details on demand. Retain account
+  sign-out across buffered turn output.
+- Focus the instrument, recall recent prompts and select observers by
+  qualified session ID.
+
 - Start on the native configured model and select alternate native homes
   per invocation. Fork a closed Claude Code conversation into a new deck.
 - Inherit Codex's native execution and approval settings. Pause drain when

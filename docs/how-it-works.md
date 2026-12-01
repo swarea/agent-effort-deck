@@ -156,12 +156,30 @@ Code with an `error` kind on a response and `api_retry` while it retries,
 Codex with an `error` notification carrying `codexErrorInfo` and
 `willRetry`. AED shows the host's code with a plain grouping (usage limit,
 rate limit, overloaded, sign-in, billing, context window, connection,
-provider error, model unavailable), so an outage is not mistaken for the
-agent's behaviour at a lower tier. A failed Codex turn can also carry its
+provider error, model unavailable). Claude defers automatic settings
+changes during a provider block. When work can resume, AED takes the
+current deck target. The operator can retry a failed turn with a new
+submission. Fuel and spring tension still release in real time, and a
+surplus can promote the target while the provider is unavailable.
+
+A failed Codex turn can also carry its
 own structured error. On startup AED uses `account/read` without refreshing
-tokens to detect missing required sign-in. Account mode and rate-limit
-snapshots are separate from the model catalog. AED opens no login flow and
-does not poll the provider's quota.
+tokens to detect missing required sign-in. An explicit sign-out blocks
+new turns, even if a previous turn still has output to deliver. A
+notification for the original authentication kind can clear sign-out.
+If the host reports a change from ChatGPT to API-key authentication or
+vice versa, AED requires reopening the native environment.
+
+The **F3** details view displays the native provider and account metadata
+when reported. Codex uses `account/rateLimits/read` on demand and keeps
+per-bucket updates from `account/rateLimits/updated`. Claude displays
+`rate_limit_event` notifications and can request the subscription
+windows from `get_usage` when the host supports it. The display uses
+the latest reported values. Reset timestamps and usage percentages
+give context. Turn outcomes and explicit authentication updates
+determine when work can proceed. Plan labels and quota windows stay in
+memory for the view. The session file retains only the native routing
+information needed for resume.
 
 On exit AED closes the host's input and waits for it to finish, then asks
 its process group to terminate, and kills it only if it is still running.
@@ -183,7 +201,7 @@ either. Deck and instrument time do not pass while AED is closed, and a
 critical state resumes with the seconds it had left. Explicitly choosing a
 different instrument on resume clears the previous instrument's stored
 supply. Timing stays as recorded. So do the tiers, unless you pass
-`--tiers` to choose a replacement. The deck keeps its charge and stays on
+`--tiers` or `--preset` to choose a replacement. The deck keeps its charge and stays on
 the current model if it appears in the replacement. Otherwise it uses the
 same tier position, or the last tier if the policy is shorter. AED
 recomputes effort for the selected tier. Use this to recover when a
@@ -194,17 +212,25 @@ location. `--host-home` sets `CLAUDE_CONFIG_DIR` or `CODEX_HOME` in the
 child process. AED also checks the reported provider and, for Codex, the
 authentication kind when available. Account identity within the same
 native environment remains under the host's control. Older records
-acquire this metadata on their next save.
+acquire this metadata on their next save. Select an older record
+explicitly by ID when its native home is unrecorded.
 
 On Unix the governing process holds an exclusive file lock beside the
 record. The operating system releases it when that process exits. AED
 holds it until the host has shut down.
 
-`aed watch [ID]` follows a session from another pane or a script: the deck
-target, the host's confirmed settings and served model, the instrument's
-stored supply, an open request, and whether an AED process holds the
-session. `--json` writes one line per change. The governing AED keeps the
-record current, and the observer reads it and the lock file.
+`aed sessions` lists qualified `HOST:ID` selectors, native homes and open
+status. Pass a selector to `aed watch` or to `aed run HOST --resume`.
+Without a selector, `watch` prefers the one open session in this
+directory and native environments, then the most recently saved session
+if none is open. It asks for a selector when several are open.
+
+The observer reads the exact selected record and its lock. `--json`
+writes one line per change and `--once` returns a single snapshot. The
+interactive instrument view in the owning AED is available with
+`--instrument-only` or **F4**. Operator supply stays on that terminal's
+input path. A local writable endpoint available to the same operating
+system user would also be callable through the managed agent's shell.
 
 ## Moving between native and managed work
 
@@ -250,6 +276,8 @@ some switches back to a previously used model reused its cache. Writes
 varied across those switches. See [Compatibility](compatibility.md) for
 the measurements.
 
-At the default working rate, draining a full tier and its grace takes
-100 seconds. An operator can promote soon after a downgrade by supplying
-enough surplus. AED imposes no additional switching cooldown.
+With a full tier, uninterrupted work, zero supply and default timing,
+drain and grace take 100 seconds. Initial or restored partial charge,
+recovery, promotion, clock changes during idle or provider blocks and
+explicit policy changes can alter the intervals between transitions.
+AED uses the resource rules without an additional switching cooldown.

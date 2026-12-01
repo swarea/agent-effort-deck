@@ -1,6 +1,7 @@
 use crate::session::{Agent, Boundary};
 use crate::{
     Options,
+    config::{Appearance, Colors, GaugeStyle, Motion, Palette},
     engine::{Condition, Deck, PROMOTION_FLOOR, effort_threshold},
     instrument::{Instrument, Kind, LOG_PERCENT, Response},
     session::Activity,
@@ -23,6 +24,7 @@ use crossterm::{
 };
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     fs::File,
     io::{self, Stdout, Write},
     sync::{
@@ -150,21 +152,31 @@ struct Screen {
     pushed_keys: bool,
     color: bool,
     extended_color: bool,
+    rgb_color: bool,
+    colors: Colors,
     previous: Vec<Line>,
     size: (u16, u16),
 }
 
 impl Screen {
-    fn open(mouse: bool, monochrome: bool) -> Result<Self> {
+    fn open(mouse: bool, appearance: &Appearance) -> Result<Self> {
         terminal::enable_raw_mode()?;
+        let rgb_color = std::env::var("COLORTERM")
+            .is_ok_and(|term| matches!(term.as_str(), "truecolor" | "24bit"))
+            || std::env::var("TERM").is_ok_and(|term| term.contains("direct"));
         let mut screen = Self {
             out: io::stdout(),
             mouse,
             exact_keys: terminal::supports_keyboard_enhancement().unwrap_or(false),
             pushed_keys: false,
-            color: !monochrome && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty()),
-            extended_color: std::env::var("TERM").is_ok_and(|term| term.contains("256color"))
-                || std::env::var_os("COLORTERM").is_some(),
+            color: !matches!(appearance.palette, Palette::Monochrome)
+                && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty()),
+            extended_color: matches!(appearance.palette, Palette::Auto)
+                && (std::env::var("TERM")
+                    .is_ok_and(|term| term.contains("256color") || term.contains("direct"))
+                    || std::env::var_os("COLORTERM").is_some()),
+            rgb_color,
+            colors: appearance.colors.clone(),
             previous: Vec::new(),
             size: (0, 0),
         };
@@ -220,7 +232,11 @@ impl Screen {
                         if self.color {
                             queue!(
                                 self.out,
-                                SetForegroundColor(tone.color(self.extended_color))
+                                SetForegroundColor(tone.color(
+                                    self.extended_color,
+                                    self.rgb_color,
+                                    &self.colors
+                                ))
                             )?;
                         }
                         // Bright text is bold in the terminal's own colour, so it
@@ -277,7 +293,19 @@ enum Tone {
 }
 
 impl Tone {
-    fn color(self, extended: bool) -> Color {
+    fn color(self, extended: bool, rgb: bool, colors: &Colors) -> Color {
+        if extended {
+            let custom = match self {
+                Self::Quiet => colors.quiet,
+                Self::Charge => colors.charge,
+                Self::Warning => colors.warning,
+                Self::Accent => colors.accent,
+                Self::Plain | Self::Bright => None,
+            };
+            if let Some(color) = custom {
+                return color.terminal(rgb);
+            }
+        }
         if !extended {
             return match self {
                 Self::Plain | Self::Bright => Color::Reset,
@@ -397,7 +425,13 @@ struct View {
     composing: bool,
     draft: String,
     caret: usize,
-    compact: bool,
+    history: VecDeque<String>,
+    history_index: Option<usize>,
+    history_draft: Option<(String, usize)>,
+    gauge_style: GaugeStyle,
+    instrument_focus: bool,
+    provider_view: bool,
+    provider_scroll: usize,
     response_view: bool,
     scroll: usize,
     approval_scroll: usize,
@@ -412,6 +446,68 @@ struct View {
 }
 
 impl View {
+    fn take_prompt(&mut self) -> String {
+        self.history_index = None;
+        self.history_draft = None;
+        let prompt = std::mem::take(&mut self.draft);
+        if self.history.front() != Some(&prompt) {
+            self.history.push_front(prompt.clone());
+            self.history.truncate(20);
+        }
+        prompt
+    }
+
+    fn recall(&mut self, older: bool) {
+        if older {
+            let index = self.history_index.map_or(0, |index| index + 1);
+            if let Some(prompt) = self.history.get(index) {
+                if self.history_index.is_none() {
+                    self.history_draft = Some((self.draft.clone(), self.caret));
+                }
+                self.history_index = Some(index);
+                self.draft.clone_from(prompt);
+                self.caret = self.draft.len();
+            }
+        } else if let Some(index) = self.history_index {
+            if let Some(newer) = index.checked_sub(1) {
+                self.history_index = Some(newer);
+                self.draft.clone_from(&self.history[newer]);
+                self.caret = self.draft.len();
+            } else if let Some((draft, caret)) = self.history_draft.take() {
+                self.history_index = None;
+                self.draft = draft;
+                self.caret = caret;
+            }
+        }
+    }
+
+    fn move_line(&mut self, up: bool) {
+        let line = self.draft[..self.caret].rfind('\n').map_or(0, |i| i + 1);
+        let column = self.draft[line..self.caret].width();
+        let end = self.draft[self.caret..]
+            .find('\n')
+            .map_or(self.draft.len(), |i| self.caret + i);
+        let destination = if up {
+            if line == 0 {
+                return;
+            }
+            let previous_end = line - 1;
+            let previous = self.draft[..previous_end].rfind('\n').map_or(0, |i| i + 1);
+            previous..previous_end
+        } else {
+            if end == self.draft.len() {
+                return;
+            }
+            let next = end + 1;
+            let next_end = self.draft[next..]
+                .find('\n')
+                .map_or(self.draft.len(), |i| next + i);
+            next..next_end
+        };
+        let start = destination.start;
+        self.caret = start + prefix(&self.draft[destination], column).0.len();
+    }
+
     fn insert(&mut self, text: &str) {
         self.draft.insert_str(self.caret, text);
         self.caret += text.len();
@@ -584,10 +680,24 @@ fn instrument(
     }
     frame.lines.push(charge);
     let firebox = firebox(gauge.instrument).or_else(|| spring(gauge.instrument));
-    let extra = usize::from(firebox.is_some());
+    let damper_below = width < 36 && height >= 8 && gauge.instrument.secondary().is_some();
+    let extra = usize::from(firebox.is_some()) + usize::from(damper_below);
     // The gauge needs a row per effort label and a little room to move.
     let gauge_rows = height.saturating_sub(7 + extra);
-    if !view.compact && width >= 25 && gauge_rows >= (efforts.len() + 1).max(5) {
+    let min_width = if view.gauge_style == GaugeStyle::Vertical {
+        18
+    } else {
+        25
+    };
+    let min_rows = if view.gauge_style == GaugeStyle::Vertical {
+        3
+    } else {
+        5
+    };
+    if view.gauge_style != GaugeStyle::Horizontal
+        && width >= min_width
+        && gauge_rows >= (efforts.len() + 1).max(min_rows)
+    {
         let rows = gauge_rows.min(22);
         let gauge_width = if width >= 39 { 13 } else { 8 };
         let mut labels = vec![None; rows];
@@ -693,6 +803,8 @@ fn instrument(
                 .filter(|progress| *progress > 0.0 && state.charge_percent >= PROMOTION_FLOOR)
             {
                 format!("PROMOTION  {:.0}%", progress * 100.0)
+            } else if gauge.drain == 0.0 && gauge.net_gain(deck) {
+                "SUPPLYING · DRAIN PAUSED".into()
             } else if gauge.net_gain(deck) {
                 match gauge.instrument.kind() {
                     Kind::Clockwork => "RUNNING".into(),
@@ -738,12 +850,20 @@ fn instrument(
     let start = control.width().min(width);
     frame.controls.pump = Some((row, 0, start));
     let mut line = Line::new(Tone::Charge, control);
-    if let Some(label) = gauge.instrument.secondary().filter(|_| width >= 36) {
+    if let Some(label) = gauge.instrument.secondary() {
         let damper = format!("[ D ] {label}");
-        frame.controls.secondary = Some((row, start, (start + damper.width()).min(width)));
-        line.add(Tone::Accent, damper);
+        if damper_below {
+            frame.controls.secondary = Some((row + 1, 0, damper.width().min(width)));
+            frame.lines.push(line);
+            frame.lines.push(Line::new(Tone::Accent, damper));
+        } else {
+            frame.controls.secondary = Some((row, start, (start + damper.width()).min(width)));
+            line.add(Tone::Accent, damper);
+            frame.lines.push(line);
+        }
+    } else {
+        frame.lines.push(line);
     }
-    frame.lines.push(line);
     frame
 }
 
@@ -1021,9 +1141,38 @@ fn layout(
         frame.lines.push(Line::new(tone, status));
     } else {
         let room = height - 1;
-        let side_by_side = agent.is_some() && width >= 86;
+        let side_by_side = agent.is_some() && !view.instrument_focus && width >= 86;
         if let Some(agent) = agent.filter(|agent| !agent.ui().approvals.is_empty()) {
             approval(&mut frame, agent, deck, view, width, room);
+        } else if let Some(agent) = agent.filter(|_| view.provider_view) {
+            frame
+                .lines
+                .push(Line::new(Tone::Bright, "Provider details"));
+            let charge = deck.snapshot();
+            let (tone, status) = match charge.condition {
+                Condition::Available => (
+                    Tone::Charge,
+                    format!("Deck  {:.0}% charge", charge.charge_percent.ceil()),
+                ),
+                Condition::Critical { seconds_left } => {
+                    (Tone::Warning, format!("Deck  CRITICAL {seconds_left:.1}s"))
+                }
+                Condition::Exhausted => (Tone::Warning, "Deck  EXHAUSTED".into()),
+            };
+            frame.lines.push(Line::new(tone, status));
+            let details: Vec<Line> = agent
+                .provider_details()
+                .iter()
+                .flat_map(|line| wrap(line, width))
+                .map(|line| Line::new(Tone::Plain, line))
+                .collect();
+            let visible = room.saturating_sub(2);
+            let start = view
+                .provider_scroll
+                .min(details.len().saturating_sub(visible));
+            frame
+                .lines
+                .extend(details.into_iter().skip(start).take(visible));
         } else if let Some(agent) =
             agent.filter(|_| view.response_view || (view.composing && !side_by_side))
         {
@@ -1050,7 +1199,9 @@ fn layout(
         } else {
             let instrument_width = if side_by_side { 37 } else { width };
             let reserve = if agent.is_some() && !side_by_side {
-                if room >= 21 {
+                if view.instrument_focus {
+                    room.saturating_sub(10).min(4)
+                } else if room >= 21 {
                     7
                 } else if room >= 12 {
                     5
@@ -1090,7 +1241,33 @@ fn layout(
                 frame.lines.extend(instrument.lines);
                 if let Some(agent) = agent {
                     let available = room.saturating_sub(rows);
-                    if available > 0 {
+                    if available > 0 && view.instrument_focus {
+                        let host = agent.state(deck);
+                        let phase = if host.activity == Activity::Blocked {
+                            "Blocked"
+                        } else {
+                            host.phase
+                        };
+                        frame.lines.push(Line::new(
+                            Tone::Quiet,
+                            format!("LIVE · {} · {phase}", agent.name()),
+                        ));
+                        if host.pending {
+                            frame.lines.push(host_label(agent, deck));
+                        }
+                        if let Some(issue) = host.host_issue {
+                            frame
+                                .lines
+                                .push(Line::new(Tone::Warning, issue.notice(agent.name())));
+                        } else if let Some(request) = &agent.ui().resource_request
+                            && request.met_at.is_none()
+                        {
+                            frame.lines.push(Line::new(
+                                Tone::Accent,
+                                format!("REQUEST  {}", clean(&request.request.capability)),
+                            ));
+                        }
+                    } else if available > 0 {
                         response(&mut frame, agent, deck, view, width, available);
                     }
                 }
@@ -1105,12 +1282,14 @@ fn layout(
             }
         }
         let shortcuts = if agent.is_some() {
-            if view.composing {
+            if view.provider_view && !view.composing {
+                "F3 Back   R Refresh   PgUp/PgDn Scroll"
+            } else if view.composing {
                 "Esc Back   F2 Supply   Ctrl+C Quit"
             } else if view.response_view {
                 "Tab Gauge   F2 Supply   Ctrl+C Quit"
             } else {
-                "Tab Response   Ctrl+C Quit"
+                "Tab Response   F3 Details   F4 View"
             }
         } else {
             "Q Quit"
@@ -1219,7 +1398,7 @@ pub fn run(
     if let Some(code) = signals.exit_code() {
         return Ok(code);
     }
-    let mut screen = Screen::open(!options.no_mouse, options.monochrome)?;
+    let mut screen = Screen::open(options.mouse, &options.appearance)?;
     let kind = options.instrument.unwrap_or(Kind::Pump);
     // A resumed instrument keeps its fuel or spring; another one starts empty.
     let mut instrument = match options.instrument_state.clone() {
@@ -1242,7 +1421,8 @@ pub fn run(
         / 100.0;
     let mut view = View {
         exact_keys: screen.exact_keys,
-        compact: options.compact,
+        gauge_style: options.appearance.gauge,
+        instrument_focus: options.appearance.view == crate::config::View::Instrument,
         ..View::default()
     };
     let start = Instant::now();
@@ -1289,6 +1469,8 @@ pub fn run(
                 if let Some(draft) = agent.ui_mut().restored_prompt.take() {
                     view.draft = draft;
                     view.caret = view.draft.len();
+                    view.history_index = None;
+                    view.history_draft = None;
                     view.composing = true;
                 }
                 let id = agent
@@ -1333,12 +1515,12 @@ pub fn run(
             let gauge = Gauge {
                 instrument: &instrument,
                 drain: drain_for(agent.as_deref()),
-                motion: !options.reduced_motion,
+                motion: matches!(options.appearance.motion, Motion::Normal),
             };
             if let Some(recording) = &mut recording {
                 recording.write(&deck, &gauge, agent.as_deref(), &view, false)?;
             }
-            let animate = !options.reduced_motion
+            let animate = matches!(options.appearance.motion, Motion::Normal)
                 && view
                     .last_stroke
                     .is_some_and(|stroke| stroke.elapsed() < Duration::from_millis(165));
@@ -1497,6 +1679,9 @@ fn dispatch(
                 instrument.operate_secondary();
             }
             MouseEventKind::Drag(MouseButton::Left) => {
+                if !hit(controls.pump, mouse.row, mouse.column) {
+                    view.crank = None;
+                }
                 if let Some(from) = view.crank
                     && mouse.column.abs_diff(from) >= 2
                 {
@@ -1579,6 +1764,35 @@ fn dispatch(
         }
         return Ok(None);
     }
+    if !view.composing
+        && let Some(live) = agent.as_deref_mut()
+    {
+        if key.code == KeyCode::F(3) {
+            view.provider_view = !view.provider_view;
+            if view.provider_view {
+                view.provider_scroll = 0;
+                live.refresh_provider_details()?;
+            }
+            return Ok(None);
+        }
+        if view.provider_view {
+            match key.code {
+                KeyCode::Esc | KeyCode::Tab => view.provider_view = false,
+                KeyCode::Char('r') => live.refresh_provider_details()?,
+                KeyCode::PageUp => view.provider_scroll = view.provider_scroll.saturating_sub(4),
+                KeyCode::PageDown => view.provider_scroll = view.provider_scroll.saturating_add(4),
+                KeyCode::Char(' ') => key_stroke(deck, instrument, view, at),
+                KeyCode::Char('q') => return Ok(Some(0)),
+                _ => {}
+            }
+            return Ok(None);
+        }
+        if key.code == KeyCode::F(4) {
+            view.instrument_focus = !view.instrument_focus;
+            view.response_view = false;
+            return Ok(None);
+        }
+    }
     if view.composing {
         match key.code {
             KeyCode::Esc => view.composing = false,
@@ -1594,12 +1808,16 @@ fn dispatch(
                 agent
                     .as_mut()
                     .expect("composer requires a live agent")
-                    .submit(deck, std::mem::take(&mut view.draft))?;
+                    .submit(deck, view.take_prompt())?;
                 view.composing = false;
                 view.caret = 0;
                 view.response_view = false;
                 view.scroll = 0;
             }
+            KeyCode::Up | KeyCode::Down if key.modifiers.contains(KeyModifiers::ALT) => {
+                view.recall(key.code == KeyCode::Up);
+            }
+            KeyCode::Up | KeyCode::Down => view.move_line(key.code == KeyCode::Up),
             KeyCode::Left => view.caret = view.previous_grapheme(),
             KeyCode::Right => view.caret = view.next_grapheme(),
             KeyCode::Home => {
@@ -1691,6 +1909,22 @@ fn stroke(deck: &mut Deck, instrument: &mut Instrument, view: &mut View) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_history_preserves_an_unsent_multiline_draft() {
+        let mut view = View::default();
+        view.insert("sent prompt");
+        assert_eq!(view.take_prompt(), "sent prompt");
+        view.caret = 0;
+        view.insert("ab界\nxyz");
+        view.move_line(true);
+        assert_eq!(&view.draft[..view.caret], "ab");
+        view.recall(true);
+        assert_eq!(view.draft, "sent prompt");
+        view.recall(false);
+        assert_eq!(view.draft, "ab界\nxyz");
+        assert_eq!(view.caret, 2);
+    }
 
     #[test]
     fn autorepeat_is_one_stroke_and_taps_count() {

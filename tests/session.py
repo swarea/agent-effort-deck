@@ -55,7 +55,12 @@ def fixture():
         result(account, requiresOpenaiAuth=True, account=None)
         assert not sys.stdin.read()
         return
-    result(account, requiresOpenaiAuth=False, account=None)
+    details = os.getenv("AED_TEST_CODEX_DETAILS")
+    if details:
+        result(account, requiresOpenaiAuth=True, account={
+            "type": "chatgpt", "planType": "fixture-plan", "email": "private-fixture-account"})
+    else:
+        result(account, requiresOpenaiAuth=False, account=None)
     config = next_request("config/read")
     preferred = bool(os.getenv("AED_TEST_CODEX_PREFERRED"))
     result(config, config={"model": "model-b" if preferred else "model-a",
@@ -105,6 +110,25 @@ def fixture():
         {"name": "multi_agent_v2", "enabled": False},
     ])
     if os.getenv("AED_TEST_DELEGATION") or preferred:
+        assert not sys.stdin.read()
+        return
+
+    if details:
+        req = next_request("account/rateLimits/read")
+        primary = {"limitId": "codex", "limitName": "Codex", "primary":
+                   {"usedPercent": 24, "windowDurationMins": 300}}
+        other = {"limitId": "extra", "limitName": "Separate", "secondary":
+                 {"usedPercent": 55, "windowDurationMins": 10_080}}
+        message(method="account/rateLimits/updated", params={
+            "rateLimits": {**primary, "primary": {"usedPercent": 73, "windowDurationMins": 300}}})
+        result(req, rateLimits=primary, rateLimitsByLimitId={"codex": primary, "extra": other},
+               ordinaryUsageAllowed=True, accountId="private-fixture-id")
+        for stage, mode in (("lost", None), ("restored", "chatgpt"), ("changed", "apikey")):
+            deadline = time.monotonic() + 10
+            while not Path(details, stage).exists():
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            message(method="account/updated", params={"authMode": mode, "planType": None})
         assert not sys.stdin.read()
         return
 
@@ -206,7 +230,9 @@ def claude_fixture():
     assert init["request"]["sdkMcpServers"] == ["aed"]
     assert {"PreModelSwitch", "PostToolUse"} <= set(init["request"]["hooks"])
     ok(init, hooks_applied=True, hook_on_failure_supported=True,
-       account={"apiProvider": os.getenv("AED_TEST_PROVIDER", "fixture-host")}, models=[
+       account={"apiProvider": os.getenv("AED_TEST_PROVIDER", "fixture-host"),
+                "subscriptionType": "fixture-subscription" if os.getenv("AED_TEST_CLAUDE_DETAILS") else None,
+                "email": "private-fixture-account"}, models=[
         {"value": "big", "resolvedModel": "m-big", "supportedEffortLevels": ["low", "high"]},
         {"value": "small", "resolvedModel": "m-small", "supportedEffortLevels": ["low"]},
         {"value": "plain", "resolvedModel": "m-plain"},
@@ -237,6 +263,16 @@ def claude_fixture():
     assert switch("m-big", "sdk") == "allow"
     ok(req)
     settings("m-big", "high")
+
+    if os.getenv("AED_TEST_CLAUDE_DETAILS"):
+        usage = control("get_usage")
+        assert usage["request"]["skip_behaviors"] is True
+        ok(usage, rate_limits_available=True, rate_limits={"five_hour": {
+            "utilization": 25.5, "resets_at": "2027-01-01T00:00:00Z"}})
+        emit(type="rate_limit_event", rate_limit_info={"status": "allowed_warning",
+             "rateLimitType": "five_hour", "overageStatus": "rejected"})
+        assert not sys.stdin.read()
+        return
 
     turn = read()
     assert turn["type"] == "user" and turn["message"]["content"] == "first confidential prompt"
@@ -370,7 +406,9 @@ class SessionTests(unittest.TestCase):
             Path(self.tmp, host).symlink_to(Path(__file__).resolve())
         env_path = str(Path(self.tmp)) + ":" + os.environ["PATH"]
         self.session_file = Path(self.tmp, "session-id")
+        self.config_file = Path(self.tmp, "config", "aed", "config.toml")
         self.env = {"PATH": env_path, "XDG_STATE_HOME": str(Path(self.tmp, "state")),
+                    "XDG_CONFIG_HOME": str(self.config_file.parents[1]), "NO_COLOR": "",
                     "AED_TEST_SESSION_FILE": str(self.session_file)}
         self.event_path = Path(self.tmp, "events.jsonl")
 
@@ -416,6 +454,7 @@ class SessionTests(unittest.TestCase):
             [sys.executable, str(Path(__file__).parent.parent / "scripts" / "trace.py"),
              str(self.event_path), "--json"]))
         self.assertEqual(summary["operator_actions"], 2)
+        self.assertEqual(summary["operator_actions_by_activity"], {"simulation": 2})
 
     def test_held_key_is_one_stroke(self):
         terminal = self.open("demo", "--initial", "50", "--cycle", "3600", "--events",
@@ -459,6 +498,18 @@ class SessionTests(unittest.TestCase):
         turns = self.read_events()[-1]["state"]["strokes"]
         # One ratchet turn per 90 ms at most, and the hold keeps winding.
         self.assertTrue(3 <= turns <= 12, turns)
+
+    def test_clockwork_drag_cancels_when_focus_leaves(self):
+        terminal = self.open("demo", "--instrument", "clockwork", "--gauge", "horizontal",
+                             "--events", str(self.event_path), rows=12, columns=40, env=self.env)
+        terminal.expect("WIND")
+        terminal.send(b"\x1b[<0;4;6M")  # Wind on mouse down.
+        terminal.expect("runs")
+        time.sleep(0.10)  # A fresh drag would now advance the ratchet.
+        terminal.send(b"\x1b[O\x1b[<32;8;6M")  # Focus loss followed by a stale drag.
+        terminal.send(b"q")
+        terminal.finish(0)
+        self.assertEqual(self.read_events()[-1]["state"]["strokes"], 1)
 
     def test_stove_burns_logs_over_time(self):
         terminal = self.open("demo", "--instrument", "stove", "--initial", "50",
@@ -553,13 +604,16 @@ class SessionTests(unittest.TestCase):
         native_home = Path(self.tmp, "native-home")
         native_home.mkdir()
         native_env = {**self.env, "CLAUDE_CONFIG_DIR": str(native_home)}
-        terminal = self.open("run", "claude", "--tiers", "big,small", "--cycle", "3600",
-                             "--events", str(self.event_path), env=native_env)
+        self.config_file.parent.mkdir(parents=True)
+        self.config_file.write_text('[presets.work]\nhost = "claude"\ntiers = ["big", "small"]\n')
+        terminal = self.open("run", "claude", "--preset", "work", "--cycle", "3600",
+                             "--instrument-only", "--events", str(self.event_path), env=native_env)
         terminal.expect("LIVE · CLAUDE CODE")
         terminal.prompt("first confidential prompt")
         terminal.expect("CLAUDE CODE APPROVAL")
         terminal.expect("printf fixture-only")
         terminal.send(b"n")
+        terminal.send(b"\t")  # Conversation remains available from instrument focus.
         terminal.expect("fixture first result")
         terminal.expect("drifted")
         deadline = time.monotonic() + 4
@@ -616,17 +670,22 @@ class SessionTests(unittest.TestCase):
                              env={**native_env, "AED_TEST_SESSION": session_id})
         terminal.expect("LIVE · CLAUDE CODE")
         # A watcher sees the open session and its deck, read-only.
-        watcher = subprocess.Popen([BIN, "watch", session_id, "--json"], stdout=subprocess.PIPE,
+        watcher = subprocess.Popen([BIN, "watch", f"claude:{session_id}", "--json", "--once"], stdout=subprocess.PIPE,
                                    env={**os.environ, **self.env}, text=True)
         try:
             seen = json.loads(watcher.stdout.readline())
         finally:
-            watcher.kill()
-            watcher.wait()
+            self.assertEqual(watcher.wait(timeout=5), 0)
             watcher.stdout.close()
         self.assertEqual(seen["native_id"], session_id)
         self.assertEqual(seen["open_in_process"], terminal.pid)
         self.assertEqual(seen["target"], {"model": "m-big", "effort": "low"})
+        alias = record_path.with_name(f"codex-{session_id}.json")
+        alias.write_text(json.dumps({**record, "host": "codex"}))
+        ambiguous = subprocess.run([BIN, "watch", session_id, "--once"],
+                                   env={**os.environ, **native_env}, capture_output=True, text=True)
+        self.assertIn("session ID is ambiguous", ambiguous.stderr)
+        alias.unlink()
         # A second AED may not drive the same session.
         second = subprocess.run([BIN, "run", "claude", "--resume", session_id],
                                 env={**os.environ, **native_env}, capture_output=True, text=True)
@@ -674,6 +733,61 @@ class SessionTests(unittest.TestCase):
         terminal.expect("deck governs model and effort")
         terminal.send(b"\x03")
         terminal.finish(130)
+
+    def test_preferences_and_preset_listing(self):
+        self.config_file.parent.mkdir(parents=True)
+        self.config_file.write_text(
+            '[appearance]\ngauge = "horizontal"\nmotion = "reduced"\n'
+            '[appearance.colors]\ncharge = "#558899"\n'
+            '[controls]\nmouse = false\n'
+            '[presets.work]\nhost = "claude"\ntiers = ["big", "small"]\n')
+        env = {**self.env, "COLORTERM": "truecolor"}
+        presets = subprocess.check_output([BIN, "presets", "--json"], env={**os.environ, **env})
+        self.assertEqual(json.loads(presets)["work"], {"host": "claude", "tiers": ["big", "small"]})
+        terminal = self.open("demo", "--gauge", "vertical", "--mouse", "--initial", "50",
+                             rows=21, columns=42, env=env)
+        terminal.expect("┌")
+        terminal.expect("50%")
+        terminal.send(b"q")
+        terminal.finish(0)
+        self.assertIn(b"\x1b[38;2;85;136;153m", terminal.raw)
+        self.assertIn(b"\x1b[?1000h", terminal.raw)
+        invalid = subprocess.run([BIN, "run", "codex", "--preset", "work"],
+                                 env={**os.environ, **env}, capture_output=True, text=True)
+        self.assertIn("preset work is for claude", invalid.stderr)
+
+    def test_codex_account_details_and_recovery(self):
+        terminal = self.open("run", "codex", "--instrument-only",
+                             env={**self.env, "AED_TEST_CODEX_DETAILS": self.tmp})
+        terminal.expect("LIVE · CODEX")
+        terminal.send(b"\x1bOR")
+        terminal.expect("Provider details")
+        terminal.expect("73% used")
+        terminal.expect("55% used")
+        self.assertNotIn(b"private-fixture", terminal.raw)
+        for stage, expected in (("lost", "Sign-in or authorization failed"),
+                                ("restored", "Authentication  chatgpt"),
+                                ("changed", "Authentication changed.")):
+            Path(self.tmp, stage).touch()
+            terminal.checked = len(terminal.raw)
+            terminal.expect(expected)
+        terminal.send(b"\x1bOR")
+        terminal.expect("Blocked")
+        terminal.send(b"\x03")
+        terminal.finish(130)
+
+    def test_claude_provider_details(self):
+        terminal = self.open("run", "claude", "--tiers", "big",
+                             env={**self.env, "AED_TEST_CLAUDE_DETAILS": "1"})
+        terminal.expect("LIVE · CLAUDE CODE")
+        terminal.send(b"\x1bOR")
+        terminal.expect("Provider details")
+        terminal.expect("fixture-subscription")
+        terminal.expect("25.5% used")
+        terminal.expect("allowed_warning")
+        terminal.send(b"\x03")
+        terminal.finish(130)
+        self.assertNotIn(b"private-fixture", terminal.raw)
 
     def test_sigterm_cancels_stalled_startup(self):
         stall = Path(self.tmp, "startup-stalled")

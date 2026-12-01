@@ -161,8 +161,10 @@ impl Deck {
                 && (0.0..PROMOTION_SURPLUS).contains(&saved.surplus_percent)
                 && match saved.condition {
                     Condition::Critical { seconds_left } =>
-                        (0.0..=tuning.grace_seconds).contains(&seconds_left),
-                    _ => true,
+                        (0.0..=tuning.grace_seconds).contains(&seconds_left)
+                            && saved.charge_percent < RECOVERY_PERCENT,
+                    Condition::Exhausted => saved.charge_percent < RECOVERY_PERCENT,
+                    Condition::Available => true,
                 },
             "saved deck state does not fit its tiers"
         );

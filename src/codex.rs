@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     process::Command,
     sync::{Arc, atomic::AtomicUsize},
     time::Instant,
@@ -25,6 +26,7 @@ struct Server {
     next_id: u64,
     /// Codex's `userAgent` from `initialize`, kept as reported.
     user_agent: String,
+    account_update: Option<Value>,
 }
 
 impl Server {
@@ -47,6 +49,7 @@ impl Server {
             pipe: Pipe::spawn("Codex", command, shutdown)?,
             next_id: 0,
             user_agent: String::new(),
+            account_update: None,
         };
         let reply = server.rpc("initialize", json!({
             "clientInfo": {"name": "agent_effort_deck", "title": "Agent Effort Deck", "version": env!("CARGO_PKG_VERSION")},
@@ -74,6 +77,15 @@ impl Server {
             let message = self.pipe.next_until(deadline, method)?;
             if message.get("method").is_none() && message["id"] == id {
                 return response(&message).with_context(|| method.to_owned());
+            }
+            if message["method"] == "account/updated"
+                && message.get("id").is_none()
+                && message["params"].get("authMode").is_some()
+            {
+                self.account_update = Some(json!({
+                    "authMode": message["params"]["authMode"],
+                    "planType": message["params"]["planType"],
+                }));
             }
             if message.get("method").is_some()
                 && let Some(id) = message.get("id")
@@ -172,7 +184,7 @@ pub struct Model {
     #[serde(default)]
     hidden: bool,
     #[serde(default)]
-    is_default: bool,
+    pub is_default: bool,
     #[serde(default)]
     pub supported_reasoning_efforts: Vec<Effort>,
 }
@@ -181,6 +193,16 @@ pub struct Model {
 #[serde(rename_all = "camelCase")]
 pub struct Effort {
     pub reasoning_effort: String,
+}
+
+impl Model {
+    pub fn managed_efforts(&self) -> impl Iterator<Item = &str> {
+        self.supported_reasoning_efforts
+            .iter()
+            .map(|effort| effort.reasoning_effort.as_str())
+            // The installed protocol can select proactive delegation at Ultra.
+            .filter(|effort| *effort != "ultra")
+    }
 }
 
 pub fn models(environment: &NativeEnvironment) -> Result<Vec<Model>> {
@@ -209,13 +231,7 @@ fn select_tiers(models: &[Model], names: &[String]) -> Result<Vec<Tier>> {
     selected
         .into_iter()
         .map(|model| {
-            // In the installed protocol Ultra can select a proactive delegation runtime.
-            let efforts: Vec<_> = model
-                .supported_reasoning_efforts
-                .iter()
-                .filter(|effort| effort.reasoning_effort != "ultra")
-                .map(|effort| effort.reasoning_effort.clone())
-                .collect();
+            let efforts: Vec<_> = model.managed_efforts().map(str::to_owned).collect();
             ensure!(
                 !efforts.is_empty(),
                 "{} has no governed effort levels",
@@ -257,6 +273,84 @@ enum Phase {
     },
 }
 
+#[derive(Default)]
+struct Provider {
+    plan: Option<String>,
+    auth_mode: Option<String>,
+    reading: Option<(u64, Instant)>,
+    note: Option<&'static str>,
+    ordinary_usage_allowed: Option<bool>,
+    buckets: BTreeMap<String, LimitBucket>,
+    updated_during_read: BTreeSet<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LimitBucket {
+    limit_id: Option<String>,
+    limit_name: Option<String>,
+    primary: Option<LimitWindow>,
+    secondary: Option<LimitWindow>,
+    rate_limit_reached_type: Option<String>,
+    spend_control_reached: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LimitWindow {
+    used_percent: i64,
+    window_duration_mins: Option<u64>,
+    resets_at: Option<u64>,
+}
+
+impl Provider {
+    fn receive_bucket(&mut self, key: Option<&str>, value: &Value, update: bool) {
+        if let Ok(bucket) = serde_json::from_value::<LimitBucket>(value.clone()) {
+            let key = key
+                .or(bucket.limit_id.as_deref())
+                .unwrap_or("default")
+                .to_owned();
+            if update && self.reading.is_some() {
+                self.updated_during_read.insert(key.clone());
+            }
+            if update || !self.updated_during_read.contains(&key) {
+                self.buckets.insert(key, bucket);
+            }
+        }
+    }
+
+    fn limit_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        for (id, bucket) in &self.buckets {
+            let name = bucket.limit_name.as_deref().unwrap_or(id);
+            for (kind, window) in [
+                ("primary", &bucket.primary),
+                ("secondary", &bucket.secondary),
+            ] {
+                if let Some(window) = window {
+                    let duration = window
+                        .window_duration_mins
+                        .map_or_else(|| kind.to_owned(), |minutes| format!("{minutes}m"));
+                    let reset = window.resets_at.map_or_else(String::new, |epoch| {
+                        format!(" · {}", crate::session::reset_remaining(epoch))
+                    });
+                    lines.push(format!(
+                        "{name} · {duration}  {}% used{reset}",
+                        window.used_percent
+                    ));
+                }
+            }
+            if let Some(limit) = &bucket.rate_limit_reached_type {
+                lines.push(format!("{name} · {limit}"));
+            }
+            if bucket.spend_control_reached == Some(true) {
+                lines.push(format!("{name} · spend control reached"));
+            }
+        }
+        lines
+    }
+}
+
 pub struct Live {
     server: Server,
     thread_id: String,
@@ -270,6 +364,8 @@ pub struct Live {
     interrupt_id: Option<u64>,
     host_issue: Option<HostIssue>,
     requires_openai_auth: bool,
+    provider: Provider,
+    auth_changed: bool,
     routing: NativeRouting,
     /// Codex has saved at least one turn of this thread.
     resumable: bool,
@@ -363,25 +459,32 @@ impl Live {
             "Codex returned a different thread from the one requested"
         );
         server.confirm_delegation_disabled(&thread_id)?;
-        Ok((
-            Self {
-                server,
-                thread_id,
-                phase: Phase::Idle,
-                requested: None,
-                confirmed,
-                turn_settings: None,
-                reroute: None,
-                observation_count: 0,
-                ui: Session::default(),
-                interrupt_id: None,
-                host_issue: None,
-                requires_openai_auth: account["requiresOpenaiAuth"] == true,
-                routing,
-                resumable: resume.is_some(),
+        let update = server.account_update.take();
+        let mut session = Self {
+            server,
+            thread_id,
+            phase: Phase::Idle,
+            requested: None,
+            confirmed,
+            turn_settings: None,
+            reroute: None,
+            observation_count: 0,
+            ui: Session::default(),
+            interrupt_id: None,
+            host_issue: None,
+            requires_openai_auth: account["requiresOpenaiAuth"] == true,
+            provider: Provider {
+                plan: account["account"]["planType"].as_str().map(str::to_owned),
+                ..Provider::default()
             },
-            deck,
-        ))
+            auth_changed: false,
+            routing,
+            resumable: resume.is_some(),
+        };
+        if let Some(update) = update {
+            session.update_account(&update);
+        }
+        Ok((session, deck))
     }
 
     fn turn_id(&self) -> Option<&str> {
@@ -447,17 +550,19 @@ impl Live {
             return self.handle_reply(&message);
         };
         let params = &message["params"];
-        if method == "account/updated" && message.get("id").is_none() {
-            if self.requires_openai_auth && params.get("authMode").is_some_and(Value::is_null) {
-                let issue = HostIssue {
-                    kind: "auth",
-                    native: "account/updated".into(),
-                    retrying: false,
-                };
-                self.ui.notice = issue.notice("Codex");
-                self.host_issue = Some(issue);
+        if message.get("id").is_none() {
+            match method {
+                "account/updated" => {
+                    self.update_account(params);
+                    return Ok(());
+                }
+                "account/rateLimits/updated" => {
+                    self.provider
+                        .receive_bucket(None, &params["rateLimits"], true);
+                    return Ok(());
+                }
+                _ => {}
             }
-            return Ok(());
         }
         if params["threadId"] != self.thread_id {
             if let Some(id) = message.get("id") {
@@ -499,8 +604,13 @@ impl Live {
                 let status = turn["status"].as_str().unwrap_or("unknown");
                 self.ui.turn_result = Some(status.to_owned());
                 if status == "completed" {
-                    self.host_issue = None;
-                } else if !turn["error"]["codexErrorInfo"].is_null() {
+                    self.clear_turn_issue();
+                } else if !turn["error"]["codexErrorInfo"].is_null()
+                    && self
+                        .host_issue
+                        .as_ref()
+                        .is_none_or(|issue| issue.native != "account/updated")
+                {
                     self.host_issue = Some(provider_issue(&turn["error"], false));
                 }
                 self.ui.notice = match status {
@@ -516,14 +626,14 @@ impl Live {
             }
             "item/agentMessage/delta" if in_turn => {
                 // Output resumed, so a retry the host announced has passed.
-                self.host_issue = None;
+                self.clear_turn_issue();
                 if let Some(delta) = params["delta"].as_str() {
                     self.ui.append_output(delta);
                 }
             }
             "item/completed" if in_turn && params["item"]["type"] == "agentMessage" => {
                 if let Some(text) = params["item"]["text"].as_str() {
-                    self.host_issue = None;
+                    self.clear_turn_issue();
                     self.ui.finish_message(text);
                 }
             }
@@ -539,7 +649,12 @@ impl Live {
                 self.ui.usage_latest = Usage::native("tokenUsage.last", &usage["last"]);
                 self.ui.usage_total = Usage::native("tokenUsage.total", &usage["total"]);
             }
-            "error" => {
+            "error"
+                if self
+                    .host_issue
+                    .as_ref()
+                    .is_none_or(|issue| issue.native != "account/updated") =>
+            {
                 let error = &params["error"];
                 let issue = provider_issue(error, params["willRetry"] == true);
                 self.ui.notice = issue.notice("Codex");
@@ -554,7 +669,95 @@ impl Live {
         Ok(())
     }
 
+    fn update_account(&mut self, params: &Value) {
+        self.provider.plan = params["planType"].as_str().map(str::to_owned);
+        if let Some(mode) = params.get("authMode") {
+            let mode = mode.as_str();
+            if self.provider.auth_mode.as_deref() != mode || mode.is_none() {
+                self.provider.buckets.clear();
+                self.provider.ordinary_usage_allowed = None;
+                self.provider.reading = None;
+                self.provider.note = None;
+            }
+            self.provider.auth_mode = Some(mode.unwrap_or("signed out").to_owned());
+            let expected = match self.routing.auth_kind.as_deref() {
+                Some("chatgpt") => Some("chatgpt"),
+                Some("apiKey") => Some("apikey"),
+                _ => None,
+            };
+            self.auth_changed |= matches!((expected, mode), (Some(old), Some(new)) if old != new);
+            let kind = if self.auth_changed {
+                Some("auth_changed")
+            } else if self.requires_openai_auth && mode.is_none() {
+                Some("auth")
+            } else {
+                None
+            };
+            if let Some(kind) = kind {
+                let issue = HostIssue {
+                    kind,
+                    native: "account/updated".into(),
+                    retrying: false,
+                };
+                self.ui.notice = issue.notice("Codex");
+                self.host_issue = Some(issue);
+            } else if self
+                .host_issue
+                .as_ref()
+                .is_some_and(|issue| issue.native == "account/updated")
+            {
+                self.host_issue = None;
+                self.ui.notice = "Codex reported sign-in again.".into();
+            }
+        }
+    }
+
+    fn clear_turn_issue(&mut self) {
+        // Buffered output from a previous request cannot restore the account.
+        if self
+            .host_issue
+            .as_ref()
+            .is_none_or(|issue| issue.native != "account/updated")
+        {
+            self.host_issue = None;
+        }
+    }
+
     fn handle_reply(&mut self, message: &Value) -> Result<()> {
+        if self
+            .provider
+            .reading
+            .is_some_and(|(id, _)| message["id"] == id)
+        {
+            self.provider.reading = None;
+            match response(message) {
+                Ok(result) => {
+                    self.provider
+                        .buckets
+                        .retain(|key, _| self.provider.updated_during_read.contains(key));
+                    self.provider.ordinary_usage_allowed = result["ordinaryUsageAllowed"].as_bool();
+                    if let Some(buckets) = result["rateLimitsByLimitId"]
+                        .as_object()
+                        .filter(|buckets| !buckets.is_empty())
+                    {
+                        for (key, value) in buckets {
+                            self.provider.receive_bucket(Some(key), value, false);
+                        }
+                    } else {
+                        self.provider
+                            .receive_bucket(None, &result["rateLimits"], false);
+                    }
+                    self.provider.note = self
+                        .provider
+                        .buckets
+                        .is_empty()
+                        .then_some("Codex reported no rate-limit buckets.");
+                }
+                Err(_) => self.provider.note = Some("Codex could not read account rate limits."),
+            }
+            return Ok(());
+        }
+
         if self.interrupt_id.is_some_and(|id| message["id"] == id)
             && let Err(error) = response(message)
         {
@@ -677,6 +880,59 @@ impl Agent for Live {
         &self.routing
     }
 
+    fn provider_details(&self) -> Vec<String> {
+        let mut lines = vec![
+            format!(
+                "Provider  {}",
+                self.routing.provider.as_deref().unwrap_or("unreported")
+            ),
+            format!(
+                "Authentication  {}",
+                self.provider
+                    .auth_mode
+                    .as_deref()
+                    .or(self.routing.auth_kind.as_deref())
+                    .unwrap_or("unreported")
+            ),
+        ];
+        if let Some(plan) = &self.provider.plan {
+            lines.push(format!("Plan  {plan}"));
+        }
+        if let Some(issue) = &self.host_issue {
+            lines.push(issue.notice("Codex"));
+        }
+        if let Some(allowed) = self.provider.ordinary_usage_allowed {
+            lines.push(if allowed {
+                "Included usage allowed at last account read.".into()
+            } else {
+                "Included usage unavailable at last account read.".into()
+            });
+        }
+        lines.extend(self.provider.limit_lines());
+        if self.provider.reading.is_some() {
+            lines.push("Reading Codex rate limits…".into());
+        } else if let Some(note) = self.provider.note {
+            lines.push(note.into());
+        }
+        lines
+    }
+
+    fn refresh_provider_details(&mut self) -> Result<()> {
+        if self.provider.reading.is_some() {
+            return Ok(());
+        }
+        if !matches!(self.routing.auth_kind.as_deref(), Some("chatgpt")) || self.auth_changed {
+            self.provider.note =
+                Some("Account rate-limit reads are available for ChatGPT sign-in.");
+        } else {
+            let id = self
+                .server
+                .request("account/rateLimits/read", Value::Null)?;
+            self.provider.reading = Some((id, Instant::now() + RPC_TIMEOUT));
+        }
+        Ok(())
+    }
+
     fn activity(&self) -> Activity {
         if self.host_issue.as_ref().is_some_and(HostIssue::blocks_work) {
             Activity::Blocked
@@ -719,7 +975,13 @@ impl Agent for Live {
 
     fn submit(&mut self, deck: &Deck, prompt: String) -> Result<()> {
         ensure!(self.ready(), "Codex already has an active request");
-        if deck.snapshot().condition == Condition::Exhausted {
+        if let Some(issue) = self
+            .host_issue
+            .as_ref()
+            .filter(|issue| issue.native == "account/updated")
+        {
+            self.reject(prompt, issue.notice("Codex"));
+        } else if deck.snapshot().condition == Condition::Exhausted {
             self.reject(prompt, "Recharge the deck to enable a new turn.");
         } else {
             self.configure(deck.target(), prompt)?;
@@ -733,6 +995,14 @@ impl Agent for Live {
                 Some(message) => self.handle(message, deck)?,
                 None => break,
             }
+        }
+        if self
+            .provider
+            .reading
+            .is_some_and(|(_, deadline)| Instant::now() >= deadline)
+        {
+            self.provider.reading = None;
+            self.provider.note = Some("Codex did not reply to the account rate-limit read.");
         }
         if matches!(self.phase, Phase::Configuring { deadline, .. } | Phase::Starting { deadline, .. }
             if Instant::now() >= deadline)
@@ -750,7 +1020,13 @@ impl Agent for Live {
             std::mem::replace(&mut self.phase, Phase::Idle)
         {
             let current = deck.target();
-            if deck.snapshot().condition == Condition::Exhausted {
+            if let Some(issue) = self
+                .host_issue
+                .as_ref()
+                .filter(|issue| issue.native == "account/updated")
+            {
+                self.reject(prompt, issue.notice("Codex"));
+            } else if deck.snapshot().condition == Condition::Exhausted {
                 self.reject(
                     prompt,
                     "Exhausted while configuring. Recharge before resubmitting.",

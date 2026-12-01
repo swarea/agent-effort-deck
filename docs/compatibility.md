@@ -194,3 +194,22 @@ cycle and no operator.
 - **Observed.** A Herdr pane displayed the revised Stove. A key press added
   fuel and the damper control visibly changed state. Pseudo-terminal
   captures also show the 40×16 layout.
+
+
+### 2026-12-02 · Provider readouts and instrument focus
+
+- **Host-reported.** Claude Code 2.1.330 reported its provider and sign-in
+  through native auth status and returned a subscription quota window in
+  response to `get_usage` with `skip_behaviors`. The installed SDK schema
+  describes `rate_limit_event`. Codex CLI 0.172.0 returned separate
+  metered buckets and reset fields through `account/rateLimits/read`.
+  The AED view displayed the reported windows for both hosts without
+  submitting a model turn.
+- **Tested.** Protocol fixtures exercised a multi-bucket read with a
+  newer notification arriving before its reply, sign-out and sign-in,
+  rejection after an authentication-kind change, and Claude's
+  subscription event. Account identifiers stayed out of the readout.
+- **Tested.** Recorded Pump, Stove and Clockwork at 42×26, 31×14, 40×9
+  and 125×26. The narrow Stove renders a separate damper control, and
+  the short Clockwork keeps the spring and wind control in view. A
+  fixture verified that focus loss cancels a Clockwork drag.
