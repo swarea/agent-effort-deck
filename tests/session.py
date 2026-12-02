@@ -655,7 +655,9 @@ class Terminal:
         self.send(b"\r")
 
     def finish(self, code, restored=True):
-        deadline = time.monotonic() + 6
+        # AED may spend up to ten seconds writing its record and log at
+        # exit when the disk is slow; that is by design, not a hang.
+        deadline = time.monotonic() + 12
         while time.monotonic() < deadline:
             self._read(0.025)
             pid, status = os.waitpid(self.pid, os.WNOHANG)
