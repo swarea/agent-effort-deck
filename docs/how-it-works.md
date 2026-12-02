@@ -257,9 +257,36 @@ if none is open. It asks for a selector when several are open.
 The observer reads the exact selected record and its lock. `--json`
 writes one line per change and `--once` returns a single snapshot. The
 interactive instrument view in the owning AED is available with
-`--instrument-only` or **F4**. Operator supply stays on that terminal's
-input path. A local writable endpoint available to the same operating
-system user would also be callable through the managed agent's shell.
+`--instrument-only` or **F4**.
+
+## Operating from another pane
+
+`aed control [HOST:ID]` selects a session the same way as `watch` and
+operates its instrument from another terminal. The owning AED keeps the
+only deck, instrument and host connection. Once the session has a native
+ID, it listens on a socket beside the record, readable and writable only
+by its user. A controller sends its terminal size and its instrument
+input. The owner applies that input to the same instrument at the
+controller's own input spacing and renders the focused view at the
+controller's size. The controller draws those lines in its own palette.
+The event log counts remote actions in `strokes` and again in
+`remote_strokes`.
+
+Remote input reaches the instrument only: strokes, logs, winding,
+dragging, the damper and the gauge fill. Prompts, approvals,
+interruption and closing the session stay on the owning terminal. A
+pending approval is shown in the controller but decided in the owning
+pane. When the controller leaves or loses focus, a drag or held key ends.
+
+The managed agent runs as the same operating system user and could reach
+the socket through its shell. Every connection therefore has to enter a
+six-digit code that the owning pane shows for it. A wrong code closes the
+connection and the socket refuses connections for a second. One
+controller is connected at a time, and a pairing left unfinished expires
+after 90 seconds. Pairing shows that someone could read the owning pane.
+It is not an operating-system boundary. A process that can read or type
+into that pane, for example through a terminal multiplexer, or that can
+inspect AED's memory, has the operator's authority too.
 
 ## Moving between native and managed work
 

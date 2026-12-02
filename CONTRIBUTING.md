@@ -32,6 +32,7 @@ models and settings, and what the run does not establish.
 | `src/process.rs` | Native child environment, protocol pipes, and process lifetime. |
 | `src/claude.rs`, `src/codex.rs` | Everything host-specific: launch, catalog, configuration and confirmation, protocol messages, usage, versions. |
 | `src/store.rs` | Session records for `--resume`. |
+| `src/control.rs` | Pairing and operating an open session's instrument from another pane. |
 | `src/tui.rs` | Rendering and input. It uses host state and adapter-provided readouts. |
 | `src/config.rs` | User appearance, controls and reusable tier lists. |
 

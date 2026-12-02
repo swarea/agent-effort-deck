@@ -68,11 +68,14 @@ look.
 
 ![The clockwork in the demo: two held winds fill the spring with smaller gains each time, and the governor slows the deck's decline.](docs/clockwork.gif)
 
-- **Flywheel.** Tap **Space** to build speed. Drag right across the drive
-  to accelerate and left to brake. A slow rotor produces little charge.
-  Once it is spinning fast enough, output exceeds working drain. As it
-  coasts, the rotor keeps supplying charge while output falls. It rewards
-  short bursts of input timed around the speed and charge readouts.
+- **Flywheel.** Tap **Space** to build speed, or drag right across the
+  drive to accelerate and left to brake. Each tap adds the same speed,
+  but the rotor's stored charge grows with the square of its speed, so a
+  tap is worth more the faster the rotor already turns: about one point
+  from rest and nine at high speed. Above about 58% speed it generates
+  more than the working drain; as it coasts, its output falls. Keeping
+  it spinning with a tap every several seconds is cheap, while spinning
+  it up again from rest takes a burst.
 
 ![Flywheel recorded in a terminal. Taps build speed, the generator runs above working drain, and the rotor coasts.](docs/flywheel.gif)
 
@@ -91,6 +94,7 @@ aed sessions                           # resumable managed sessions
 aed run claude --resume                # latest in this directory and native home
 aed run claude --fork-native SESSION   # carry a closed conversation into a new deck
 aed watch claude:SESSION               # follow it read-only from another pane
+aed control claude:SESSION             # operate its instrument from another pane
 ```
 
 Press **Enter** to write and send a prompt. **Alt+Enter** inserts a line
@@ -101,6 +105,12 @@ the session. **Alt+↑** and **Alt+↓** recall prompts within the current
 process. Outside the composer, **Esc** interrupts the agent.
 
 **F4** toggles an instrument-focused view with the current host status.
+To keep the conversation in one pane and the instrument in another, run
+`aed control` in the second pane and enter the code the session pane
+shows. The second pane works the same instrument and shows its gauge,
+while prompts and approvals stay with the session.
+[How the second pane is paired](docs/how-it-works.md#operating-from-another-pane)
+
 **Tab** opens the conversation. **F3** opens provider details, including
 reported subscription or account rate-limit windows when available.
 Those windows are separate from AED charge.

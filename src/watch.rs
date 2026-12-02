@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-fn find(id: Option<&str>) -> Result<Record> {
+pub fn find(id: Option<&str>) -> Result<Record> {
     if let Some((host, id)) = id.and_then(|id| id.split_once(':')) {
         return store::read(host, id)?
             .with_context(|| format!("no managed session {host}:{id}; see aed sessions"));

@@ -57,6 +57,15 @@ pub enum GaugeFill {
     Segments,
 }
 
+impl GaugeFill {
+    pub fn other(self) -> Self {
+        match self {
+            Self::Solid => Self::Segments,
+            Self::Segments => Self::Solid,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum View {

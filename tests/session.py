@@ -966,6 +966,56 @@ class SessionTests(unittest.TestCase):
         os.kill(terminal.pid, signal.SIGTERM)
         terminal.finish(128 + signal.SIGTERM)
 
+    def test_another_pane_operates_the_instrument_after_pairing(self):
+        owner = self.open("run", "codex", "--events", str(self.event_path), env=self.env)
+        owner.expect("LIVE")
+        # The thread, and so the session, exists from its first turn.
+        owner.prompt("first confidential prompt")
+        owner.expect("CODEX APPROVAL")
+        sessions = Path(self.tmp, "state", "aed", "sessions")
+        self.wait_for(lambda: any(sessions.glob("codex-*.control")))
+
+        seen = set()
+
+        def shown_code():
+            """The newest code in the owning pane; each connection gets its own."""
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline:
+                codes = re.findall(rb"Pairing code (\d{6})", ANSI.sub(b"", owner.raw))
+                if codes and codes[-1] not in seen:
+                    seen.add(codes[-1])
+                    return codes[-1]
+                owner._read(0.05)
+            self.fail("no new pairing code in the owning pane")
+
+        guess = self.open("control", env=self.env, rows=16, columns=44)
+        guess.expect("Enter the code shown")
+        code = shown_code()
+        guess.send(b"111111" if code == b"000000" else b"000000")
+        guess.expect("does not match")
+        shown_code()  # The pane reconnects for another try.
+        guess.send(b"\x1b")
+        guess.finish(0)
+
+        controller = self.open("control", env=self.env, rows=16, columns=44)
+        controller.expect("Enter the code shown")
+        controller.send(shown_code())
+        controller.expect("APPROVAL  waiting in the AED pane")
+        controller.send(b"y")  # Approvals are decided in the owning pane only.
+        controller.send(b" ")
+        self.wait_for(lambda: self.read_events()[-1]["state"]["remote_strokes"] == 1)
+        owner.send(b"n")
+        owner.expect("Turn complete.")
+        controller.send(b"q")
+        controller.finish(0)
+        owner.checked = len(owner.raw)
+        owner.expect("Tab Response")
+        owner.send(b"q")
+        owner.finish(0)
+        final = self.read_events()[-1]["state"]
+        self.assertEqual((final["strokes"], final["remote_strokes"]), (1, 1))
+        self.assertFalse(any(sessions.glob("*.control")))
+
     def test_disconnect_restores_terminal(self):
         terminal = self.open("run", "codex", env=self.env)
         terminal.expect("LIVE")

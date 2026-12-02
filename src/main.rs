@@ -1,6 +1,7 @@
 mod claude;
 mod codex;
 mod config;
+mod control;
 mod engine;
 mod instrument;
 mod process;
@@ -33,6 +34,8 @@ Usage
   aed watch [HOST:ID] [--json] [--once]
                                    Follow a managed session read-only, from
                                    another pane or a script
+  aed control [HOST:ID]            Operate an open session's instrument from
+                                   another pane, after pairing with its code
 
 Options
   --instrument pump|stove|clockwork|flywheel
@@ -319,6 +322,15 @@ fn run() -> Result<i32> {
                 }
             }
             return watch::run(id, json, once);
+        }
+        Some("control") => {
+            let id = match &args[1..] {
+                [] => None,
+                [id] if !id.starts_with('-') => Some(id.as_str()),
+                _ => bail!("usage: aed control [HOST:ID]"),
+            };
+            let config = config::Config::load()?;
+            return control::run(id, &config.appearance, config.controls.mouse);
         }
         Some("presets") => {
             let machine = matches!(&args[1..], [arg] if arg == "--json");

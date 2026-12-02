@@ -13,7 +13,7 @@ use crossterm::{
     event::{
         self, DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
         Event, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton,
-        MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+        MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute, queue,
     style::{Attribute, Color, Print, SetAttribute, SetForegroundColor},
@@ -22,6 +22,7 @@ use crossterm::{
         EnterAlternateScreen, LeaveAlternateScreen,
     },
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -143,7 +144,7 @@ fn granted_keyboard_flags() -> Option<u8> {
     None
 }
 
-struct Screen {
+pub(crate) struct Screen {
     out: Stdout,
     mouse: bool,
     /// The terminal reports key press, repeat and release separately.
@@ -159,7 +160,7 @@ struct Screen {
 }
 
 impl Screen {
-    fn open(mouse: bool, appearance: &Appearance) -> Result<Self> {
+    pub(crate) fn open(mouse: bool, appearance: &Appearance) -> Result<Self> {
         terminal::enable_raw_mode()?;
         let rgb_color = std::env::var("COLORTERM")
             .is_ok_and(|term| matches!(term.as_str(), "truecolor" | "24bit"))
@@ -211,7 +212,16 @@ impl Screen {
         Ok(screen)
     }
 
-    fn draw(&mut self, size: (u16, u16), lines: Vec<Line>) -> io::Result<()> {
+    pub(crate) fn terminal_size(&self) -> io::Result<(u16, u16)> {
+        terminal::size()
+    }
+
+    /// The terminal reports key press, repeat and release separately.
+    pub(crate) fn exact_keys(&self) -> bool {
+        self.exact_keys
+    }
+
+    pub(crate) fn draw(&mut self, size: (u16, u16), lines: Vec<Line>) -> io::Result<()> {
         if size == self.size && self.previous == lines {
             return Ok(());
         }
@@ -282,8 +292,8 @@ impl Drop for Screen {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Tone {
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Tone {
     Plain,
     Quiet,
     Bright,
@@ -327,12 +337,36 @@ impl Tone {
     }
 }
 
-#[derive(Default, PartialEq, Eq)]
-struct Line(Vec<(Tone, String)>);
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Line(Vec<(Tone, String)>);
 
 impl Line {
     fn new(tone: Tone, text: impl Into<String>) -> Self {
         Self(vec![(tone, text.into())])
+    }
+
+    pub(crate) fn plain(text: impl Into<String>) -> Self {
+        Self::new(Tone::Plain, text)
+    }
+
+    pub(crate) fn bright(text: impl Into<String>) -> Self {
+        Self::new(Tone::Bright, text)
+    }
+
+    pub(crate) fn quiet(text: impl Into<String>) -> Self {
+        Self::new(Tone::Quiet, text)
+    }
+
+    pub(crate) fn warning(text: impl Into<String>) -> Self {
+        Self::new(Tone::Warning, text)
+    }
+
+    /// Removes control characters from text that arrived from elsewhere.
+    pub(crate) fn sanitized(mut self) -> Self {
+        for (_, text) in &mut self.0 {
+            text.retain(|ch| !ch.is_control());
+        }
+        self
     }
 
     fn add(&mut self, tone: Tone, text: impl Into<String>) {
@@ -420,8 +454,21 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     rows
 }
 
+/// A controller pane connected to this session's control socket.
+#[derive(Clone, Default, PartialEq, Eq)]
+enum ControlPane {
+    #[default]
+    None,
+    Pairing(String),
+    Paired,
+}
+
 #[derive(Default)]
 struct View {
+    /// Drawn for a paired controller in another pane, which operates the
+    /// instrument only.
+    remote: bool,
+    control_pane: ControlPane,
     composing: bool,
     draft: String,
     caret: usize,
@@ -1230,7 +1277,8 @@ fn layout(
     } else {
         let room = height - 1;
         let side_by_side = agent.is_some() && !view.instrument_focus && width >= 86;
-        if let Some(agent) = agent.filter(|agent| !agent.ui().approvals.is_empty()) {
+        if let Some(agent) = agent.filter(|agent| !view.remote && !agent.ui().approvals.is_empty())
+        {
             approval(&mut frame, agent, deck, view, width, room);
         } else if let Some(agent) = agent.filter(|_| view.provider_view) {
             frame
@@ -1344,8 +1392,14 @@ fn layout(
                             .resource_request
                             .as_ref()
                             .filter(|request| request.met_at.is_none());
-                        if available <= 2 && (blocked || host.pending || request.is_some()) {
+                        let approval = view.remote && !agent.ui().approvals.is_empty();
+                        if available <= 2
+                            && (blocked || host.pending || request.is_some() || approval)
+                        {
                             let mut flags = Line::default();
+                            if approval {
+                                flags.add(Tone::Warning, "Approval  ");
+                            }
                             if blocked {
                                 flags.add(Tone::Warning, "Blocked  ");
                             }
@@ -1364,6 +1418,12 @@ fn layout(
                             ));
                         }
                         if available > 1 {
+                            if approval {
+                                frame.lines.push(Line::new(
+                                    Tone::Warning,
+                                    "APPROVAL  waiting in the AED pane",
+                                ));
+                            }
                             if let Some(issue) = &host.host_issue {
                                 frame
                                     .lines
@@ -1393,7 +1453,9 @@ fn layout(
                 frame.lines.push(Line::default());
             }
         }
-        let shortcuts = if agent.is_some() {
+        let shortcuts = if view.remote {
+            "Q Detach"
+        } else if agent.is_some() {
             if view.provider_view && !view.composing {
                 "F3 Back   R Refresh   PgUp/PgDn Scroll"
             } else if view.composing {
@@ -1406,7 +1468,18 @@ fn layout(
         } else {
             "Q Quit"
         };
-        frame.lines.push(Line::new(Tone::Quiet, shortcuts));
+        frame.lines.push(match &view.control_pane {
+            ControlPane::Pairing(code) => Line::new(
+                Tone::Accent,
+                format!("Pairing code {code} for another pane"),
+            ),
+            ControlPane::Paired => {
+                let mut line = Line::new(Tone::Quiet, shortcuts);
+                line.add(Tone::Charge, "   ◇ remote");
+                line
+            }
+            ControlPane::None => Line::new(Tone::Quiet, shortcuts),
+        });
     }
     frame.lines.truncate(height);
     for line in &mut frame.lines {
@@ -1455,7 +1528,13 @@ impl Recording {
         Ok(())
     }
 
-    fn sample(deck: &Deck, gauge: &Gauge, agent: Option<&Live>, view: &View) -> (f64, Value) {
+    /// `strokes` counts operator actions in this pane and in a paired one.
+    fn sample(
+        deck: &Deck,
+        gauge: &Gauge,
+        agent: Option<&Live>,
+        (local, remote): (u64, u64),
+    ) -> (f64, Value) {
         let snapshot = deck.snapshot();
         let phase = match snapshot.condition {
             Condition::Available => "available",
@@ -1464,7 +1543,8 @@ impl Recording {
         };
         let state = json!({
             "mode": agent.map_or("simulation", |agent| agent.state(deck).host),
-            "target":snapshot.target, "phase":phase, "strokes":view.strokes,
+            "target":snapshot.target, "phase":phase, "strokes":local + remote,
+            "remote_strokes":remote,
             "promotion":snapshot.promotion, "drain":gauge.drain,
             "instrument":gauge.instrument.name(), "instrument_load":gauge.instrument.load(),
             "agent":agent.map(|agent| json!({
@@ -1543,6 +1623,11 @@ pub fn run(
         instrument_focus: options.appearance.view == crate::config::View::Instrument,
         ..View::default()
     };
+    // A paired controller pane gets its own view of the same instrument.
+    let mut remote = View::default();
+    let mut remote_controls = Controls::default();
+    let mut control: Option<crate::control::Server> = None;
+    let mut control_tried = false;
     let start = Instant::now();
     let mut clock = start;
     let mut recording = log
@@ -1571,10 +1656,36 @@ pub fn run(
                 break code;
             }
             let now = Instant::now();
+            let mut inputs: Vec<(bool, Event, Instant)> = events
+                .drain(..)
+                .map(|(input, at)| (false, input, at))
+                .collect();
+            if let Some(server) = &mut control {
+                let paired = server.poll(now);
+                inputs.extend(paired.into_iter().map(|(input, at)| (true, input, at)));
+                inputs.sort_by_key(|(_, _, at)| *at);
+                let pane = match server.status() {
+                    crate::control::Status::Idle => ControlPane::None,
+                    crate::control::Status::Pairing(code) => ControlPane::Pairing(code.into()),
+                    crate::control::Status::Paired => ControlPane::Paired,
+                };
+                if pane == ControlPane::Paired && view.control_pane != ControlPane::Paired {
+                    remote = View {
+                        remote: true,
+                        instrument_focus: true,
+                        gauge_style: view.gauge_style,
+                        gauge_fill: view.gauge_fill,
+                        strokes: remote.strokes,
+                        ..View::default()
+                    };
+                    remote_controls = Controls::default();
+                }
+                view.control_pane = pane;
+            }
             // Use the previous host activity for the elapsed interval.
             // The host's newly received state applies from this sample onward.
             let drain = drain_for(agent.as_deref());
-            let first = events.first().map_or(now, |(_, at)| *at);
+            let first = inputs.first().map_or(now, |(_, _, at)| (*at).max(clock));
             crate::instrument::advance(
                 &mut deck,
                 &mut instrument,
@@ -1586,6 +1697,20 @@ pub fn run(
                 agent.poll(&deck)?;
                 agent.ui_mut().track_request(&deck);
                 keeper.keep(&deck, &instrument, idle_drain, agent.as_mut(), false);
+                let host = agent.state(&deck);
+                if !control_tried
+                    && keeper.lock.is_some()
+                    && let Some(native_id) = host.native_id
+                {
+                    control_tried = true;
+                    match crate::control::Server::bind(host.host, &native_id) {
+                        Ok(server) => control = Some(server),
+                        Err(error) => {
+                            agent.ui_mut().notice =
+                                format!("Another pane cannot operate this instrument. {error:#}")
+                        }
+                    }
+                }
                 if let Some(draft) = agent.ui_mut().restored_prompt.take() {
                     view.draft = draft;
                     view.caret = view.draft.len();
@@ -1608,7 +1733,9 @@ pub fn run(
                 controls = Controls::default();
             }
             let mut quit = None;
-            for (input, at) in events.drain(..) {
+            for (from_remote, input, at) in inputs {
+                // A controller's input can be stamped before the last sample.
+                let at = at.max(clock);
                 crate::instrument::advance(
                     &mut deck,
                     &mut instrument,
@@ -1616,6 +1743,17 @@ pub fn run(
                     drain,
                 );
                 clock = at;
+                if from_remote {
+                    dispatch_remote(
+                        input,
+                        at,
+                        &mut deck,
+                        &mut instrument,
+                        &mut remote,
+                        &remote_controls,
+                    );
+                    continue;
+                }
                 if let Some(code) = dispatch(
                     input,
                     at,
@@ -1653,7 +1791,12 @@ pub fn run(
             };
             if let Some(recording) = &mut recording {
                 recording.write(
-                    Recording::sample(&deck, &gauge, agent.as_deref(), &view),
+                    Recording::sample(
+                        &deck,
+                        &gauge,
+                        agent.as_deref(),
+                        (view.strokes, remote.strokes),
+                    ),
                     recording.start.elapsed().as_millis(),
                     None,
                 )?;
@@ -1665,9 +1808,30 @@ pub fn run(
             let frame = layout(&deck, &gauge, agent.as_deref(), &view, size, animate);
             screen.draw(size, frame.lines)?;
             controls = frame.controls;
+            if let Some(server) = &mut control
+                && let Some((remote_size, exact_keys)) = server.viewport()
+            {
+                remote.exact_keys = exact_keys;
+                remote.model_change.clone_from(&view.model_change);
+                let animate = gauge.motion
+                    && remote
+                        .last_stroke
+                        .is_some_and(|stroke| stroke.elapsed() < Duration::from_millis(165));
+                let frame = layout(
+                    &deck,
+                    &gauge,
+                    agent.as_deref(),
+                    &remote,
+                    remote_size,
+                    animate,
+                );
+                remote_controls = frame.controls;
+                server.send_frame(frame.lines);
+            }
             let spinning =
                 gauge.motion && instrument.kind() == Kind::Flywheel && instrument.load() > 0.04;
-            let interval = if animate || spinning {
+            // A connected controller expects prompt input and smooth frames.
+            let interval = if animate || spinning || view.control_pane != ControlPane::None {
                 40
             } else if agent.as_deref().is_some_and(|agent| !agent.ready()) {
                 55
@@ -1696,7 +1860,12 @@ pub fn run(
             motion: false,
         };
         (
-            Recording::sample(&deck, &gauge, agent.as_deref(), &view),
+            Recording::sample(
+                &deck,
+                &gauge,
+                agent.as_deref(),
+                (view.strokes, remote.strokes),
+            ),
             recording.start.elapsed().as_millis(),
         )
     });
@@ -1802,6 +1971,88 @@ impl Keeper {
     }
 }
 
+/// A click or drag on the instrument's controls.
+fn operate_mouse(
+    mouse: MouseEvent,
+    at: Instant,
+    deck: &mut Deck,
+    instrument: &mut Instrument,
+    view: &mut View,
+    controls: &Controls,
+) {
+    match mouse.kind {
+        MouseEventKind::Down(MouseButton::Left) if hit(controls.pump, mouse.row, mouse.column) => {
+            if instrument.kind() == Kind::Flywheel {
+                view.crank = Some(mouse.column);
+                view.drive_moved = false;
+            } else {
+                stroke(deck, instrument, view);
+                view.crank = instrument.winds_while_held().then_some(mouse.column);
+            }
+        }
+        MouseEventKind::Down(MouseButton::Left)
+            if hit(controls.secondary, mouse.row, mouse.column) =>
+        {
+            instrument.operate_secondary();
+        }
+        MouseEventKind::Drag(MouseButton::Left) => {
+            if !hit(controls.pump, mouse.row, mouse.column) {
+                view.crank = None;
+            }
+            if let (Some(from), Some((_, left, right))) = (view.crank, controls.pump)
+                && instrument.kind() == Kind::Flywheel
+            {
+                let distance = f64::from(mouse.column) - f64::from(from);
+                let span = right.saturating_sub(left + 1).max(1) as f64;
+                if instrument.drive(distance / span) && !view.drive_moved {
+                    view.strokes += 1;
+                    view.drive_moved = true;
+                }
+                view.crank = Some(mouse.column);
+            } else if let Some(from) = view.crank
+                && mouse.column.abs_diff(from) >= 2
+            {
+                view.crank = Some(mouse.column);
+                key_stroke(deck, instrument, view, at);
+            }
+        }
+        MouseEventKind::Up(_) => view.crank = None,
+        _ => {}
+    }
+}
+
+/// Input from a paired controller pane. It reaches the instrument and the
+/// gauge fill only; prompts, approvals and quitting stay with the owner.
+fn dispatch_remote(
+    input: Event,
+    at: Instant,
+    deck: &mut Deck,
+    instrument: &mut Instrument,
+    view: &mut View,
+    controls: &Controls,
+) {
+    match input {
+        Event::FocusLost | Event::Resize(..) => view.crank = None,
+        Event::Mouse(mouse) => operate_mouse(mouse, at, deck, instrument, view, controls),
+        Event::Key(key) => {
+            let repeat = match key.kind {
+                KeyEventKind::Press => false,
+                KeyEventKind::Repeat => true,
+                KeyEventKind::Release => return,
+            };
+            match key.code {
+                KeyCode::Char(' ') | KeyCode::F(2) if !repeat || instrument.winds_while_held() => {
+                    key_stroke(deck, instrument, view, at)
+                }
+                KeyCode::Char('d') if !repeat => instrument.operate_secondary(),
+                KeyCode::F(6) if !repeat => view.gauge_fill = view.gauge_fill.other(),
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
 fn dispatch(
     input: Event,
     at: Instant,
@@ -1816,47 +2067,7 @@ fn dispatch(
         return Ok(None);
     }
     if let Event::Mouse(mouse) = input {
-        match mouse.kind {
-            MouseEventKind::Down(MouseButton::Left)
-                if hit(controls.pump, mouse.row, mouse.column) =>
-            {
-                if instrument.kind() == Kind::Flywheel {
-                    view.crank = Some(mouse.column);
-                    view.drive_moved = false;
-                } else {
-                    stroke(deck, instrument, view);
-                    view.crank = instrument.winds_while_held().then_some(mouse.column);
-                }
-            }
-            MouseEventKind::Down(MouseButton::Left)
-                if hit(controls.secondary, mouse.row, mouse.column) =>
-            {
-                instrument.operate_secondary();
-            }
-            MouseEventKind::Drag(MouseButton::Left) => {
-                if !hit(controls.pump, mouse.row, mouse.column) {
-                    view.crank = None;
-                }
-                if let (Some(from), Some((_, left, right))) = (view.crank, controls.pump)
-                    && instrument.kind() == Kind::Flywheel
-                {
-                    let distance = f64::from(mouse.column) - f64::from(from);
-                    let span = right.saturating_sub(left + 1).max(1) as f64;
-                    if instrument.drive(distance / span) && !view.drive_moved {
-                        view.strokes += 1;
-                        view.drive_moved = true;
-                    }
-                    view.crank = Some(mouse.column);
-                } else if let Some(from) = view.crank
-                    && mouse.column.abs_diff(from) >= 2
-                {
-                    view.crank = Some(mouse.column);
-                    key_stroke(deck, instrument, view, at);
-                }
-            }
-            MouseEventKind::Up(_) => view.crank = None,
-            _ => {}
-        }
+        operate_mouse(mouse, at, deck, instrument, view, controls);
         return Ok(None);
     }
     if let Event::Paste(text) = input {
@@ -1902,11 +2113,7 @@ fn dispatch(
         return Ok(Some(130));
     }
     if !view.composing && key.code == KeyCode::F(6) {
-        view.gauge_fill = if view.gauge_fill == GaugeFill::Segments {
-            GaugeFill::Solid
-        } else {
-            GaugeFill::Segments
-        };
+        view.gauge_fill = view.gauge_fill.other();
         return Ok(None);
     }
     if key.code == KeyCode::F(2) {
