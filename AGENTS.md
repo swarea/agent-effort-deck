@@ -16,10 +16,12 @@ on. Keep the instruments playful and the engineering exact.
   terminal. Charge is AED's control quantity, not a measure of tokens,
   computation or quota. Tier order is the operator's policy.
 - Instruments (`src/instrument.rs`) differ in mechanics, not appearance.
-- Host knowledge lives only in `src/claude.rs` and `src/codex.rs` and their
-  fixtures in `tests/session.py`. Use the host's own terms, field names and
-  boundaries: Claude Code applies settings from the next model call, Codex
-  from the next turn. Do not normalize unlike measurements.
+- Host knowledge lives only in `src/claude.rs`, `src/codex.rs` and
+  `src/pi.rs` (with Pi's extension, `src/pi/aed.ts`) and their fixtures in
+  `tests/session.py`. Use the host's own terms, field names and boundaries:
+  Claude Code and Pi apply settings from the next model call, Codex from
+  the next turn. Do not normalize unlike measurements. Pi support is
+  experimental until a live run with a real model is recorded.
 - Keep target, requested, confirmed and observed state apart. Never report
   a configuration the host did not confirm.
 - The managed agent may read the deck and ask for resources. It never adds

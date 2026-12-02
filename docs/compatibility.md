@@ -9,6 +9,7 @@ Each claim below carries the strongest evidence it has reached.
 | **Host-reported** | The host confirmed a configuration. That is not proof of what the provider executed. |
 | **Not observable** | The host gives AED no signal for it. |
 | **Not verified** | Neither tested nor observed. |
+| **Checked** | The real host binary did it under AED with a local stand-in in place of a provider, so no model ran. Used for Pi only. |
 
 ## Hosts
 
@@ -37,6 +38,33 @@ Versions observed: Claude Code 2.1.330 and 2.1.333, Codex CLI 0.172.0. The
 hosts' protocols are not formally versioned for this use, so a later
 release can change them; AED stops with an error when an expected
 confirmation is missing.
+
+### Pi (experimental)
+
+Pi has not run under AED with a real model, so no Pi claim is
+**Observed**. **Checked** below means the real Pi binary did it under AED
+with a local stand-in in place of the provider (see the dated entry).
+
+| Capability | Pi 1.7.0 |
+| --- | --- |
+| Catalog with per-model thinking levels, read in an unsaved session | Tested, Checked |
+| Model and thinking level set one command after the other, confirmed by `get_state` | Tested, Checked |
+| A clamped level reported as applied by Pi, never as requested | Tested |
+| Target applied from the next model request, inside a run | Tested, Checked |
+| Configuration confirmed by the host | Host-reported |
+| Model and thinking level Pi used for each response | Tested, Checked |
+| Model name reported by the provider | Shown, not compared |
+| Effort executed by the backend | Not observable |
+| Only AED's extension loaded; startup refused without it | Tested, Checked |
+| Drift re-read after a run | Tested, Checked |
+| `aed_status` and `aed_request_resources` through the extension | Tested, Checked |
+| Transition note to the agent | Not offered |
+| Tool approvals through the extension | Tested, Checked |
+| Interrupt with `abort` | Tested, Checked |
+| Resume with the same deck | Tested, Checked |
+| Host usage kept under its native field names | Tested, Checked |
+| Provider problems shown with a host code | Not offered (Pi reports text only) |
+| Account and rate-limit details | Not offered |
 
 ## Terminals and platforms
 
@@ -339,3 +367,35 @@ findings come from each project's source and documentation at its
   agent may change its own options and only notify the client. It would
   lose host confirmation and operator authority that the native Claude
   Code and Codex interfaces provide.
+
+### 2026-12-02 · Pi 1.7.0 · managed sessions without a model
+
+`@earendil-works/pi-coding-agent` 1.7.0 from a scratch npm install, run by
+AED with `PI_OFFLINE=1`, an empty home directory and a scratch Pi agent
+directory selected with `--host-home`. Its only provider was a local
+OpenAI-compatible stand-in that answers from a fixed script (call
+`aed_status`, then `aed_request_resources`, then `bash`, then reply). No
+model or real provider was contacted.
+
+- **Checked.** `aed models pi` listed both stand-in models with the
+  levels Pi reported for each (`off` to `xhigh` without `minimal` for the
+  reasoning model, `off` for the other). AED loaded only its extension, Pi
+  reported it loaded with both tools active and its version as 1.7.0,
+  and `get_state` confirmed each target. Both AED tools answered through
+  the extension, the `bash` call waited for an approval and ran once
+  approved, and the run completed. Usage arrived under Pi's field names,
+  per response and for the session. A deck that ran out on the first tier
+  moved to the second while idle, Pi confirmed it, and every provider
+  request afterwards named the second model. Esc during a pending
+  approval aborted the run. A recorded session resumed with its deck.
+  In a fourth session the deck ran out while a `bash` approval waited
+  inside a run; Pi confirmed the new tier then, and the run's next
+  provider request used it. The extension's private directory was gone
+  after each session.
+- **Not established.** Anything a real provider does: whether it honours
+  the thinking level, how it names the model it served, its errors,
+  retries and limits. The stand-in returns at once, so a change applied
+  between AED's `set_model` and `set_thinking_level` was not exercised.
+  A level Pi clamps was seen in Pi's RPC directly (`max` became `xhigh`)
+  and under AED only in the fixture, because AED requests only levels Pi
+  listed. Native Windows was not tried.

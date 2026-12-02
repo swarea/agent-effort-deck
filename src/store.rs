@@ -18,7 +18,7 @@ use std::{
 pub struct Record {
     pub version: u32,
     pub host: String,
-    /// The host's own session (Claude Code) or thread (Codex) ID.
+    /// The host's own session (Claude Code, Pi) or thread (Codex) ID.
     #[serde(alias = "session_id")]
     pub native_id: String,
     /// The host version last reported for this session.
@@ -131,7 +131,7 @@ pub fn dir() -> Result<PathBuf> {
 }
 
 fn file_name(host: &str, session_id: &str) -> Result<String> {
-    if !matches!(host, "claude" | "codex")
+    if !matches!(host, "claude" | "codex" | "pi")
         || session_id.is_empty()
         || !session_id
             .chars()

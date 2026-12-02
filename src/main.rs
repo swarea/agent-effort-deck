@@ -6,6 +6,7 @@ mod engine;
 mod input;
 mod instrument;
 mod mechanism;
+mod pi;
 mod process;
 mod session;
 mod store;
@@ -28,9 +29,11 @@ Agent Effort Deck • Govern agent capability with a terminal instrument
 Usage
   aed [demo] [OPTIONS]             Open the credential-free instrument
   aed demo --json [OPTIONS]        Print the initial simulation state
-  aed models [claude|codex] [--json]  List a host's advertised catalog (default: codex)
+  aed models [claude|codex|pi] [--json]
+                                   List a host's advertised catalog (default: codex)
   aed run claude [OPTIONS]         Open a managed Claude Code session
   aed run codex [OPTIONS]          Open a managed Codex thread
+  aed run pi [OPTIONS]             Open a managed Pi session (experimental)
   aed choose HOST [--save NAME] [--instrument KIND]
                                    Choose and order tiers from a native catalog
   aed presets [--json]             List named tier policies
@@ -90,6 +93,7 @@ F5 switches to the next instrument; whatever the current one stores is lost.
 enum Host {
     Claude,
     Codex,
+    Pi,
 }
 
 impl Host {
@@ -97,6 +101,16 @@ impl Host {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Pi => "pi",
+        }
+    }
+
+    fn parse(name: &str) -> Option<Self> {
+        match name {
+            "claude" => Some(Self::Claude),
+            "codex" => Some(Self::Codex),
+            "pi" => Some(Self::Pi),
+            _ => None,
         }
     }
 
@@ -104,6 +118,7 @@ impl Host {
         match self {
             Self::Claude => claude::environment(selected),
             Self::Codex => codex::environment(selected),
+            Self::Pi => pi::environment(selected),
         }
     }
 }
@@ -372,10 +387,10 @@ fn run() -> Result<i32> {
         }
         Some("run") => {
             let host = match args.get(1).map(String::as_str) {
-                Some("claude") => Host::Claude,
-                Some("codex") => Host::Codex,
-                Some(other) => bail!("aed run supports claude and codex, not {other}"),
-                None => bail!("usage: aed run claude|codex [OPTIONS]"),
+                Some(name) => Host::parse(name).with_context(|| {
+                    format!("aed run supports claude, codex and pi, not {name}")
+                })?,
+                None => bail!("usage: aed run claude|codex|pi [OPTIONS]"),
             };
             args.drain(..2);
             Some(host)
@@ -500,7 +515,7 @@ fn run() -> Result<i32> {
             if machine {
                 println!("{}", serde_json::to_string_pretty(&records)?);
             } else if records.is_empty() && unstarted.is_empty() {
-                println!("No managed sessions. Start one with aed run claude or aed run codex.");
+                println!("No managed sessions. Start one with aed run claude, codex or pi.");
             } else {
                 for record in records {
                     let tier = &record.tiers[record.deck.tier];
@@ -604,7 +619,7 @@ fn run() -> Result<i32> {
                 .or_else(|| instrument::Kind::parse(&record.instrument));
             Some(record)
         }
-        (None, Some(_)) => bail!("--resume applies to aed run claude|codex"),
+        (None, Some(_)) => bail!("--resume applies to aed run claude|codex|pi"),
     };
     ensure!(
         io::stdin().is_terminal() && io::stdout().is_terminal(),
@@ -628,6 +643,16 @@ fn run() -> Result<i32> {
             }
             Some(Host::Codex) => {
                 let (agent, deck) = codex::Live::start(
+                    &options.tiers,
+                    options.tuning,
+                    record.as_ref(),
+                    environment.expect("live environment"),
+                    signals.flag(),
+                )?;
+                (deck, Some(Box::new(agent)))
+            }
+            Some(Host::Pi) => {
+                let (agent, deck) = pi::Live::start(
                     &options.tiers,
                     options.tuning,
                     record.as_ref(),
@@ -697,17 +722,13 @@ impl CatalogRow {
 fn catalog_command(args: &[String]) -> Result<i32> {
     let choose = args[0] == "choose";
     let mut args = args[1..].iter().peekable();
-    let host = match args.peek().map(|arg| arg.as_str()) {
-        Some("claude") => {
+    let host = match args.peek().and_then(|arg| Host::parse(arg)) {
+        Some(host) => {
             args.next();
-            Host::Claude
+            host
         }
-        Some("codex") => {
-            args.next();
-            Host::Codex
-        }
-        _ if !choose => Host::Codex,
-        _ => bail!("usage: aed choose claude|codex [--save NAME] [--host-home DIRECTORY]"),
+        None if !choose => Host::Codex,
+        None => bail!("usage: aed choose claude|codex|pi [--save NAME] [--host-home DIRECTORY]"),
     };
     let mut machine = false;
     let mut home = None;
@@ -790,6 +811,29 @@ fn catalog_command(args: &[String]) -> Result<i32> {
                         label,
                         efforts,
                         excludes_ultra,
+                    }
+                })
+                .collect()
+        }
+        Host::Pi => {
+            let models = pi::models(&environment)?;
+            if machine {
+                println!("{}", serde_json::to_string_pretty(&models)?);
+                return Ok(0);
+            }
+            models
+                .into_iter()
+                .map(|model| {
+                    let id = model.reference();
+                    CatalogRow {
+                        label: if model.name == model.id {
+                            id.clone()
+                        } else {
+                            format!("{id} ({})", model.name)
+                        },
+                        id,
+                        efforts: model.thinking_levels,
+                        excludes_ultra: false,
                     }
                 })
                 .collect()

@@ -61,7 +61,7 @@ const CLOSED: &str = "The session closed in AED.";
 
 pub fn socket_path(host: &str, native_id: &str) -> Result<PathBuf> {
     ensure!(
-        matches!(host, "claude" | "codex")
+        matches!(host, "claude" | "codex" | "pi")
             && !native_id.is_empty()
             && native_id
                 .chars()
@@ -76,7 +76,7 @@ pub fn socket_path(host: &str, native_id: &str) -> Result<PathBuf> {
 /// When neither leaves room for a socket path, a private directory under
 /// the system's temporary directory takes them.
 fn socket_dir() -> Result<PathBuf> {
-    // "claude-" or "codex-", a 36-character ID, ".control" and a separator.
+    // "claude-", the longest host prefix, a 36-character ID, ".control" and a separator.
     let fits = |dir: &std::path::Path| dir.as_os_str().len() + 52 <= SOCKET_PATH_LIMIT;
     if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
@@ -660,10 +660,7 @@ impl Instance {
 
     /// Started in this directory with the default native environment.
     fn here(&self) -> bool {
-        let host = match self.host.as_str() {
-            "claude" => crate::Host::Claude,
-            _ => crate::Host::Codex,
-        };
+        let host = crate::Host::parse(&self.host).unwrap_or(crate::Host::Codex);
         let cwd = std::env::current_dir().ok();
         let environment = host.environment(None).ok();
         cwd.is_some_and(|cwd| self.hello["cwd"] == json!(cwd))
@@ -764,7 +761,9 @@ fn discover(selector: Option<&str>) -> Result<(String, String)> {
     match chosen.as_slice() {
         [instance] => Ok((instance.host.clone(), instance.native_id.clone())),
         [] if open.is_empty() => {
-            bail!("no AED session is open; start one with `aed run claude` or `aed run codex`")
+            bail!(
+                "no AED session is open; start one with `aed run claude`, `aed run codex` or `aed run pi`"
+            )
         }
         [] => bail!(
             "no AED session is open in this directory and native environment; choose HOST:ID from: {}",

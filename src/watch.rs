@@ -25,23 +25,24 @@ pub fn find(id: Option<&str>) -> Result<Record> {
             .with_context(|| format!("no managed session {id}; see aed sessions"))?;
         ensure!(
             matches.next().is_none(),
-            "session ID is ambiguous; use claude:{id} or codex:{id}"
+            "session ID is ambiguous; use HOST:{id} from aed sessions"
         );
         return Ok(record);
     }
 
     let cwd = std::env::current_dir()?;
-    let claude = crate::Host::Claude.environment(None)?;
-    let codex = crate::Host::Codex.environment(None)?;
+    let environments = [crate::Host::Claude, crate::Host::Codex, crate::Host::Pi]
+        .map(|host| Ok((host.name(), host.environment(None)?)))
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
     let mut candidates: Vec<_> = records
         .into_iter()
         .filter(|record| {
-            let environment = if record.host == "claude" {
-                &claude
-            } else {
-                &codex
-            };
-            record.cwd == cwd && record.environment.as_ref() == Some(environment)
+            let environment = environments
+                .iter()
+                .find(|(name, _)| *name == record.host)
+                .map(|(_, environment)| environment);
+            record.cwd == cwd && environment.is_some() && record.environment.as_ref() == environment
         })
         .collect();
     let mut active = candidates

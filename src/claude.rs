@@ -680,20 +680,8 @@ impl Live {
                         json!({"behavior":"deny","message":"No active AED turn."}),
                     );
                 }
-                let summary = ["command", "file_path", "url", "pattern"]
-                    .iter()
-                    .find_map(|field| input[field].as_str().map(str::to_owned))
-                    .unwrap_or_else(|| {
-                        let mut text = input.to_string();
-                        if text.len() > 600 {
-                            let mut end = 600;
-                            while !text.is_char_boundary(end) {
-                                end -= 1;
-                            }
-                            text.truncate(end);
-                        }
-                        text
-                    });
+                let summary =
+                    crate::session::summarize(&input, &["command", "file_path", "url", "pattern"]);
                 let reason = request["decision_reason"].as_str().unwrap_or_default();
                 self.ui.approvals.push_back(Approval {
                     id: id.clone(),

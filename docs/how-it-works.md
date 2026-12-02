@@ -9,7 +9,7 @@ flowchart LR
     operator(["Operator"]) -- "keys, mouse" --> instrument["Instrument<br/>pump · stove · clockwork"]
     instrument -- "charge over time" --> deck["Deck<br/>tiers, effort, grace, promotion"]
     deck -- "target model and effort" --> adapter["Host adapter"]
-    adapter -- "settings, notes" --> host["Agent CLI<br/>claude -p · codex app-server"]
+    adapter -- "settings, notes" --> host["Agent CLI<br/>claude -p · codex app-server · pi --mode rpc"]
     host -- "confirmed settings, served model, usage" --> adapter
     host -- "aed_status, aed_request_resources" --> adapter
     adapter -- "requests, approvals" --> operator
@@ -101,7 +101,7 @@ block, such as rate limiting or unavailable credentials, deck time pauses.
 The instrument still advances in elapsed time. A real response clears the
 block. The provider manages its own retry and usage policy.
 
-**A host adapter** (`src/claude.rs`, `src/codex.rs`) turns the deck's
+**A host adapter** (`src/claude.rs`, `src/codex.rs`, `src/pi.rs`) turns the deck's
 target into host settings, confirms what the host applied, and reports
 what it observed. The readout keeps four things apart:
 
@@ -120,10 +120,11 @@ measure of computation, tokens, quota or reasoning quality. A tier order
 is the operator's policy, not a ranking published by a provider. Models
 and effort levels come from the host's catalog at startup; AED reads a
 model's effort levels in the order the host lists them, lowest first,
-which is the order both hosts used in every catalog observed. Each host
+which is the order every host used in every catalog observed. Each host
 also keeps its own terms: Claude Code has sessions and effort levels
 (`effortLevel`), Codex has threads and reasoning effort
-(`reasoningEffort`). A setting with the same name, such as `high`, is not
+(`reasoningEffort`), Pi has sessions, runs and thinking levels
+(`thinkingLevel`). A setting with the same name, such as `high`, is not
 assumed to mean the same thing on another model or host.
 
 ## Claude Code
@@ -190,14 +191,77 @@ and disables the agent's delegation features.
   names the operating system and terminal environment, so treat event
   logs and session records as local files.
 
+## Pi (experimental)
+
+Pi support is tested against protocol fixtures and was run with the real
+Pi 1.7.0 binary's RPC against a local stand-in for a provider. It has not
+run with a real model. The findings behind it are in
+[Compatibility](compatibility.md).
+
+AED starts `pi --mode rpc` with a new session ID (`--session-id`), or
+`--session` to resume, and the user's own Pi configuration. It appends its
+tool instructions to the system prompt and loads its own extension with
+`-ne -e`, so no other extension runs in the process: an extension can
+change the model or thinking level, and Pi itself asks for no approvals.
+Pi's built-in MCP support is an extension too and is not loaded.
+
+- **The extension.** AED's extension (`src/pi/aed.ts`) is part of the AED
+  binary. At launch AED writes it to a file only the user can read, in a
+  new directory only the user can enter, under `$XDG_RUNTIME_DIR` or the
+  system's temporary directory, and removes both when the session closes.
+  The extension reaches AED only through Pi's RPC extension UI subprotocol
+  on the same pipes. It reports that it is loaded with a `setStatus`
+  record, asks AED to answer `aed_status` and `aed_request_resources` with
+  an `input` dialog that AED answers with a JSON value, and asks for tool
+  approvals with a `confirm` dialog. AED refuses to start unless the
+  extension reports itself loaded, for the requested session, with both
+  tools active. AED cancels every other dialog.
+- **Catalog.** Pi reports thinking levels only for its current model. AED
+  reads the catalog from a second Pi process with an unsaved session
+  (`--no-session`), selecting each model there in turn, so the governed
+  session's history records no catalog reads. A model Pi lists but will
+  not select has no levels and cannot be a tier. Models are named by Pi's
+  `provider/id`; an ID that only one provider offers also selects it.
+- **Applying a target.** Pi handles commands concurrently and resets the
+  thinking level when the model changes, so AED sends `set_model` and then
+  `set_thinking_level`, each after the previous response, and then reads
+  `get_state`. Only `get_state` confirms: Pi clamps an unsupported level
+  without an error. AED then shows the level Pi applied and holds the
+  request as refused until the deck moves on. Pi uses the settings from
+  its next model request, also inside a running run. A request that
+  starts between the two commands runs on the new model with the level
+  Pi chose for the switch.
+- **Drift.** AED reads `get_state` again after every run, and whenever Pi
+  reports a thinking level change that AED did not ask for.
+- **Approvals.** The extension asks AED before every tool call except
+  Pi's read-only `read`, `grep`, `find` and `ls`. A decline, an abort, an
+  extension error or a request outside a run blocks the call.
+- **Interruption.** AED sends `abort`; Pi ends the run and settles any
+  pending approval itself.
+- **Observation.** Each assistant message records the `provider/model`
+  and thinking level Pi used for it, and `responseModel` when the provider
+  reported its own model name. AED shows the first as the served model,
+  flags it when it differs from the confirmed model after the first
+  response following a change, and shows the provider's name separately
+  in the details view without comparing the two. Usage is kept as Pi
+  reports it: `message.usage` for the latest response and
+  `get_session_stats` `tokens` for the session, under Pi's field names.
+  Pi reports provider failures as text without a code, so AED shows them
+  unclassified and does not pause the deck for them. The version comes
+  from the extension, which reads Pi's own `VERSION`.
+- **Not offered.** Pi reports no account, plan or rate-limit details over
+  RPC, and AED adds no transition notes to the agent's context.
+
 ## Host problems and shutdown
 
-Both hosts report provider and account problems in their own terms: Claude
+Claude Code and Codex report provider and account problems in their own terms: Claude
 Code with an `error` kind on a response and `api_retry` while it retries,
 Codex with an `error` notification carrying `codexErrorInfo` and
 `willRetry`. AED shows the host's code with a plain grouping (usage limit,
 rate limit, overloaded, sign-in, billing, context window, connection,
-provider error, model unavailable). Claude defers automatic settings
+provider error, model unavailable). Pi reports a failed response or a
+retry with its message text only, so AED shows that text unclassified.
+Claude defers automatic settings
 changes during a provider block. When work can resume, AED takes the
 current deck target. The operator can retry a failed turn with a new
 submission. Fuel and spring tension still release in real time, and a
@@ -248,13 +312,17 @@ the Codex thread identifier, and the session lineage Claude Code gives
 the commands it runs. That lineage includes the parent session ID, its
 effort level, its trace context and the socket and token for messaging
 it; Claude Code clears the same set itself before starting an independent
-process. Terminal capabilities, native configuration, authentication,
+process. AED also removes the session details Pi gives the commands its
+bash tool runs (`PI_SESSION_ID`, `PI_SESSION_FILE`, `PI_PROVIDER`,
+`PI_MODEL` and `PI_REASONING_LEVEL`), which Pi replaces itself for its
+own. Terminal capabilities, native configuration, authentication,
 providers, proxies and general execution settings are inherited. Catalog
-discovery and Claude forks use the same launch boundary.
+discovery, Pi's catalog process and Claude forks use the same launch
+boundary.
 
 ## Continuity
 
-Both hosts keep the conversation in their own session storage. After a
+Each host keeps the conversation in its own session storage. After a
 session's first turn, AED records its native ID, working directory,
 native configuration location, tiers, timing, the exact deck position
 and the instrument with its stored supply
@@ -284,8 +352,8 @@ names what would be lost and a second press within three seconds
 switches. A controller pane can switch too.
 
 Resume uses the original working directory and native configuration
-location. `--host-home` sets `CLAUDE_CONFIG_DIR` or `CODEX_HOME` in the
-child process. AED also checks the reported provider and, for Codex, the
+location. `--host-home` sets `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or
+`PI_CODING_AGENT_DIR` in the child process. AED also checks the reported provider and, for Codex, the
 authentication kind when available. Account identity within the same
 native environment remains under the host's control. Older records
 acquire this metadata on their next save. Select an older record
@@ -399,6 +467,11 @@ can resume or fork existing threads, but neither request exposes a
 dynamic-tool override. An ordinary Codex thread therefore needs a fresh
 managed thread to gain AED's tools. To leave a managed Codex thread, carry
 a handoff summary into a fresh native thread so stale AED tools are absent.
+
+Pi keeps a managed session in its own session file. AED's extension and
+instructions are launch-scoped: the same session opened with `pi` runs
+with the user's own extensions and without AED's tools or approvals, and
+its transcript may still mention AED.
 
 AED starts and owns its protocol child. Native CLI attachment and App
 Server thread subscriptions do not transfer a running process into that

@@ -29,6 +29,7 @@ INHERITED_IDENTITY = (
     "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION",
     "CLAUDE_CODE_CHILD_NOTES_DIR", "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_PID", "CLAUDE_EFFORT",
     "AI_AGENT", "TRACEPARENT", "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN",
+    "PI_SESSION_ID", "PI_SESSION_FILE", "PI_PROVIDER", "PI_MODEL", "PI_REASONING_LEVEL",
 )
 
 
@@ -36,7 +37,8 @@ def report_child_environment():
     if not (path := os.getenv("AED_TEST_CHILD_ENV")):
         return
     names = (*INHERITED_IDENTITY, "HERDR_ENV", "HERDR_BIN_PATH", "TERM", "PATH", "HTTPS_PROXY",
-             "CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL")
+             "CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR", "ANTHROPIC_BASE_URL",
+             "OPENAI_BASE_URL")
     Path(path).write_text(json.dumps({name: os.getenv(name) for name in names}))
 
 
@@ -369,6 +371,214 @@ def claude_fixture():
     assert not sys.stdin.read()
 
 
+# Pi's catalog: two models with the levels Pi reports for them, and one it
+# lists but refuses to select.
+PI_LEVELS = {"fixture/big": ["off", "low", "high"], "fixture/small": ["off"]}
+
+
+def pi_model(reference):
+    provider, model_id = reference.split("/")
+    return {"id": model_id, "name": f"Fixture {model_id.title()}", "api": "openai-completions",
+            "provider": provider, "baseUrl": "http://fixture.invalid", "reasoning": model_id == "big",
+            "input": ["text"], "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+            "contextWindow": 1000, "maxTokens": 100}
+
+
+def pi_fixture():
+    """A strict `pi --mode rpc` fixture in the shapes Pi 1.7.0 produced."""
+    report_child_environment()
+    args = sys.argv[1:]
+    assert args[:3] == ["--mode", "rpc", "-ne"], args
+    source = iter(sys.stdin)
+    scenario = os.getenv("AED_TEST_PI", "default")
+
+    def emit(**fields):
+        print(json.dumps(fields), flush=True)
+
+    def read(kind):
+        obj = json.loads(next(source))
+        assert obj.get("type") == kind, (kind, obj)
+        return obj
+
+    def respond(cmd, data=None, error=None):
+        body = {"id": cmd["id"], "type": "response", "command": cmd["type"],
+                "success": error is None}
+        if error:
+            body["error"] = error
+        elif data is not None:
+            body["data"] = data
+        emit(**body)
+
+    if "--no-session" in args:
+        assert "-e" not in args, args
+        listed = read("get_available_models")
+        respond(listed, {"models": [pi_model(ref) for ref in (*PI_LEVELS, "fixture/gated")]})
+        for reference, levels in PI_LEVELS.items():
+            chosen = read("set_model")
+            assert f"{chosen['provider']}/{chosen['modelId']}" == reference, chosen
+            respond(chosen, pi_model(reference))
+            respond(read("get_available_thinking_levels"), {"levels": levels})
+        respond(read("set_model"), error="No API key for fixture/gated")
+        assert not sys.stdin.read()
+        return
+
+    extension = Path(args[args.index("-e") + 1])
+    assert extension.stat().st_mode & 0o777 == 0o600
+    assert extension.parent.stat().st_mode & 0o777 == 0o700
+    text = extension.read_text()
+    assert "aed:approve" in text and "aed_request_resources" in text and "__AED_" not in text
+    if record := os.getenv("AED_TEST_PI_EXTENSION"):
+        Path(record).write_text(str(extension))
+    instructions = args[args.index("--append-system-prompt") + 1]
+    assert instructions.startswith("This session runs under Agent Effort Deck"), instructions
+    if scenario == "resume":
+        session_id = args[args.index("--session") + 1]
+        assert session_id == os.environ["AED_TEST_SESSION"], args
+    else:
+        session_id = args[args.index("--session-id") + 1]
+        Path(os.environ["AED_TEST_SESSION_FILE"]).write_text(session_id)
+    state = {"model": "fixture/small" if scenario in ("main", "resume") else "fixture/big",
+             "level": "off" if scenario in ("main", "resume") else "low"}
+
+    def ui(method, **fields):
+        request_id = f"ui-{method}-{fields.get('title', '')}-{time.monotonic_ns()}"
+        emit(type="extension_ui_request", id=request_id, method=method, **fields)
+        return request_id
+
+    if scenario != "noext":
+        ui("setStatus", statusKey="aed", statusText=json.dumps({
+            "protocol": 1, "event": "ready", "version": "1.7.0-fixture", "sessionId": session_id,
+            "tools": ["read", "bash", "edit", "write", "aed_status", "aed_request_resources"]}))
+    ui("notify", message="fire and forget", notifyType="info")
+
+    def get_state():
+        respond(read("get_state"), {
+            "model": pi_model(state["model"]), "thinkingLevel": state["level"],
+            "isStreaming": False, "isCompacting": False, "sessionId": session_id,
+            "messageCount": 0, "pendingMessageCount": 0})
+
+    def set_model(reference):
+        cmd = read("set_model")
+        assert f"{cmd['provider']}/{cmd['modelId']}" == reference, cmd
+        state["model"] = reference
+        if state["level"] not in PI_LEVELS[reference]:
+            state["level"] = "off"
+            emit(type="thinking_level_changed", level="off")
+        respond(cmd, pi_model(reference))
+
+    def set_level(level, applied=None):
+        cmd = read("set_thinking_level")
+        assert cmd["level"] == level, cmd
+        applied = applied or level  # Pi clamps without an error.
+        if applied != state["level"]:
+            state["level"] = applied
+            emit(type="thinking_level_changed", level=applied)
+        respond(cmd)
+
+    get_state()
+    if scenario == "noext":
+        assert not sys.stdin.read()
+        return
+    if scenario in ("default", "identity"):
+        set_level("high")
+        get_state()
+        assert not sys.stdin.read()
+        return
+    if scenario == "clamp":
+        set_level("high", applied="low")
+        get_state()
+        assert not sys.stdin.read()
+        return
+    if scenario == "resume":
+        assert not sys.stdin.read()
+        return
+
+    assert scenario == "main", scenario
+    set_model("fixture/big")
+    set_level("off")
+    get_state()
+    prompt = read("prompt")
+    assert prompt["message"] == "first confidential prompt", prompt
+    respond(prompt, {"disposition": "started"})
+    emit(type="agent_start")
+    emit(type="turn_start")
+
+    def reply(content, stop, served):
+        provider, model = state["model"].split("/")
+        message = {"role": "assistant", "content": content, "api": "openai-completions",
+                   "provider": provider, "model": model,
+                   "usage": {"input": 10, "output": 2, "cacheRead": 5, "cacheWrite": 0,
+                             "reasoning": 0, "totalTokens": 17,
+                             "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0,
+                                      "total": 0}},
+                   "stopReason": stop, "timestamp": 1, "responseId": "resp",
+                   "responseModel": served, "thinkingLevel": state["level"]}
+        emit(type="message_end", message=message)
+
+    def ask(tool, arguments=None):
+        payload = {"protocol": 1, "toolCallId": "call-0"}
+        if arguments is not None:
+            payload["arguments"] = arguments
+        request_id = ui("input", title=f"aed:{tool}", placeholder=json.dumps(payload),
+                        timeout=30000)
+        answer = read("extension_ui_response")
+        assert answer["id"] == request_id, answer
+        return answer
+
+    reply([{"type": "toolCall", "id": "call-0", "name": "aed_status", "arguments": {}}],
+          "toolUse", "served-big")
+    status = json.loads(ask("aed_status")["value"])
+    assert status["ok"], status
+    status = json.loads(status["text"])
+    assert status["host"]["host"] == "pi" and status["host"]["applies_at"] == "next_model_call"
+    assert status["host"]["confirmed"] == {"model": "fixture/big", "effort": "off"}, status
+    assert status["host"]["host_version"] == "1.7.0-fixture"
+    assert not json.loads(ask("aed_request_resources", {"reason": "malformed"})["value"])["ok"]
+    assert json.loads(ask("aed_request_resources", {
+        "capability": "extra effort", "reason": "fixture private reason"})["value"])["ok"]
+    # No AED tool adds charge, and dialogs from elsewhere are cancelled.
+    assert ask("aed_charge", {})["cancelled"] is True
+    foreign = ui("select", title="Pick one", options=["a", "b"])
+    assert read("extension_ui_response") == {
+        "type": "extension_ui_response", "id": foreign, "cancelled": True}
+    emit(type="auto_retry_start", attempt=1, maxAttempts=3, delayMs=10,
+         errorMessage="529 overloaded")
+
+    def approval(command):
+        request_id = ui("confirm", title="aed:approve", message=json.dumps({
+            "protocol": 1, "toolCallId": "call-1", "toolName": "bash",
+            "input": {"command": command}}))
+        answer = read("extension_ui_response")
+        assert answer["id"] == request_id, answer
+        return answer
+
+    assert approval("printf fixture-only")["confirmed"] is True
+    # The deck runs out of grace while the run works; Pi takes the new
+    # target between model requests.
+    set_model("fixture/small")
+    set_level("off")
+    get_state()
+    emit(type="message_update", assistantMessageEvent={
+        "type": "text_delta", "contentIndex": 0, "delta": "fixture first"})
+    reply([{"type": "text", "text": "fixture first result"},
+           {"type": "toolCall", "id": "call-2", "name": "bash", "arguments": {}}],
+          "toolUse", "served-small")
+    request_id = ui("confirm", title="aed:approve", message=json.dumps({
+        "protocol": 1, "toolCallId": "call-2", "toolName": "bash",
+        "input": {"command": "sleep 60"}}))
+    abort = read("abort")
+    emit(type="tool_execution_end", toolCallId="call-2", toolName="bash", isError=True,
+         result={"content": [{"type": "text", "text": "Operation aborted"}], "details": {}})
+    emit(type="agent_settled", aborted=True)
+    respond(abort)
+    respond(read("get_session_stats"), {
+        "sessionId": session_id, "tokens": {"input": 20, "output": 4, "cacheRead": 5,
+                                            "cacheWrite": 0, "total": 29}, "cost": 0})
+    get_state()
+    # The abort settled the pending approval; a late answer is not expected.
+    assert not sys.stdin.read(), request_id
+
+
 class Terminal:
     def __init__(self, args, env=None, rows=30, columns=105, kitty=False):
         self.kitty = kitty
@@ -474,7 +684,7 @@ class Terminal:
 class SessionTests(unittest.TestCase):
     def setUp(self):
         self.tmp = self.enterContext(tempfile.TemporaryDirectory())
-        for host in ("codex", "claude"):
+        for host in ("codex", "claude", "pi"):
             Path(self.tmp, host).symlink_to(Path(__file__).resolve())
         env_path = str(Path(self.tmp)) + ":" + os.environ["PATH"]
         self.session_file = Path(self.tmp, "session-id")
@@ -1015,7 +1225,8 @@ class SessionTests(unittest.TestCase):
             "ANTHROPIC_BASE_URL": "https://claude.fixture.invalid",
             "OPENAI_BASE_URL": "https://codex.fixture.invalid",
         }
-        for host in ("claude", "codex"):
+        homes = {"claude": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME", "pi": "PI_CODING_AGENT_DIR"}
+        for host, variable in homes.items():
             with self.subTest(host=host):
                 path = Path(self.tmp, f"{host}-environment")
                 home = Path(self.tmp, f"{host}-home")
@@ -1033,10 +1244,118 @@ class SessionTests(unittest.TestCase):
                     self.assertEqual(child[key], inherited[key])
                 self.assertEqual(child["PATH"], self.env["PATH"])
                 self.assertEqual(child["TERM"], "xterm-256color")
-                self.assertEqual(child["CLAUDE_CONFIG_DIR" if host == "claude" else "CODEX_HOME"],
-                                 str(home))
+                self.assertEqual(child[variable], str(home))
                 terminal.send(b"q")
                 terminal.finish(0)
+
+    def test_pi_catalog_lists_reported_levels_and_chooses_tiers(self):
+        env = {**os.environ, **self.env}
+        listed = subprocess.check_output([BIN, "models", "pi"], env=env, text=True)
+        self.assertEqual(listed.splitlines(), [
+            "fixture/big (Fixture Big)  off  low  high",
+            "fixture/small (Fixture Small)  off (fixed)",
+            "fixture/gated (Fixture Gated)  effort unreported",
+        ])
+        catalog = json.loads(subprocess.check_output([BIN, "models", "pi", "--json"], env=env))
+        self.assertEqual([(row["provider"], row["id"], row["thinkingLevels"]) for row in catalog], [
+            ("fixture", "big", ["off", "low", "high"]), ("fixture", "small", ["off"]),
+            ("fixture", "gated", [])])
+        terminal = self.open("choose", "pi", env=self.env)
+        terminal.expect("Tier numbers in order")
+        terminal.send(b"3\r")  # Pi refused to select it, so it has no levels.
+        terminal.expect("Choose distinct numbered models")
+        terminal.send(b"1 2\r")
+        terminal.expect("aed run pi --tiers 'fixture/big,fixture/small'")
+        terminal.finish(0, restored=False)
+
+    def test_pi_governs_tools_approvals_and_abort(self):
+        record = Path(self.tmp, "pi-extension")
+        terminal = self.open("run", "pi", "--tiers", "fixture/big,small", "--initial", "0",
+                             "--grace", "1.5", "--cycle", "30", "--idle-drain", "0",
+                             "--events", str(self.event_path),
+                             env={**self.env, "AED_TEST_PI": "main",
+                                  "AED_TEST_PI_EXTENSION": str(record)})
+        terminal.expect("LIVE · PI")
+        terminal.prompt("first confidential prompt")
+        terminal.expect("PI APPROVAL")
+        terminal.expect("printf fixture-only")
+        terminal.send(b"y")
+        terminal.expect("sleep 60")  # The second approval arrives after the change.
+        terminal.send(b"\x1b")
+        terminal.expect("Run interrupted.")
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            host = self.read_events()[-1]["state"]["agent"]["state"]
+            if host["phase"] == "idle" and not host["pending"]:
+                break
+            time.sleep(0.05)
+        terminal.send(b"q")
+        terminal.finish(0)
+        events = self.read_events()
+        agents = [row["state"]["agent"] for row in events]
+        final = agents[-1]
+        host = final["state"]
+        self.assertEqual(host["confirmed"], {"model": "fixture/small", "effort": "off"})
+        self.assertEqual(host["observed_model"], "fixture/small")
+        self.assertEqual(host["applies_at"], "next_model_call")
+        self.assertEqual(host["host_version"], "1.7.0-fixture")
+        self.assertFalse(host["observed_mismatch"])
+        self.assertIsNone(host["host_issue"])
+        self.assertEqual(final["turn_result"], "interrupted")
+        # Pi confirmed the new tier while the run was still working.
+        self.assertTrue(any(agent["state"]["phase"] in ("running", "approval")
+                            and agent["state"]["confirmed"]["model"] == "fixture/small"
+                            for agent in agents))
+        self.assertTrue(any(agent["state"]["phase"] == "approval" for agent in agents))
+        self.assertTrue(any((agent["state"]["host_issue"] or {}).get("native") == "auto_retry_start"
+                            for agent in agents))
+        # Usage keeps Pi's own field names and where it reported them.
+        self.assertEqual(final["usage_latest"], {
+            "source": "message.usage", "input": 10, "output": 2, "cacheRead": 5, "cacheWrite": 0,
+            "reasoning": 0, "totalTokens": 17})
+        self.assertEqual(final["usage_total"], {
+            "source": "get_session_stats.tokens", "input": 20, "output": 4, "cacheRead": 5,
+            "cacheWrite": 0, "total": 29})
+        self.assertEqual((final["resource_request_count"], final["status_read_count"]), (1, 1))
+        self.assertEqual(events[-1]["state"]["strokes"], 0)
+        log = self.event_path.read_text()
+        self.assertNotIn("confidential", log)
+        self.assertNotIn("fixture private reason", log)
+        # The extension lived only as long as the session.
+        extension = Path(record.read_text())
+        self.assertFalse(extension.exists() or extension.parent.exists())
+
+        session_id = self.session_file.read_text()
+        listed = json.loads(subprocess.check_output([BIN, "sessions", "--json"], env={
+            **os.environ, **self.env}))
+        self.assertEqual([(row["host"], row["native_id"]) for row in listed], [("pi", session_id)])
+        terminal = self.open("run", "pi", "--resume",
+                             env={**self.env, "AED_TEST_PI": "resume", "AED_TEST_SESSION": session_id})
+        terminal.expect("LIVE · PI")
+        terminal.send(b"\x03")
+        terminal.finish(130)
+
+    def test_pi_clamped_level_is_never_reported_as_applied(self):
+        terminal = self.open("run", "pi", "--initial", "62", "--cycle", "3600",
+                             "--events", str(self.event_path), env={**self.env, "AED_TEST_PI": "clamp"})
+        terminal.expect("LIVE · PI")
+        for shown in ("68%", "74%"):
+            time.sleep(0.15)
+            terminal.send(b" ")
+            terminal.expect(shown)
+        terminal.expect("Pi applied fixture/big / low")
+        terminal.send(b"q")
+        terminal.finish(0)
+        hosts = [row["state"]["agent"]["state"] for row in self.read_events()]
+        self.assertTrue(all(host["confirmed"] == {"model": "fixture/big", "effort": "low"}
+                            for host in hosts))
+        self.assertEqual(hosts[-1]["requested"], {"model": "fixture/big", "effort": "high"})
+        self.assertTrue(hosts[-1]["transition_rejected"] and hosts[-1]["pending"])
+
+    def test_pi_requires_its_extension(self):
+        terminal = self.open("run", "pi", env={**self.env, "AED_TEST_PI": "noext"})
+        terminal.expect("Pi did not load AED's extension")
+        terminal.finish(1, restored=False)
 
     def test_exited_host_with_inherited_stdout_is_detected_and_reaped(self):
         marker = Path(self.tmp, "descendant")
@@ -1250,5 +1569,7 @@ if __name__ == "__main__":
         fixture()
     elif Path(sys.argv[0]).name == "claude":
         claude_fixture()
+    elif Path(sys.argv[0]).name == "pi":
+        pi_fixture()
     else:
         unittest.main()

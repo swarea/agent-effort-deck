@@ -13,8 +13,8 @@ RUSTUP_TOOLCHAIN=1.88.0 scripts/check.sh   # the minimum supported Rust
 ```
 
 It runs formatting, Clippy, the unit tests and `tests/session.py`, which
-drives AED in a pseudo-terminal against fixtures that play the Claude Code
-and Codex protocols. No account or model is needed. CI runs the same
+drives AED in a pseudo-terminal against fixtures that play the Claude Code,
+Codex and Pi protocols. No account or model is needed. CI runs the same
 script with Rust 1.88.
 
 A live check needs a signed-in host CLI and uses its quota. Run it in a
@@ -31,7 +31,8 @@ models and settings, and what the run does not establish.
 | `src/mechanism.rs` | Drawings of each instrument's working parts, read from its state. |
 | `src/session.rs` | Operator-facing session state, AED's agent tools, and the `Agent` trait. |
 | `src/process.rs` | Native child environment, protocol pipes, and process lifetime. |
-| `src/claude.rs`, `src/codex.rs` | Everything host-specific: launch, catalog, configuration and confirmation, protocol messages, usage, versions. |
+| `src/claude.rs`, `src/codex.rs`, `src/pi.rs` | Everything host-specific: launch, catalog, configuration and confirmation, protocol messages, usage, versions. |
+| `src/pi/aed.ts` | AED's Pi extension: AED's tools and tool approvals over Pi's extension UI protocol. AED writes it to a private file at launch. |
 | `src/store.rs` | Session records for `--resume`. |
 | `src/control.rs` | Pairing and operating an open session's instrument from another pane. |
 | `src/tui.rs` | Rendering and input. It uses host state and adapter-provided readouts. |
@@ -43,7 +44,7 @@ Host knowledge belongs to its adapter and its fixture, so an update
 usually touches only those:
 
 1. Read the host's changelog or generated protocol types for the version,
-   and run `aed models claude|codex` to see the catalog it now reports.
+   and run `aed models claude|codex|pi` to see the catalog it now reports.
 2. Adjust the adapter. Prefer a capability check (a field the host
    reports, a confirmation it sends) over a version comparison, and stop
    with a clear error when a confirmation AED relies on is missing.

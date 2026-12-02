@@ -4,6 +4,11 @@
 
 The first version, not yet released.
 
+- Govern a Pi session with `aed run pi`, `aed models pi` and `aed choose pi`
+  (experimental). AED loads only its own Pi extension, which carries AED's
+  tools and asks for tool approvals, and confirms each model and thinking
+  level through Pi's own state. Tested against fixtures and the real Pi
+  1.7.0 RPC with a local stand-in, not with a real model.
 - Operate a session's instrument from another pane with `aed control`,
   after entering the code the session pane shows. Pair before the first
   prompt; the session pane then follows the conversation, and the

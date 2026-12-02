@@ -153,6 +153,25 @@ pub fn parse_resource_request(args: &Value) -> Option<ResourceRequest> {
     })
 }
 
+/// A tool input for an approval: the first of `fields` it has as text, or
+/// its JSON cut to 600 bytes.
+pub fn summarize(input: &Value, fields: &[&str]) -> String {
+    fields
+        .iter()
+        .find_map(|field| input[field].as_str().map(str::to_owned))
+        .unwrap_or_else(|| {
+            let mut text = input.to_string();
+            if text.len() > 600 {
+                let mut end = 600;
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                text.truncate(end);
+            }
+            text
+        })
+}
+
 pub struct Approval {
     pub id: Value,
     pub description: String,
@@ -193,8 +212,8 @@ pub struct HostState {
     /// The host served a model other than the one it confirmed.
     pub observed_mismatch: bool,
     pub last_switch: Option<SwitchCost>,
-    /// The host's own ID for the session (Claude Code) or thread (Codex),
-    /// once the host has saved it.
+    /// The host's own ID for the session (Claude Code, Pi) or thread
+    /// (Codex), once the host has saved it.
     pub native_id: Option<String>,
 }
 

@@ -20,6 +20,9 @@ smaller model. Your interaction changes what the agent actually runs on.
 > **Status: unreleased (0.1.0).** There is no release or package yet; build
 > from a checkout. Verified on Linux and WSL2 with Claude Code 2.1.330–2.1.333
 > and Codex CLI 0.172.0. Not verified on macOS or native Windows terminals.
+> **Pi support is experimental:** it is tested against protocol fixtures and
+> was run with the real Pi 1.7.0 binary against a local stand-in for a
+> provider, never with a real model.
 > [Compatibility](docs/compatibility.md) separates what is tested, what was
 > observed with real agents, and what the hosts do not let AED observe.
 
@@ -100,6 +103,7 @@ becomes the only client allowed to change its model and effort.
 aed run claude                         # use the current native model
 aed run claude --tiers sonnet,haiku --instrument stove
 aed run codex --tiers MODEL,MODEL       # IDs from aed models codex
+aed run pi --tiers PROVIDER/MODEL,...  # experimental; IDs from aed models pi
 aed sessions                           # resumable managed sessions
 aed run claude --resume                # latest in this directory and native home
 aed run claude --fork-native SESSION   # carry a closed conversation into a new deck
@@ -133,31 +137,34 @@ terminal's foreground color, as does `NO_COLOR`. You can also disable
 animation with `--reduced-motion` or mouse reporting with `--no-mouse`.
 [40×16 compact Stove](docs/compact.gif) · [31×14 Stove with a separate damper control](docs/stove-narrow.gif)
 
-| | Claude Code | Codex |
-| --- | --- | --- |
-| A new target applies from | the next model call, also inside a running turn | the next turn |
-| AED confirms it through | the host's applied settings | the host's settings notification |
-| Each response reports the model that served it | yes | only when the host reroutes |
-| Effort as executed by the backend | not observable | not observable |
-| Model switches from other sources | refused | not offered to the agent |
-| Resume with the same deck | yes | yes |
+| | Claude Code | Codex | Pi (experimental) |
+| --- | --- | --- | --- |
+| A new target applies from | the next model call, also inside a running turn | the next turn | the next model request, also inside a running run |
+| AED confirms it through | the host's applied settings | the host's settings notification | the host's state, read after each change |
+| Each response reports the model that served it | yes | only when the host reroutes | the model and thinking level Pi used, and the provider's model name when it reports one |
+| Effort as executed by the backend | not observable | not observable | not observable |
+| Model switches from other sources | refused | not offered to the agent | no other extension is loaded; settings are re-read after each run |
+| Resume with the same deck | yes | yes | yes |
 
-`aed models claude` and `aed models codex` list the advertised models and
-effort levels. Both hosts start with one model from the current native
-configuration. Choose an ordered list with `--tiers` to add model
-transitions. One reported effort is sufficient for a tier. AED requires
-the host to report at least one governable effort for the model.
+`aed models claude`, `aed models codex` and `aed models pi` list the
+advertised models and effort levels; Pi's are its thinking levels, and
+its models are named `provider/id`. Each host starts with one model from
+the current native configuration. Choose an ordered list with `--tiers`
+to add model transitions. One reported effort is sufficient for a tier.
+AED requires the host to report at least one governable effort for the
+model.
 
 Use `--host-home DIRECTORY` with `run` or `models` to select an existing
 native configuration directory for that invocation. AED also honors
-`CLAUDE_CONFIG_DIR` and `CODEX_HOME`. To resume, select the same native
-home as before. If a provider refuses a saved tier, resume with
+`CLAUDE_CONFIG_DIR`, `CODEX_HOME` and Pi's `PI_CODING_AGENT_DIR`. To
+resume, select the same native home as before. If a provider refuses a saved tier, resume with
 `--tiers` to replace it without refilling the deck. Codex uses your
 native sandbox, approval, and reviewer settings.
 
 ## Save a deck policy
 
-`aed run claude` and `aed run codex` start on the effective native model.
+`aed run claude`, `aed run codex` and `aed run pi` start on the effective
+native model.
 For a reusable multi-tier deck, add a preset to
 `$XDG_CONFIG_HOME/aed/config.toml` (default `~/.config/aed/config.toml`).
 Use the advertised IDs or aliases from `aed models HOST`, in the order
@@ -199,8 +206,8 @@ and Ctrl+C always closes the session. In the composer, keys that type or
 edit text stay text; an instrument key that types nothing, such as F2,
 still works the instrument. Hints on screen follow the bindings.
 
-`aed choose claude` or `aed choose codex` opens an optional numbered
-catalog. Enter model numbers in the order you want to govern them.
+`aed choose claude`, `aed choose codex` or `aed choose pi` opens an
+optional numbered catalog. Enter model numbers in the order you want to govern them.
 `--save NAME` appends a new preset while retaining your existing
 preferences. The selector shows what the host advertises; whether your
 account can run a model is known only once the host accepts it.
@@ -262,6 +269,12 @@ removes the agent's delegation tools, and answers tool approvals. It is not
 a sandbox: the agent's shell can still start other processes with your
 credentials, and a session opened with the native CLI instead of AED runs
 ungoverned. [How it works](docs/how-it-works.md) describes the boundary.
+
+Pi has no approvals or model guard of its own, so a managed Pi session
+loads AED's own extension and no other: your Pi extensions, including
+Pi's built-in MCP support, are not loaded while AED governs it. The
+extension asks you before every tool call except Pi's read-only `read`,
+`grep`, `find` and `ls`.
 
 `--events PATH` writes a local log of deck and host transitions with
 per-call token counts, without prompts or replies. Session records live in

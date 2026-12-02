@@ -21,7 +21,7 @@ const MESSAGE_LIMIT: u64 = 8 * 1024 * 1024;
 /// agent's lineage, or hold credentials for messaging it. Terminal
 /// capabilities, native configuration, authentication, providers, proxies
 /// and the rest of the execution environment are inherited.
-const INHERITED_IDENTITY: [&str; 16] = [
+const INHERITED_IDENTITY: [&str; 21] = [
     // Herdr's pane integration reports through these.
     "HERDR_PANE_ID",
     "HERDR_TAB_ID",
@@ -42,6 +42,13 @@ const INHERITED_IDENTITY: [&str; 16] = [
     "TRACEPARENT",
     "CLAUDE_CODE_MESSAGING_SOCKET",
     "CLAUDE_CODE_MESSAGING_TOKEN",
+    // Pi sets these for the commands its bash tool runs, and replaces them
+    // itself for its own.
+    "PI_SESSION_ID",
+    "PI_SESSION_FILE",
+    "PI_PROVIDER",
+    "PI_MODEL",
+    "PI_REASONING_LEVEL",
 ];
 
 /// A child process that speaks newline-delimited JSON on stdio.
