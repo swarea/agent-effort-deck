@@ -7,6 +7,7 @@ import errno
 import faulthandler
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import socketserver
 import json
 import os
 from pathlib import Path
@@ -1075,7 +1076,14 @@ def opencode_fixture():
         def do_DELETE(self):
             self.route("DELETE")
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    class Server(ThreadingHTTPServer):
+        def server_bind(self):
+            # HTTPServer looks up the host's full name, which can take
+            # longer than AED waits for the address on a macOS runner.
+            socketserver.TCPServer.server_bind(self)
+            self.server_name, self.server_port = self.server_address[:2]
+
+    server = Server(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
     print(json.dumps({"url": f"http://127.0.0.1:{server.server_port}"}), flush=True)
