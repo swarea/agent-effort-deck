@@ -16,14 +16,39 @@
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { VERSION } from "@earendil-works/pi-coding-agent";
+import { realpathSync } from "node:fs";
+import { isAbsolute, relative, resolve } from "node:path";
 import { Type } from "typebox";
 
 const PROTOCOL = 1;
 const STATUS_DESCRIPTION: string = __AED_STATUS_DESCRIPTION__;
 const REQUEST_DESCRIPTION: string = __AED_REQUEST_DESCRIPTION__;
+/** AED's instructions, appended to the system prompt of every run. Pi's own
+ * --append-system-prompt flag is left free, so the user's APPEND_SYSTEM.md
+ * still loads. */
+const INSTRUCTIONS: string = __AED_INSTRUCTIONS__;
 const AED_TOOLS = new Set(["aed_status", "aed_request_resources"]);
-/** Pi's built-in tools that only read. Every other tool call needs the operator. */
-const READ_ONLY = new Set(["read", "grep", "find", "ls"]);
+/** Pi's built-in tools that only read, exempt from approval for paths in the
+ * working directory. Every other tool call needs the operator, including
+ * grep and find, which can download a search tool when it is missing. */
+const READ_ONLY = new Set(["read", "ls"]);
+
+/** Whether a read stays in the working directory, following symbolic links. */
+function inWorkingDirectory(input: unknown, cwd: string): boolean {
+	const raw = (input as { path?: unknown } | undefined)?.path;
+	const target = typeof raw === "string" ? raw.replace(/^@/, "") : ".";
+	if (target.startsWith("~")) return false;
+	const real = (path: string): string => {
+		try {
+			return realpathSync(path);
+		} catch {
+			return resolve(path);
+		}
+	};
+	const root = real(cwd);
+	const inside = relative(root, real(resolve(cwd, target)));
+	return inside === "" || (!inside.startsWith("..") && !isAbsolute(inside));
+}
 
 type Answer = { ok: boolean; text: string };
 
@@ -85,7 +110,8 @@ export default function aed(pi: ExtensionAPI) {
 	});
 
 	pi.on("tool_call", async (event, ctx) => {
-		if (AED_TOOLS.has(event.toolName) || READ_ONLY.has(event.toolName)) return undefined;
+		if (AED_TOOLS.has(event.toolName)) return undefined;
+		if (READ_ONLY.has(event.toolName) && inWorkingDirectory(event.input, ctx.cwd)) return undefined;
 		const approved = await ctx.ui.confirm(
 			"aed:approve",
 			JSON.stringify({
@@ -99,6 +125,10 @@ export default function aed(pi: ExtensionAPI) {
 		if (approved === true) return undefined;
 		return { block: true, reason: "Declined by the AED operator." };
 	});
+
+	pi.on("before_agent_start", async (event) => ({
+		systemPrompt: `${event.systemPrompt}\n\n${INSTRUCTIONS}`,
+	}));
 
 	pi.on("session_start", (_event, ctx) => {
 		ctx.ui.setStatus(

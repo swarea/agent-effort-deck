@@ -350,7 +350,10 @@ impl Live {
         steps.push_back(json!({"subtype":"get_settings"}));
         let first = steps.pop_front().expect("settings read");
         let waiting = self.control(first)?;
-        self.requested = Some(target.clone());
+        // A re-read of the current settings asks for nothing new.
+        if !verify {
+            self.requested = Some(target.clone());
+        }
         self.config = Some(Config {
             target,
             steps,
@@ -414,8 +417,12 @@ impl Live {
                 applied.model, applied.effort
             );
         }
+        // Only a change starts the count of responses that may predate it,
+        // so a re-read after a run does not hide a mismatch.
+        if !config.verify || applied != self.confirmed {
+            self.calls_since_confirm = 0;
+        }
         self.confirmed = applied;
-        self.calls_since_confirm = 0;
         if !config.verify && !config.failed && self.confirmed != config.target {
             self.ui.rejected = true;
             self.ui.notice = "Claude Code reported different settings.".into();

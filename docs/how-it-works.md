@@ -234,8 +234,13 @@ Pi's built-in MCP support is an extension too and is not loaded.
 - **Drift.** AED reads `get_state` again after every run, and whenever Pi
   reports a thinking level change that AED did not ask for.
 - **Approvals.** The extension asks AED before every tool call except
-  Pi's read-only `read`, `grep`, `find` and `ls`. A decline, an abort, an
+  Pi's `read` and `ls` on paths that resolve, through symbolic links,
+  inside the working directory. `grep` and `find` are asked about too,
+  since Pi may download a search tool for them. A decline, an abort, an
   extension error or a request outside a run blocks the call.
+- **Instructions.** The extension adds AED's instructions to the system
+  prompt of each run, so Pi's `--append-system-prompt` and the user's
+  `APPEND_SYSTEM.md` remain Pi's own.
 - **Interruption.** AED sends `abort`; Pi ends the run and settles any
   pending approval itself.
 - **Observation.** Each assistant message records the `provider/model`

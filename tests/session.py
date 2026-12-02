@@ -429,8 +429,13 @@ def pi_fixture():
     assert "aed:approve" in text and "aed_request_resources" in text and "__AED_" not in text
     if record := os.getenv("AED_TEST_PI_EXTENSION"):
         Path(record).write_text(str(extension))
-    instructions = args[args.index("--append-system-prompt") + 1]
-    assert instructions.startswith("This session runs under Agent Effort Deck"), instructions
+    # AED's instructions travel in its extension, leaving Pi's own
+    # --append-system-prompt and APPEND_SYSTEM.md to the user.
+    assert "--append-system-prompt" not in args, args
+    assert "This session runs under Agent Effort Deck" in text
+    assert "before_agent_start" in text
+    # Reads outside the working directory need the operator.
+    assert 'new Set(["read", "ls"])' in text and "inWorkingDirectory" in text
     if scenario == "resume":
         session_id = args[args.index("--session") + 1]
         assert session_id == os.environ["AED_TEST_SESSION"], args

@@ -79,6 +79,10 @@ impl Extension {
             .replace(
                 "__AED_REQUEST_DESCRIPTION__",
                 &serde_json::to_string(REQUEST_DESCRIPTION)?,
+            )
+            .replace(
+                "__AED_INSTRUCTIONS__",
+                &serde_json::to_string(INSTRUCTIONS)?,
             );
         let mut open = std::fs::OpenOptions::new();
         open.write(true).create_new(true);
@@ -117,7 +121,6 @@ fn command(launch: &Launch, environment: &NativeEnvironment, extension: Option<&
     command.args(["--mode", "rpc", "-ne"]);
     if let Some(path) = extension {
         command.arg("-e").arg(path);
-        command.args(["--append-system-prompt", INSTRUCTIONS]);
     }
     match launch {
         Launch::New(id) => command.args(["--session-id", id]),
@@ -487,7 +490,10 @@ impl Live {
         steps.push_back(json!({"type":"get_state"}));
         let first = steps.pop_front().expect("state read");
         let waiting = self.send(first)?;
-        self.requested = Some(target.clone());
+        // A re-read of the current settings asks for nothing new.
+        if !verify {
+            self.requested = Some(target.clone());
+        }
         self.config = Some(Config {
             target,
             steps,
@@ -535,8 +541,12 @@ impl Live {
                 applied.model, applied.effort
             );
         }
+        // Only a change starts the count of responses that may predate it,
+        // so a re-read after a run does not hide a mismatch.
+        if !config.verify || applied != self.confirmed {
+            self.calls_since_confirm = 0;
+        }
         self.confirmed = applied;
-        self.calls_since_confirm = 0;
         if !config.verify && !config.failed && self.confirmed != config.target {
             // Pi clamps a level it does not support without an error.
             self.ui.rejected = true;

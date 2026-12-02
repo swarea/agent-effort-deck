@@ -273,8 +273,8 @@ ungoverned. [How it works](docs/how-it-works.md) describes the boundary.
 Pi has no approvals or model guard of its own, so a managed Pi session
 loads AED's own extension and no other: your Pi extensions, including
 Pi's built-in MCP support, are not loaded while AED governs it. The
-extension asks you before every tool call except Pi's read-only `read`,
-`grep`, `find` and `ls`.
+extension asks you before every tool call except Pi's `read` and `ls`
+inside the working directory. Your `APPEND_SYSTEM.md` still applies.
 
 `--events PATH` writes a local log of deck and host transitions with
 per-call token counts, without prompts or replies. Session records live in
