@@ -312,3 +312,30 @@ cycle and no operator.
   Under a long `XDG_STATE_HOME` its path exceeded the Unix socket limit
   and the session could not accept a controller. It now lives in
   `$XDG_RUNTIME_DIR/aed`.
+
+### 2026-12-02 · Other hosts, read from source
+
+No adapter exists for these hosts, and no model call was made. The
+findings come from each project's source and documentation at its
+2026-12-01 or 2026-12-02 head, and from a local OpenCode 2.4.1 binary.
+
+- **Pi 1.7.0** (RPC mode, JSON lines over stdio). It lists models and
+  thinking levels, sets both with `set_model` and `set_thinking_level`,
+  and reads them before every provider request, so a change applies from
+  the next model call. Each assistant message reports the model that
+  served it and the thinking level used. Pi has no native approvals, and
+  any loaded extension can change the model, so an adapter would need an
+  AED extension for approvals and AED's tools and would have to load only
+  that extension. This is the most promising candidate for a prototype.
+- **OpenCode 2.4.1** (an HTTP server marked experimental). It lists models
+  with effort variants, sets a session's model and variant for the next
+  model call, reports the model of each step, asks for permissions, and
+  can host the client's MCP tools. Plugins and commands can switch the
+  model without the client's consent, so AED could only detect such a
+  change afterwards.
+- **ACP** (Agent Client Protocol). Configuration options include model
+  and thought level, but the protocol defines no point at which a change
+  applies and does not report the model that served a request, and an
+  agent may change its own options and only notify the client. It would
+  lose host confirmation and operator authority that the native Claude
+  Code and Codex interfaces provide.
