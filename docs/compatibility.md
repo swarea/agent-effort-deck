@@ -571,6 +571,16 @@ Haiku deck, 10% initial charge, a 30-second cycle and a 3-second grace.
 
 ## Native host investigations
 
+### 2026-12-02 · OpenCode 1.2.27 · native Windows 11
+
+- **Observed.** `aed models opencode` started the npm-installed OpenCode
+  through its `opencode.cmd` wrapper. OpenCode 1.2.27 has no
+  `serve --stdio`, printed its usage instead of an address, and AED
+  stopped; it now says that it needs that server mode and names the
+  version it was checked with. No server process remained. No model call
+  was made.
+- **Not established.** AED with OpenCode 2.4.1 on Windows or macOS.
+
 ### 2026-12-02 · More hosts, from source and offline binaries
 
 No adapter followed from these, except as noted, and no model call was

@@ -162,7 +162,14 @@ impl Server {
             .env("OPENCODE_PASSWORD", &password)
             .env_remove("OPENCODE_SERVER_PASSWORD");
         let mut pipe = Pipe::spawn("OpenCode", command, shutdown)?;
-        let ready = pipe.next_until(Instant::now() + STARTUP, "its server address")?;
+        // An OpenCode without `serve --stdio`, such as 1.x, prints its usage
+        // instead of an address.
+        let ready = pipe
+            .next_until(Instant::now() + STARTUP, "its server address")
+            .context(
+                "OpenCode did not start a private server; AED needs `opencode serve --stdio`, \
+                 as in OpenCode 2.4.1 (check opencode --version)",
+            )?;
         let url = ready["url"]
             .as_str()
             .context("OpenCode did not report its server address")?;
