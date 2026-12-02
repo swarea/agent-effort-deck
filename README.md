@@ -11,20 +11,26 @@ reasoning effort.**
 
 A coding agent works on a real task while you keep its deck charged:
 stroke a pump, feed a stove, wind a clockwork, spin up a flywheel or
-charge an accumulator. While
-the charge holds, the agent keeps its strongest model and effort. As it
-runs down, the deck lowers the effort and then moves the agent to a
-smaller model. Your interaction changes what the agent actually runs on.
+charge an accumulator. While the charge holds, the agent stays on the
+first model of the deck you chose, at its highest effort. As the charge
+runs down, the deck lowers the effort and then moves the agent to the
+next model on your list. AED sets these through the agent's own
+interface, so your interaction changes what the agent actually runs on.
 
 ![The pump in the credential-free demo: charge drains to critical, the operator recovers it once, then lets Opus downgrade to Sonnet and pumps it straight back up.](docs/pump.gif)
 
-> **Status: unreleased (0.1.0).** There is no release or package yet; build
-> from a checkout. Verified on Linux and WSL2 with Claude Code 2.1.330–2.1.333
-> and Codex CLI 0.172.0. Native Windows ConPTY has been tested with a
-> Codex fixture. See the platform evidence below for scope.
-> **Pi support is experimental:** it is tested against protocol fixtures and
-> was run with the real Pi 1.7.0 binary against a local stand-in for a
-> provider, never with a real model.
+> **Status: unreleased (0.1.0), developed in the open.** There is no
+> release or package yet; build from a checkout.
+> - **Linux and WSL2:** real sessions observed with Claude Code
+>   2.1.330–2.1.333 and Codex CLI 0.172.0.
+> - **Windows:** terminal tests pass natively. A real Codex 0.146 session
+>   started and confirmed its settings before the account's usage limit
+>   ended its first turn; a completed Windows turn is still to be seen.
+> - **macOS:** builds and passes its unit tests; its terminal tests are
+>   being brought up and it has not been run interactively.
+> - **Pi is experimental:** tested with protocol fixtures and the real Pi
+>   1.7.0 binary against a local stand-in provider, never with a real model.
+>
 > [Compatibility](docs/compatibility.md) separates what is tested, what was
 > observed with real agents, and what the hosts do not let AED observe.
 
@@ -120,8 +126,10 @@ wide pane draws them at twice the size beside the gauge.
 
 ## Govern a real agent
 
-AED starts the agent's own CLI with your existing sign-in and settings, and
-becomes the only client allowed to change its model and effort.
+AED starts the agent's own CLI with your existing sign-in and settings,
+asks it for the model and effort the deck targets, and shows what the host
+confirmed. Within that session, model switches AED did not make are
+refused or reported.
 
 ![A real Claude Code session under AED: the deck idles while the prompt is written, turns critical during the turn and downgrades Sonnet to Haiku. The host confirms Haiku while the response already in progress is still served by Sonnet.](docs/live.gif)
 
@@ -154,9 +162,10 @@ newer output is below.
 the current instrument stores is lost, so it asks first when there is
 something to lose.
 To keep the conversation in one pane and the instrument in another, run
-`aed control` in the second pane once the first prompt is sent, and
-enter the code the session pane shows. The second pane works the same instrument and shows its gauge,
-while prompts and approvals stay with the session.
+`aed control` in a second pane, before or after the first prompt, and
+enter the code the session pane shows. The second pane works the same
+instrument and shows its gauge, while prompts and approvals stay with the
+session pane, which then follows the conversation.
 [How the second pane is paired](docs/how-it-works.md#operating-from-another-pane)
 
 **Tab** opens the conversation. **F3** opens provider details, including

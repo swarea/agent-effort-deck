@@ -36,7 +36,8 @@ on. Keep the instruments playful and the engineering exact.
 - Live host checks use real quota; run them in a scratch directory and
   record lasting results in `docs/compatibility.md` with date and version.
   Leave earlier entries as recorded.
-- The repository is private and unreleased. Do not publish releases, tags,
-  packages or artifacts, or change visibility.
+- The repository is public and AED is unreleased. Develop in the open on
+  `main`; publishing releases, tags, packages or binaries waits for the
+  owner's decision.
 - Keep public documents about the software. Development transcripts,
   machine details and scratch material stay out of the repository.
