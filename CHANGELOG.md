@@ -5,7 +5,9 @@
 The first version, not yet released.
 
 - Operate a session's instrument from another pane with `aed control`,
-  after entering the code the session pane shows.
+  after entering the code the session pane shows. Pair before the first
+  prompt; the session pane then follows the conversation, and the
+  controller waits for a closed session to reopen.
 - Build momentum with a Flywheel and preview segmented gauges with F6.
 - Construct an ordered policy with the optional native catalog selector.
 - Isolate inherited pane identities and drain native output during shutdown.
