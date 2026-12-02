@@ -408,6 +408,15 @@ impl Live {
                 let selected = preferred_model
                     .filter(|_| names.is_empty())
                     .map(|model| [model.to_owned()]);
+                if let Some([model]) = &selected {
+                    // A newer configuration can name a model this Codex install
+                    // does not offer. AED does not substitute another model.
+                    ensure!(
+                        models.iter().any(|m| &m.model == model || &m.id == model),
+                        "Codex is configured for {model}, which this Codex install does not \
+                         list; update Codex or choose --tiers from aed models codex"
+                    );
+                }
                 let names = selected.as_ref().map_or(names, |names| names.as_slice());
                 Deck::new(select_tiers(&models, names)?, tuning)?
             }
