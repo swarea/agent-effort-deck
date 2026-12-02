@@ -46,7 +46,8 @@ quickly. `aed --help` lists every option. To remove AED, run
 The instruments differ in how you operate them, not only in how they
 look. Where the pane has room, each draws its working parts from its
 real state: the piston and the pace of strokes, logs and flames, the
-mainspring and its swinging balance, the rotor turning at its speed.
+mainspring and its swinging balance, the rotor turning at its speed. A
+wide pane draws them at twice the size beside the gauge.
 `--mechanism text` describes them in one line instead.
 
 - **Pump.** Each stroke supplies six points at once. Keeping a working

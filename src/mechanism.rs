@@ -12,8 +12,10 @@ use crate::{
 };
 use std::f64::consts::TAU;
 
-/// Rows every drawing occupies.
+/// Rows a drawing occupies at its small scale.
 pub const ROWS: usize = 3;
+/// Columns a large drawing needs beside its gauge, readouts included.
+pub const LARGE_WIDTH: usize = 44;
 /// Columns a drawing needs, readouts included, to be worth showing.
 pub const MIN_WIDTH: usize = 30;
 
@@ -108,31 +110,45 @@ fn bar(share: f64, cells: usize) -> (String, String) {
     ("▮".repeat(filled), "·".repeat(cells - filled))
 }
 
-/// The drawing beside its readouts, one line per row.
-fn compose(picture: [(Tone, String); ROWS], readouts: [Line; ROWS]) -> Vec<Line> {
+/// The drawing beside its readouts, which sit centred on its rows.
+fn compose(picture: Vec<(Tone, String)>, readouts: Vec<Line>) -> Vec<Line> {
+    let offset = picture.len().saturating_sub(readouts.len()) / 2;
+    let mut readouts = readouts.into_iter();
     picture
         .into_iter()
-        .zip(readouts)
-        .map(|((tone, drawing), readout)| {
+        .enumerate()
+        .map(|(row, (tone, drawing))| {
             let mut line = Line::new(tone, drawing);
             line.add(Tone::Plain, "  ");
-            line.append(readout);
+            if row >= offset
+                && let Some(readout) = readouts.next()
+            {
+                line.append(readout);
+            }
             line
         })
         .collect()
 }
 
-fn flywheel(speed: f64, turn: f64, output: f64, stored: f64, scene: &Scene) -> Vec<Line> {
-    let mut rotor = Canvas::new(6, 3);
-    let centre = (5.5, 5.5);
-    rotor.circle(centre, 5.3);
+fn flywheel(
+    speed: f64,
+    turn: f64,
+    output: f64,
+    stored: f64,
+    scene: &Scene,
+    scale: usize,
+) -> Vec<Line> {
+    let s = scale as f64;
+    let mut rotor = Canvas::new(6 * scale, 3 * scale);
+    let centre = (6.0 * s - 0.5, 6.0 * s - 0.5);
+    rotor.circle(centre, 5.3 * s);
     let angle = if scene.motion { turn * TAU } else { 0.0 };
     for spoke in 0..3 {
         let angle = angle + spoke as f64 * TAU / 3.0;
         let (sin, cos) = angle.sin_cos();
         rotor.line(
-            (centre.0 + cos * 1.2, centre.1 + sin * 1.2),
-            (centre.0 + cos * 4.6, centre.1 + sin * 4.6),
+            (centre.0 + cos * 1.2 * s, centre.1 + sin * 1.2 * s),
+            (centre.0 + cos * 4.6 * s, centre.1 + sin * 4.6 * s),
         );
     }
     rotor.set(centre.0, centre.1);
@@ -165,23 +181,24 @@ fn flywheel(speed: f64, turn: f64, output: f64, stored: f64, scene: &Scene) -> V
         Line::default()
     };
     compose(
-        [0, 1, 2].map(|row| (tone, rotor.row(row))),
-        [row0, row1, row2],
+        (0..3 * scale).map(|row| (tone, rotor.row(row))).collect(),
+        vec![row0, row1, row2],
     )
 }
 
-fn clockwork(stored: f64, load: f64, output: f64, scene: &Scene) -> Vec<Line> {
+fn clockwork(stored: f64, load: f64, output: f64, scene: &Scene, scale: usize) -> Vec<Line> {
+    let s = scale as f64;
     // The mainspring: more coils, packed tighter, the more it holds. It
     // turns with what it stores, so it creeps round while it runs down.
-    let mut spring = Canvas::new(6, 3);
-    let centre = (5.5, 5.5);
+    let mut spring = Canvas::new(6 * scale, 3 * scale);
+    let centre = (6.0 * s - 0.5, 6.0 * s - 0.5);
     let coils = 1.0 + 3.0 * load;
     let offset = -stored * 0.08;
-    let steps = (coils * 60.0) as usize;
+    let steps = (coils * 60.0 * s) as usize;
     for step in 0..=steps {
         let share = step as f64 / steps as f64;
         let angle = offset + share * coils * TAU;
-        let radius = 0.8 + 4.6 * share;
+        let radius = (0.8 + 4.6 * share) * s;
         spring.set(
             centre.0 + radius * angle.cos(),
             centre.1 + radius * angle.sin(),
@@ -189,23 +206,28 @@ fn clockwork(stored: f64, load: f64, output: f64, scene: &Scene) -> Vec<Line> {
     }
     // The balance swings while the governor lets the spring out.
     let running = output > 0.005;
-    let mut balance = Canvas::new(2, 3);
+    let mut balance = Canvas::new(2 * scale, 3 * scale);
     let swing = if running && scene.motion {
         (scene.clock * TAU / 0.8).sin() * 0.55
     } else {
         0.0
     };
-    let pivot = (1.5, 0.0);
-    let bob = (pivot.0 + 9.0 * swing.sin(), pivot.1 + 9.0 * swing.cos());
+    let pivot = (2.0 * s - 0.5, 0.0);
+    let bob = (
+        pivot.0 + 9.0 * s * swing.sin(),
+        pivot.1 + 9.0 * s * swing.cos(),
+    );
     balance.line(pivot, bob);
-    balance.circle(bob, 1.0);
+    balance.circle(bob, s);
     let tone = if running { Tone::Bright } else { Tone::Quiet };
-    let picture = [0, 1, 2].map(|row| {
-        let mut drawing = spring.row(row);
-        drawing.push(' ');
-        drawing.push_str(&balance.row(row));
-        (tone, drawing)
-    });
+    let picture = (0..3 * scale)
+        .map(|row| {
+            let mut drawing = spring.row(row);
+            drawing.push(' ');
+            drawing.push_str(&balance.row(row));
+            (tone, drawing)
+        })
+        .collect();
     let row0 = if stored > 0.05 {
         let mut line = Line::new(Tone::Accent, format!("{stored:.0}"));
         line.add(Tone::Quiet, " wound");
@@ -223,7 +245,7 @@ fn clockwork(stored: f64, load: f64, output: f64, scene: &Scene) -> Vec<Line> {
     } else {
         Line::default()
     };
-    compose(picture, [row0, row1, row2])
+    compose(picture, vec![row0, row1, row2])
 }
 
 fn stove(
@@ -233,6 +255,7 @@ fn stove(
     damper_open: bool,
     output: f64,
     scene: &Scene,
+    scale: usize,
 ) -> Vec<Line> {
     let logs = fuel / LOG_PERCENT;
     let burning = logs.ceil() as usize;
@@ -240,11 +263,12 @@ fn stove(
     // log burning with the damper shut is a steady, middling flame.
     let steady = LOG_PERCENT / burn_seconds;
     let heat = (output / (steady * 2.0)).clamp(0.0, 1.0);
-    // Each slot is four cells, the log in the middle two.
-    let mut flames = Canvas::new(12, 2);
+    // Each slot is four cells per scale, the log in the middle.
+    let mut flames = Canvas::new(12 * scale, 2 * scale);
+    let tallest = 8.0 * scale as f64;
     for slot in 0..burning.min(3) {
-        for x in slot * 8 + 2..slot * 8 + 6 {
-            let mut height = heat * 8.0;
+        for x in slot * 8 * scale + 2..(slot + 1) * 8 * scale - 2 {
+            let mut height = heat * tallest;
             if scene.motion {
                 height *= 0.6 + 0.4 * flicker(x, scene.clock);
             }
@@ -252,7 +276,7 @@ fn stove(
                 height = 1.0;
             }
             for dot in 0..height.round() as usize {
-                flames.set(x as f64, 7.0 - dot as f64);
+                flames.set(x as f64, tallest - 1.0 - dot as f64);
             }
         }
     }
@@ -263,11 +287,11 @@ fn stove(
         if slot < burning {
             let glyph = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
                 [((share * 8.0).ceil() as usize).clamp(1, 8) - 1];
-            firebox.add(Tone::Accent, glyph.repeat(2));
+            firebox.add(Tone::Accent, glyph.repeat(4 * scale - 2));
         } else if slot < burning + kindling.len() {
-            firebox.add(Tone::Quiet, "▒▒");
+            firebox.add(Tone::Quiet, "▒".repeat(4 * scale - 2));
         } else {
-            firebox.add(Tone::Quiet, "  ");
+            firebox.add(Tone::Quiet, " ".repeat(4 * scale - 2));
         }
         firebox.add(Tone::Quiet, "▌");
     }
@@ -288,10 +312,7 @@ fn stove(
     };
     let row1 = if stored > 0.05 {
         let mut line = Line::new(Tone::Accent, format!("{stored:.0}"));
-        line.add(
-            Tone::Quiet,
-            format!(" of {FIREBOX_PERCENT:.0} in the firebox"),
-        );
+        line.add(Tone::Quiet, format!(" / {FIREBOX_PERCENT:.0} fuel"));
         line
     } else {
         Line::new(Tone::Quiet, "empty")
@@ -300,14 +321,11 @@ fn stove(
         Some(wait) => Line::new(Tone::Quiet, format!("catching {:.0}s", wait.ceil())),
         None => Line::default(),
     };
-    let mut rows = compose(
-        [
-            (Tone::Accent, flames.row(0)),
-            (Tone::Accent, flames.row(1)),
-            (Tone::Plain, String::new()),
-        ],
-        [row0, row1, row2],
-    );
+    let mut picture: Vec<(Tone, String)> = (0..2 * scale)
+        .map(|row| (Tone::Accent, flames.row(row)))
+        .collect();
+    picture.push((Tone::Plain, String::new()));
+    let mut rows = compose(picture, vec![row0, row1, row2]);
     let mut bottom = firebox;
     bottom.add(Tone::Plain, " ");
     bottom.append(rows.pop().unwrap_or_default());
@@ -315,7 +333,7 @@ fn stove(
     rows
 }
 
-fn pump(stroke_percent: f64, scene: &Scene) -> Vec<Line> {
+fn pump(stroke_percent: f64, scene: &Scene, scale: usize) -> Vec<Line> {
     // The piston is driven in by a stroke and springs back over a third
     // of a second.
     let pressed = match scene.since_stroke {
@@ -323,16 +341,15 @@ fn pump(stroke_percent: f64, scene: &Scene) -> Vec<Line> {
         Some(since) if since < 0.165 => 1.0,
         _ => 0.0,
     };
-    let travel = (pressed * 6.0).round() as usize;
-    let piston = 4 + travel;
+    let (rod, chamber) = (3 * scale, 8 * scale);
+    let travel = (pressed * (chamber - 2) as f64).round() as usize;
     let mut middle = Line::default();
     middle.add(Tone::Bright, format!("{}╋", " ".repeat(travel)));
-    middle.add(Tone::Bright, "━".repeat(piston - travel - 1));
+    middle.add(Tone::Bright, "━".repeat(rod));
     middle.add(Tone::Bright, "█");
-    let air = 11usize.saturating_sub(piston);
     middle.add(
         Tone::Quiet,
-        if pressed > 0.5 { "▓" } else { "░" }.repeat(air),
+        if pressed > 0.5 { "▓" } else { "░" }.repeat(chamber - 1 - travel),
     );
     middle.add(Tone::Quiet, "┣");
     middle.add(
@@ -343,9 +360,10 @@ fn pump(stroke_percent: f64, scene: &Scene) -> Vec<Line> {
         },
         "━▶",
     );
-    let wall = format!("{}{}", " ".repeat(3), "─".repeat(10));
+    let wall = format!("{}{}", " ".repeat(rod), "─".repeat(chamber + 2));
     let row0 = Line::new(Tone::Quiet, format!("+{stroke_percent:.0} a stroke"));
-    // How long one stroke holds the deck, and how much of it has passed.
+    // How long one stroke holds the deck at the current drain, and how much
+    // of that has passed: an estimate that changes with the drain.
     let (row1, row2) = match (scene.since_stroke, scene.drain_per_second) {
         (since, drain) if drain > 0.0 => {
             let holds = stroke_percent / drain;
@@ -363,7 +381,7 @@ fn pump(stroke_percent: f64, scene: &Scene) -> Vec<Line> {
             line.add(Tone::Quiet, left);
             (
                 line,
-                Line::new(Tone::Quiet, format!("one holds {holds:.0}s")),
+                Line::new(Tone::Quiet, format!("one holds ~{holds:.0}s now")),
             )
         }
         _ => (Line::default(), Line::default()),
@@ -374,17 +392,17 @@ fn pump(stroke_percent: f64, scene: &Scene) -> Vec<Line> {
         Line::new(Tone::Quiet, wall),
     ];
     for (line, readout) in rows.iter_mut().zip([row0, row1, row2]) {
-        let pad = 16usize.saturating_sub(line.width());
+        let pad = (rod + chamber + 5).saturating_sub(line.width());
         line.add(Tone::Plain, " ".repeat(pad));
         line.append(readout);
     }
     rows
 }
 
-/// The instrument's working parts in `ROWS` lines.
-pub fn draw(instrument: &Instrument, scene: &Scene) -> Vec<Line> {
+/// The instrument's working parts: `ROWS` lines at scale 1, larger at 2.
+pub fn draw(instrument: &Instrument, scene: &Scene, scale: usize) -> Vec<Line> {
     match instrument {
-        Instrument::Pump { stroke_percent } => pump(*stroke_percent, scene),
+        Instrument::Pump { stroke_percent } => pump(*stroke_percent, scene, scale),
         Instrument::Stove {
             fuel_percent,
             kindling,
@@ -398,6 +416,7 @@ pub fn draw(instrument: &Instrument, scene: &Scene) -> Vec<Line> {
             *damper_open,
             *output_per_second,
             scene,
+            scale,
         ),
         Instrument::Clockwork {
             stored_percent,
@@ -408,6 +427,7 @@ pub fn draw(instrument: &Instrument, scene: &Scene) -> Vec<Line> {
             instrument.load(),
             *output_per_second,
             scene,
+            scale,
         ),
         Instrument::Flywheel {
             speed,
@@ -420,6 +440,7 @@ pub fn draw(instrument: &Instrument, scene: &Scene) -> Vec<Line> {
             *output_per_second,
             instrument.stored_percent(),
             scene,
+            scale,
         ),
     }
 }
@@ -463,12 +484,17 @@ mod tests {
     fn every_drawing_has_its_rows_and_stays_narrow() {
         for kind in [Kind::Pump, Kind::Stove, Kind::Clockwork, Kind::Flywheel] {
             let instrument = Instrument::new(kind, Tuning::default());
-            let lines = draw(&instrument, &scene());
+            let lines = draw(&instrument, &scene(), 1);
             assert_eq!(lines.len(), ROWS);
             // Drawings stay within the narrowest width they are shown at;
             // only readouts beyond that may be clipped.
             for line in &lines {
                 assert!(line.width() <= 48, "{kind:?}");
+            }
+            let large = draw(&instrument, &scene(), 2);
+            assert!(large.len() >= ROWS && large.len() <= 2 * ROWS, "{kind:?}");
+            for line in &large {
+                assert!(line.width() <= LARGE_WIDTH, "{kind:?} {}", line.width());
             }
         }
     }

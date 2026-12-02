@@ -808,7 +808,13 @@ fn instrument(
     let needed = (efforts.len() + 1).max(5);
     let left_with = |rows: usize| height.saturating_sub(7 + rows + usize::from(damper_below));
     let short_rows = 9 + usize::from(damper_below);
-    let drawn = view.mechanism == MechanismStyle::Drawn
+    // A wide pane with an upright gauge draws the parts larger, beside it.
+    let beside = view.mechanism == MechanismStyle::Drawn
+        && view.gauge_style != GaugeStyle::Horizontal
+        && width >= 33 + mechanism::LARGE_WIDTH
+        && left_with(0) >= needed.max(2 * mechanism::ROWS + 2);
+    let drawn = !beside
+        && view.mechanism == MechanismStyle::Drawn
         && width >= mechanism::MIN_WIDTH
         && match view.gauge_style {
             GaugeStyle::Horizontal => height >= short_rows,
@@ -818,7 +824,19 @@ fn instrument(
                     || (left_with(1) < needed && height >= short_rows)
             }
         };
-    let mechanism: Vec<Line> = if drawn {
+    let scene = || mechanism::Scene {
+        clock: gauge.clock,
+        motion: gauge.motion,
+        since_stroke: gauge
+            .last_stroke
+            .map(|stroke| stroke.elapsed().as_secs_f64()),
+        drain_per_second: 100.0 / deck.tuning().cycle_seconds * gauge.drain,
+        contact: view.crank.is_some() && gauge.instrument.kind() == Kind::Flywheel,
+    };
+    let large = beside.then(|| mechanism::draw(gauge.instrument, &scene(), 2));
+    let mechanism: Vec<Line> = if beside {
+        Vec::new()
+    } else if drawn {
         let scene = mechanism::Scene {
             clock: gauge.clock,
             motion: gauge.motion,
@@ -828,7 +846,7 @@ fn instrument(
             drain_per_second: 100.0 / deck.tuning().cycle_seconds * gauge.drain,
             contact: view.crank.is_some() && gauge.instrument.kind() == Kind::Flywheel,
         };
-        mechanism::draw(gauge.instrument, &scene)
+        mechanism::draw(gauge.instrument, &scene, 1)
     } else {
         firebox(gauge.instrument)
             .or_else(|| spring(gauge.instrument))
@@ -868,6 +886,7 @@ fn instrument(
         } else {
             Tone::Warning
         };
+        let top = frame.lines.len();
         frame
             .lines
             .push(Line::new(edge, format!("  ┌{}┐", "─".repeat(gauge_width))));
@@ -902,6 +921,17 @@ fn instrument(
         frame
             .lines
             .push(Line::new(edge, format!("  └{}┘", "─".repeat(gauge_width))));
+        // The large drawing stands beside the gauge, past its effort labels,
+        // centred on the gauge's height.
+        if let Some(large) = large {
+            let column = gauge_width + 20;
+            let first = top + (rows + 2).saturating_sub(large.len()) / 2;
+            for (offset, drawing) in large.into_iter().enumerate() {
+                if let Some(line) = frame.lines.get_mut(first + offset) {
+                    *line = std::mem::take(line).between(column, drawing);
+                }
+            }
+        }
     } else {
         let cells = width.clamp(1, 48);
         let fill = (state.charge_percent * cells as f64 / 100.0).round() as usize;
