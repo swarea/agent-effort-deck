@@ -128,12 +128,14 @@ export default function aed(pi: ExtensionAPI) {
 	// Each model request waits for AED: Pi takes the model and the thinking
 	// level in separate commands and reads both when a request starts, so a
 	// request between the two would run on half a change. AED answers at
-	// once unless a change is in flight. Without an answer the request goes
-	// ahead after the timeout, and AED sees what it used.
+	// once unless a change is in flight, and closes the session if Pi does
+	// not confirm a change within 15 seconds. The hold outlasts that, so an
+	// unconfirmed change ends the session before a request can go out on
+	// it. Only an AED that stopped answering lets a request go after this.
 	pi.on("turn_start", async (_event, ctx) => {
 		await ctx.ui.input("aed:turn", JSON.stringify({ protocol: PROTOCOL }), {
 			signal: ctx.signal,
-			timeout: 15_000,
+			timeout: 45_000,
 		});
 	});
 

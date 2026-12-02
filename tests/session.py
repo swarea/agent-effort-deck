@@ -535,7 +535,7 @@ def pi_fixture():
     def turn():
         """The extension asks before a model request starts."""
         return ui("input", title="aed:turn", placeholder=json.dumps({"protocol": 2}),
-                  timeout=15000)
+                  timeout=45000)
 
     # Nothing is changing, so AED lets the request go at once.
     first = turn()
