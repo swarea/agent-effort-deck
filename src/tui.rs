@@ -950,12 +950,28 @@ fn swing(instrument: &Instrument) -> Option<Line> {
         return None;
     };
     let cells = 11;
-    let place = amplitude * (phase * std::f64::consts::TAU).sin();
-    let bob = (((place + 1.0) / 2.0 * (cells - 1) as f64).round() as usize).min(cells - 1);
+    let (sin, cos) = (phase * std::f64::consts::TAU).sin_cos();
+    let bob =
+        (((amplitude * sin + 1.0) / 2.0 * (cells - 1) as f64).round() as usize).min(cells - 1);
+    // The track marks the bottom of the swing, and an arrow on the bob shows
+    // which way it moves: a push adds most as it crosses the middle going
+    // right.
+    let track = |from: usize, to: usize| -> String {
+        (from..to)
+            .map(|cell| if cell == cells / 2 { '┊' } else { '·' })
+            .collect()
+    };
     let mut line = Line::new(Tone::Quiet, "SWING  ");
-    line.add(Tone::Quiet, "·".repeat(bob));
-    line.add(Tone::Bright, "●");
-    line.add(Tone::Quiet, "·".repeat(cells - 1 - bob));
+    line.add(Tone::Quiet, track(0, bob));
+    let moving = *amplitude > 0.01;
+    if moving && cos < 0.0 {
+        line.add(Tone::Bright, "←●");
+    } else if moving {
+        line.add(Tone::Bright, "●→");
+    } else {
+        line.add(Tone::Bright, "●");
+    }
+    line.add(Tone::Quiet, track(bob + 1, cells));
     line.add(Tone::Accent, format!(" {:>3.0}%", amplitude * 100.0));
     match instrument.next_gain() {
         Some(gain) if gain >= 0.5 => line.add(Tone::Accent, format!("  push +{gain:.0}")),
