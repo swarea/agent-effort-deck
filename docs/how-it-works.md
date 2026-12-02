@@ -303,8 +303,24 @@ different process group is outside that group cleanup.
 The session record and the event log are written by background threads,
 so a durable write that waits on the filesystem does not stop the
 instrument or its input. A newer record replaces one still waiting to be
-written; every event log line is kept in order. When the session closes,
-both are flushed, for at most ten seconds each.
+written. The record is written to a temporary file, synced to disk and
+renamed over the old one, so a crash leaves the previous record whole.
+When a save fails, the session says so and keeps trying every few
+seconds; it says so again once saving works.
+
+Event log lines are written in order but not synced, so they survive AED
+exiting or being killed, not a power loss. If the disk falls so far
+behind that about 20,000 lines are waiting, further lines are dropped and
+a `log_gap` line records how many, where they were; `scripts/trace.py`
+reports such a log as incomplete.
+
+When the session closes, the record and the log together get at most ten
+seconds. If the final record could not be written in that time, or its
+write failed, AED says so after restoring the terminal, and the saved
+deck may be older than the one on screen. A record still being written
+keeps the session's lock until AED exits, so another AED cannot open the
+session underneath it. A log that lost lines is reported the same way,
+and one that could not be finished ends AED with an error.
 
 A current event log writes `session_end` and its exit code after terminal
 and host cleanup. Its elapsed timestamp is when deck advancement ended.

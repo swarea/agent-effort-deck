@@ -1745,6 +1745,8 @@ fn layout(
 
 struct Recording {
     file: crate::writer::Log,
+    /// While closing, lines wait for room until then instead of joining a gap.
+    ending: Option<Instant>,
     start: Instant,
     last: Value,
 }
@@ -1818,6 +1820,20 @@ impl Recording {
         (snapshot.charge_percent, state)
     }
 
+    /// Writes the session's end, which waits for room in the queue, and
+    /// then the rest of the log, until `deadline`.
+    fn finish(
+        mut self,
+        sample: (f64, Value),
+        elapsed_ms: u128,
+        exit: i32,
+        deadline: Instant,
+    ) -> Result<()> {
+        self.ending = Some(deadline);
+        self.write(sample, elapsed_ms, Some(exit))?;
+        self.file.finish(deadline)
+    }
+
     fn write(
         &mut self,
         (charge, state): (f64, Value),
@@ -1836,7 +1852,10 @@ impl Recording {
             }
             let mut line = serde_json::to_vec(&row)?;
             line.push(b'\n');
-            self.file.write(line)?;
+            match self.ending {
+                Some(deadline) => self.file.write_waiting(line, deadline)?,
+                None => self.file.write(line)?,
+            }
             self.last = state;
         }
         Ok(())
@@ -1901,6 +1920,7 @@ pub fn run(
         .map(|file| {
             let mut recording = Recording {
                 file: crate::writer::Log::new(file),
+                ending: None,
                 start,
                 last: Value::Null,
             };
@@ -2187,8 +2207,15 @@ pub fn run(
         Ok(code)
     })();
     drop(screen);
-    if let Some(agent) = &mut agent {
-        keeper.keep(&deck, &instrument, idle_drain, agent.as_mut(), true);
+    // The record and the event log share one bound on the time a slow disk
+    // can keep the terminal after the session closes.
+    let closing_by = Instant::now() + Duration::from_secs(10);
+    keeper.closing_by = Some(closing_by);
+    if let Some(agent) = &mut agent
+        && let Some(problem) = keeper.keep(&deck, &instrument, idle_drain, agent.as_mut(), true)
+    {
+        // The terminal is restored, so this reaches the operator.
+        eprintln!("aed: {problem}");
     }
     let final_record = recording.as_ref().map(|recording| {
         let gauge = Gauge {
@@ -2206,11 +2233,16 @@ pub fn run(
     drop(agent);
     if let Some((sample, elapsed)) = final_record {
         let code = result.as_ref().copied().unwrap_or(1);
-        let mut recording = recording.expect("final record");
-        let written = recording.write(sample, elapsed, Some(code)).and_then(|()| {
-            // A disk that will not take the log must not keep the terminal.
-            recording.file.finish(Duration::from_secs(10))
-        });
+        let recording = recording.expect("final record");
+        let dropped = recording.file.dropped();
+        let written = recording
+            .finish(sample, elapsed, code, closing_by)
+            .map_err(|error| error.context("the event log is incomplete"));
+        if dropped > 0 {
+            eprintln!(
+                "aed: the disk fell behind and the event log is missing {dropped} lines, marked log_gap"
+            );
+        }
         result.and_then(|code| written.map(|()| code))
     } else {
         result
@@ -2226,11 +2258,26 @@ struct Keeper {
     /// The host and native session the lock belongs to.
     session: Option<(&'static str, String)>,
     saver: Option<crate::writer::Saver>,
+    /// Saves are failing; the next attempt waits until then.
+    retry_at: Option<Instant>,
+    /// When the session is closing, the final save waits until then.
+    closing_by: Option<Instant>,
     environment: Option<store::NativeEnvironment>,
 }
 
 impl Drop for Keeper {
     fn drop(&mut self) {
+        // A save still under way after the deadline may yet replace the
+        // record, so the lock stays held until this process exits rather
+        // than letting another AED open the session first.
+        if self
+            .saver
+            .as_ref()
+            .is_some_and(crate::writer::Saver::pending)
+        {
+            std::mem::forget(self.lock.take());
+            return;
+        }
         if let (Some(lock), Some((host, id))) = (self.lock.take(), &self.session)
             && matches!(store::read(host, id), Ok(None))
         {
@@ -2252,6 +2299,8 @@ impl Keeper {
             lock,
             session: None,
             saver: None,
+            retry_at: None,
+            closing_by: None,
             environment,
         })
     }
@@ -2263,7 +2312,7 @@ impl Keeper {
         idle_drain: f64,
         agent: &mut Live,
         now: bool,
-    ) {
+    ) -> Option<String> {
         let state = agent.state(deck);
         // The lock marks a running instance from launch; the record waits
         // until the native session can be resumed.
@@ -2279,13 +2328,27 @@ impl Keeper {
                             format!("Could not lock the session deck. {error:#}");
                     }
                     self.failed = true;
-                    return;
+                    return None;
                 }
             }
         }
-        let Some(native_id) = state.native_id.clone() else {
-            return;
-        };
+        // Saves that failed are retried, after a pause, until one succeeds;
+        // the writer's news is read on every pass, not only when a save is due.
+        if let Some(saver) = &self.saver {
+            if let Some(error) = saver.take_error() {
+                if self.retry_at.is_none() {
+                    agent.ui_mut().notice =
+                        format!("Could not save the session deck; AED keeps trying. {error}");
+                }
+                self.retry_at = Some(Instant::now() + Duration::from_secs(3));
+                self.last = None;
+            }
+            if saver.take_recovered() {
+                self.retry_at = None;
+                agent.ui_mut().notice = "The session deck is being saved again.".into();
+            }
+        }
+        let native_id = state.native_id.clone()?;
         let live = serde_json::json!({
             "host": &state,
             "resource_request": agent.ui().request_status(),
@@ -2312,24 +2375,36 @@ impl Keeper {
             *last != value && (now || at.elapsed() >= Duration::from_secs(2))
         });
         if !(due || now) || self.failed {
-            return;
+            return None;
+        }
+        let saver = self.saver.get_or_insert_with(crate::writer::Saver::new);
+        if !now && self.retry_at.is_some_and(|at| Instant::now() < at) {
+            return None;
         }
         let record = store::Record {
             updated_unix: store::now_unix(),
             ..record
         };
         // The write happens in the background; a failure surfaces on a later
-        // call, and the final one waits for the disk.
-        let saver = self.saver.get_or_insert_with(crate::writer::Saver::new);
+        // call, and the final one waits for the disk until the deadline.
         saver.submit(record);
         self.last = Some((Instant::now(), value));
-        if now {
-            saver.flush(Duration::from_secs(10));
+        if !now {
+            return None;
         }
-        if let Some(error) = saver.take_error() {
-            self.failed = true;
-            agent.ui_mut().notice = format!("Could not save the session deck. {error}");
+        let deadline = self
+            .closing_by
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(10));
+        if !saver.flush(deadline) {
+            return Some(
+                "the final session state was still being written when AED closed; \
+                 the saved deck may be older"
+                    .into(),
+            );
         }
+        saver
+            .take_error()
+            .map(|error| format!("could not save the final session state: {error}"))
     }
 }
 

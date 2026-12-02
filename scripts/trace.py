@@ -17,6 +17,10 @@ from html import escape
 SCHEMA = 1
 
 
+# Lines AED reported dropping from the log it was given to summarise.
+GAPS = []
+
+
 def load(path):
     header, rows = None, []
     for number, line in enumerate(open(path, encoding="utf-8"), 1):
@@ -28,6 +32,9 @@ def load(path):
             if row.get("schema", 0) > SCHEMA:
                 sys.exit(f"{path}: schema {row['schema']} is newer than this script reads")
             header = row
+        elif row.get("event") == "log_gap":
+            # AED dropped lines while the disk was behind and says so here.
+            GAPS.append(row.get("dropped_lines", 0))
         else:
             # Logs written before the rename call charge "energy".
             row.setdefault("charge_percent", row.get("energy_percent", 0.0))
@@ -257,6 +264,7 @@ def summarise(header, rows):
         "operator_actions": strokes,
         "operator_actions_from_controller": remote,
         "operations": operations,
+        "log_dropped_lines": sum(GAPS),
         "operation_rhythm": rhythm(rows)[0],
         "operator_bursts": rhythm(rows)[1],
         "critical_outcomes": critical_outcomes(rows),
@@ -426,6 +434,9 @@ def main(argv):
     for source, usage in summary["usage_total_by_source"].items():
         fields = ", ".join(f"{k} {v}" for k, v in usage.items() if k != "source")
         print(f"  usage {source}: {fields}")
+    if summary["log_dropped_lines"]:
+        print(f'  incomplete log: {summary["log_dropped_lines"]} lines dropped while the disk '
+              "was behind; counts and shares above cover only the lines kept")
     print(summary["note"])
 
 

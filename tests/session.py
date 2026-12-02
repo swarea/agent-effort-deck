@@ -1563,6 +1563,27 @@ class SessionTests(unittest.TestCase):
         terminal.send(b"\x03")
         terminal.finish(130)
 
+    def test_saving_recovers_and_a_failed_final_save_is_reported(self):
+        terminal = self.open("run", "codex", env=self.env)
+        terminal.expect("LIVE")
+        terminal.prompt("first confidential prompt")  # The session is recorded from its first turn.
+        terminal.expect("CODEX APPROVAL")
+        terminal.send(b"n")
+        terminal.expect("Turn complete.")
+        sessions = Path(self.tmp, "state", "aed", "sessions")
+        self.wait_for(lambda: any(sessions.glob("codex-*.json")))
+        sessions.chmod(0o500)
+        try:
+            terminal.expect("Could not save the session deck; AED keeps trying")
+            sessions.chmod(0o700)
+            terminal.expect("The session deck is being saved again")
+            sessions.chmod(0o500)
+            terminal.send(b"q")
+            terminal.finish(0)
+        finally:
+            sessions.chmod(0o700)
+        self.assertIn(b"could not save the final session state", terminal.raw)
+
     def test_disconnect_restores_terminal(self):
         terminal = self.open("run", "codex", env=self.env)
         terminal.expect("LIVE")
