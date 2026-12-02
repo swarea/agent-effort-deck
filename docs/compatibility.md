@@ -34,7 +34,8 @@ Each claim below carries the strongest evidence it has reached.
 | Provider and account problems shown with the host's code | Tested | Tested |
 | Switches the guard did not see reported afterwards | Tested | Not offered |
 
-Versions observed: Claude Code 2.1.330 and 2.1.333, Codex CLI 0.172.0. The
+Versions observed: Claude Code 2.1.330 and 2.1.333, Codex CLI 0.172.0 (and
+0.146.0 on native Windows, up to its account limit). The
 hosts' protocols are not formally versioned for this use, so a later
 release can change them; AED stops with an error when an expected
 confirmation is missing.
@@ -78,7 +79,8 @@ with a local stand-in in place of the provider (see the dated entry).
 | Static Linux archive (`x86_64-unknown-linux-musl`) | Tested by `scripts/package.sh`: runs outside the checkout with an empty environment |
 | Static Linux archive (`aarch64-unknown-linux-musl`) | Cross-built and packaged; not run |
 | macOS ARM64, Windows x64 and ARM64 MSVC | Rust 1.88 cross-target checks |
-| Windows 11 x64, GNU build | Four native ConPTY fixtures passed. Covered the demo, a managed Codex fixture through an npm-style shim, and process and controller lifecycle. |
+| Windows 11 x64, GNU build | Five native ConPTY fixtures passed. Covered the demo, a managed Codex fixture through an npm-style shim, process and controller lifecycle, and resume from a differently cased directory. Observed with the real Codex CLI 0.146.0 up to its account limit (see below). |
+| Windows Server 2025 x64, MSVC (CI) | `scripts/check.sh` with the native ConPTY fixtures, and a ZIP snapshot |
 | Operating from another pane (`aed control`) | Observed on Linux with Unix sockets. Tested on Windows with named-pipe discovery, pairing, strokes, detach and reconnect. |
 
 The native Windows job owns the host before AED resumes its initial
@@ -99,8 +101,9 @@ the end of its burst of keys.
 
 ## Live evidence
 
-All runs used WSL2 on Linux x86_64, an existing subscription sign-in, and
-an empty or scratch working directory.
+Unless an entry names another platform, runs used WSL2 on Linux x86_64.
+All used an existing subscription sign-in and an empty or scratch
+working directory.
 
 ### 2026-12-01 · Claude Code 2.1.333 · protocol and first managed session
 
@@ -422,6 +425,26 @@ model or real provider was contacted.
 - **Not available.** This machine has no Pi command on its path and no
   Pi credentials, so no run with a real provider or model has been made.
 
+
+### 2026-12-02 · Codex CLI 0.146.0 · native Windows 11
+
+A Windows GNU build of AED, driven through ConPTY from Windows Python,
+with Codex installed by npm and its existing sign-in.
+
+- **Observed.** `aed models codex` started Codex through its `codex.cmd`
+  wrapper inside a job object and listed three models with their effort
+  levels in about a second, three times in a row. An earlier build's
+  catalog request had timed out once; the cause was not found. The
+  native `config.toml` named a model this Codex did not list, and AED
+  stopped; it now names that configured model. With `--tiers` taken from
+  the catalog, Codex started a thread and confirmed `gpt-5.6-sol / max`.
+  The first turn ran until Codex reported `usageLimitExceeded`. AED
+  showed the account limit, held the drain at zero while blocked,
+  accepted Pump strokes and exited normally, leaving its record in
+  `%LOCALAPPDATA%\aed\sessions`.
+- **Not established.** A completed model turn on Windows, a resume with a
+  real model, or a controller on a live Windows session. The account's
+  limit ended the turn before a reply.
 
 ## Native host investigations
 
