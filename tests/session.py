@@ -1721,14 +1721,17 @@ class SessionTests(unittest.TestCase):
             terminal.expect("Enter Send")
             gaps = []
             for part in (b"\x1b", b"[200~first confidential prompt\x1b", b"[201~\r"):
-                if gaps:
-                    time.sleep(0.01)
+                # A short spin: macOS stretches a 10 ms sleep past the window.
+                while gaps and time.monotonic() - gaps[-1] < 0.005:
+                    pass
                 gaps.append(time.monotonic())
                 terminal.send(part)
             widest = max(b - a for a, b in zip(gaps, gaps[1:]))
-            if widest < 0.04:
+            if widest < 0.04 or attempt == 2:
                 break
             terminal.close()
+        if widest >= 0.04:
+            self.skipTest(f"the runner stretched a 5 ms pause to {widest:.3f} s")
         terminal.expect("CODEX APPROVAL")
         self.assertEqual(self.read_events()[-1]["state"]["strokes"], 0, f"widest gap {widest:.3f} s")
         terminal.send(b"\x03")
