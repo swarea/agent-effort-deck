@@ -602,7 +602,7 @@ impl Live {
             "turn/completed" if self.turn_id().is_some_and(|id| params["turn"]["id"] == id) => {
                 let turn = &params["turn"];
                 let status = turn["status"].as_str().unwrap_or("unknown");
-                self.ui.turn_result = Some(status.to_owned());
+                self.ui.end_turn(status);
                 if status == "completed" {
                     self.clear_turn_issue();
                 } else if !turn["error"]["codexErrorInfo"].is_null()
@@ -1090,7 +1090,9 @@ impl Agent for Live {
             };
             self.server
                 .send(json!({"id":approval.id, "result":{"decision":decision}}))?;
-            self.ui.approvals.pop_front();
+            if let Some(approval) = self.ui.approvals.pop_front() {
+                self.ui.note_decision(&approval, approve);
+            }
         }
         Ok(())
     }

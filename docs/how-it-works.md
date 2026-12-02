@@ -351,6 +351,9 @@ keeps the session's lock until AED exits, so another AED cannot open the
 session underneath it. A log that lost lines is reported the same way,
 and one that could not be finished ends AED with an error.
 
+The event log writes a line when the session's state changes, and a
+`charge` line whenever the charge has moved a point since the last line,
+so charge read from the log is within a point of the deck's.
 A current event log writes `session_end` and its exit code after terminal
 and host cleanup. Its elapsed timestamp is when deck advancement ended.
 A completed native turn leaves the session open for another prompt.

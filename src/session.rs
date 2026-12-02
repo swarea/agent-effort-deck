@@ -159,6 +159,11 @@ pub fn parse_resource_request(args: &Value) -> Option<ResourceRequest> {
 pub const PROMPT_MARK: &str = "› ";
 /// Starts a line recording a tool the agent started.
 pub const TOOL_MARK: &str = "⚙ ";
+/// Start lines recording the operator's answers to tool requests.
+pub const APPROVED_MARK: &str = "✓ ";
+pub const DECLINED_MARK: &str = "✗ ";
+/// Starts the line for a turn that ended without completing.
+pub const END_MARK: &str = "■ ";
 
 pub fn summarize(input: &Value, fields: &[&str]) -> String {
     fields
@@ -309,6 +314,38 @@ impl Session {
 
     /// Records a tool the agent started, as one line of the conversation.
     pub fn note_tool(&mut self, name: &str, detail: &str) {
+        self.note(TOOL_MARK, name, detail);
+    }
+
+    /// Records how a turn ended; one that did not complete leaves a line in
+    /// the conversation.
+    pub fn end_turn(&mut self, result: &str) {
+        if result != "completed" {
+            self.note(END_MARK, &format!("turn {result}"), "");
+        }
+        self.turn_result = Some(result.to_owned());
+    }
+
+    /// Records the operator's answer to a tool request.
+    pub fn note_decision(&mut self, approval: &Approval, approved: bool) {
+        let (mark, word) = if approved {
+            (APPROVED_MARK, "approved")
+        } else {
+            (DECLINED_MARK, "declined")
+        };
+        // The request's kind and its subject: "Command  ls", "Tool Bash  ls".
+        let detail = approval
+            .description
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .take(2)
+            .collect::<Vec<_>>()
+            .join("  ");
+        self.note(mark, word, &detail);
+    }
+
+    fn note(&mut self, mark: &str, name: &str, detail: &str) {
         let detail: String = detail
             .lines()
             .next()
@@ -317,8 +354,12 @@ impl Session {
             .filter(|ch| !ch.is_control())
             .take(120)
             .collect();
-        self.output.truncate(self.message_start);
-        self.append_output(TOOL_MARK);
+        // Text streamed for a message that will not be finished, as in an
+        // interrupted turn, stays above the line.
+        if self.output.len() > self.message_start && !self.output.ends_with('\n') {
+            self.append_output("\n");
+        }
+        self.append_output(mark);
         self.append_output(name);
         if !detail.is_empty() {
             self.append_output("  ");

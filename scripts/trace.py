@@ -5,7 +5,11 @@ usage: trace.py LOG [--json] [--svg OUT.svg]
 
 Each line's state holds until the next line, so every time share below is a
 sum of those intervals. AED writes a line when its state changes, at most
-once per update loop, so latencies estimate timing at that resolution.
+once per update loop, so latencies estimate timing at that resolution, and
+a `charge` line whenever the charge has moved a point since the last line,
+so time-weighted charge is within a point of the deck's. Logs from before
+`charge` lines held a stale charge between changes of state and read high
+for an instrument that changes state only when worked.
 Usage is reported per host and source under the host's own field names and
 is never added across them. Standard library only.
 """

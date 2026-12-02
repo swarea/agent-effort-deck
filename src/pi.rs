@@ -632,16 +632,13 @@ impl Live {
                     .host_issue
                     .as_ref()
                     .is_some_and(|issue| !issue.retrying);
-                self.ui.turn_result = Some(
-                    if interrupted {
-                        "interrupted"
-                    } else if failed {
-                        "error"
-                    } else {
-                        "completed"
-                    }
-                    .to_owned(),
-                );
+                self.ui.end_turn(if interrupted {
+                    "interrupted"
+                } else if failed {
+                    "error"
+                } else {
+                    "completed"
+                });
                 // A settings rejection or a provider error stays on screen.
                 if !self.ui.rejected && (interrupted || !failed) {
                     self.ui.notice = if interrupted {
@@ -1045,6 +1042,7 @@ impl Agent for Live {
         if let Some(approval) = self.ui.approvals.pop_front() {
             self.pipe.send(json!({"type":"extension_ui_response",
                 "id":approval.id,"confirmed":approve}))?;
+            self.ui.note_decision(&approval, approve);
         }
         Ok(())
     }

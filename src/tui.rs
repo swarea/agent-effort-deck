@@ -1440,7 +1440,7 @@ fn response(
 /// turn in full, the operator's prompts bright, tool lines quiet and
 /// fenced code set off with a bar and left unwrapped where it fits.
 fn conversation(ui: &crate::session::Session, width: usize) -> Vec<Line> {
-    use crate::session::{PROMPT_MARK, TOOL_MARK};
+    use crate::session::{APPROVED_MARK, DECLINED_MARK, END_MARK, PROMPT_MARK, TOOL_MARK};
     let output = &ui.output;
     let mut split = ui.turn_start().min(output.len());
     while !output.is_char_boundary(split) {
@@ -1463,6 +1463,12 @@ fn conversation(ui: &crate::session::Session, width: usize) -> Vec<Line> {
                 (Tone::Bright, PROMPT_MARK, body)
             } else if let Some(body) = line.strip_prefix(TOOL_MARK) {
                 (Tone::Quiet, TOOL_MARK, body)
+            } else if let Some(body) = line.strip_prefix(APPROVED_MARK) {
+                (Tone::Quiet, APPROVED_MARK, body)
+            } else if let Some(body) = line.strip_prefix(DECLINED_MARK) {
+                (Tone::Warning, DECLINED_MARK, body)
+            } else if let Some(body) = line.strip_prefix(END_MARK) {
+                (Tone::Warning, END_MARK, body)
             } else {
                 (Tone::Plain, "", *line)
             };
@@ -1879,11 +1885,15 @@ struct Recording {
     ending: Option<Instant>,
     start: Instant,
     last: Value,
+    /// The charge on the last line written.
+    last_charge: f64,
 }
 
 /// The event log's schema. A reader rejects a higher one; a log without a
 /// header line is schema 0.
 const EVENT_SCHEMA: u32 = 1;
+/// Charge, in points, that moves before the log records it.
+const CHARGE_STEP: f64 = 1.0;
 
 impl Recording {
     /// The first line: what was run, so a log can be read on its own later.
@@ -1970,9 +1980,22 @@ impl Recording {
         elapsed_ms: u128,
         exit: Option<i32>,
     ) -> Result<()> {
-        if exit.is_some() || state != self.last {
+        // Charge also moves between changes of state, as the deck drains or
+        // an instrument supplies; a line whenever it has moved a point keeps
+        // a reader's time-weighted charge within a point of the deck's.
+        let moved = (charge - self.last_charge).abs() >= CHARGE_STEP;
+        if exit.is_some() || state != self.last || moved {
+            let event = if exit.is_some() {
+                "session_end"
+            } else if self.last.is_null() {
+                "session_start"
+            } else if state != self.last {
+                "state_changed"
+            } else {
+                "charge"
+            };
             let mut row = json!({
-                "event":if exit.is_some() { "session_end" } else if self.last.is_null() { "session_start" } else { "state_changed" },
+                "event":event,
                 "elapsed_ms": elapsed_ms,
                 "charge_percent":charge,
                 "state":state
@@ -1987,6 +2010,7 @@ impl Recording {
                 None => self.file.write(line)?,
             }
             self.last = state;
+            self.last_charge = charge;
         }
         Ok(())
     }
@@ -2053,6 +2077,7 @@ pub fn run(
                 ending: None,
                 start,
                 last: Value::Null,
+                last_charge: f64::NAN,
             };
             recording.header(&deck, &instrument, agent.as_deref(), idle_drain, &options)?;
             Ok::<_, anyhow::Error>(recording)
@@ -3081,9 +3106,19 @@ mod tests {
         ui.begin_turn("fix the median");
         ui.finish_message("Looking at stats.py.");
         ui.note_tool("Bash", "python3 -m unittest");
+        ui.note_decision(
+            &crate::session::Approval {
+                id: Value::Null,
+                description: "Tool Bash\nrm -rf build\nreason".into(),
+                can_accept: true,
+                input: Value::Null,
+            },
+            false,
+        );
         ui.finish_message("Fixed:\n```python\nreturn sorted(values)[middle]\n```\nTests pass.");
         ui.begin_turn("now the mean");
-        ui.finish_message("Done.");
+        ui.append_output("Partly don");
+        ui.end_turn("interrupted");
         let rows = conversation(&ui, 40);
         let text: Vec<String> = rows
             .iter()
@@ -3106,6 +3141,10 @@ mod tests {
                 .any(|(tone, _)| *tone == Tone::Bright)
         );
         assert!(text.contains(&"⚙ Bash  python3 -m unittest".to_owned()));
+        assert!(text.contains(&"✗ declined  Tool Bash  rm -rf build".to_owned()));
+        // An interrupted reply keeps what had streamed, then says so.
+        let partial = text.iter().position(|row| row == "Partly don").unwrap();
+        assert_eq!(text[partial + 1], "■ turn interrupted");
         assert!(text.contains(&"│ return sorted(values)[middle]".to_owned()));
         assert!(first < current);
     }

@@ -940,6 +940,22 @@ class SessionTests(unittest.TestCase):
         terminal.finish(0)
         self.assertEqual(self.read_events()[-1]["state"]["strokes"], 1)
 
+    def test_the_log_follows_the_charge_between_changes_of_state(self):
+        # A ten-second cycle drains ten points a second.
+        terminal = self.open("demo", "--initial", "90", "--cycle", "10", "--events",
+                             str(self.event_path))
+        terminal.expect("PUMP")
+        time.sleep(2)
+        terminal.send(b"q")
+        terminal.finish(0)
+        rows = self.read_events()
+        samples = [row for row in rows if row["event"] == "charge"]
+        self.assertGreater(len(samples), 10)
+        # Consecutive lines are never more than about a point apart.
+        steps = [abs(a["charge_percent"] - b["charge_percent"])
+                 for a, b in zip(rows, rows[1:]) if b["event"] == "charge"]
+        self.assertLess(max(steps), 2.5)
+
     def test_accumulator_holds_charge_until_its_valve_opens(self):
         terminal = self.open("demo", "--instrument", "accumulator", "--initial", "50",
                              "--cycle", "3600", "--events", str(self.event_path))

@@ -601,14 +601,11 @@ impl Live {
                 self.ui.approvals.clear();
                 let subtype = message["subtype"].as_str().unwrap_or("unknown");
                 let interrupted = self.interrupt_id.take().is_some();
-                self.ui.turn_result = Some(
-                    match subtype {
-                        "success" if !interrupted => "completed",
-                        _ if interrupted => "interrupted",
-                        other => other,
-                    }
-                    .to_owned(),
-                );
+                self.ui.end_turn(match subtype {
+                    "success" if !interrupted => "completed",
+                    _ if interrupted => "interrupted",
+                    other => other,
+                });
                 if !(self.ui.rejected && self.ui.notice.starts_with("Settings")) {
                     self.ui.notice = if interrupted {
                         "Turn interrupted.".into()
@@ -1027,6 +1024,7 @@ impl Agent for Live {
                 json!({"behavior":"deny","message":"Declined by the AED operator."})
             };
             self.reply(&approval.id, response)?;
+            self.ui.note_decision(&approval, approve);
         }
         Ok(())
     }
