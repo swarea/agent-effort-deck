@@ -57,7 +57,8 @@ Options
                           accumulator holds charge until its valve opens,
                           and a pendulum rewards pushes timed to its swing
                           (default: pump)
-  --tiers MODEL,MODEL,...  Host model tiers, in descending order
+  --tiers MODEL,MODEL,...  Host model tiers in the order the deck uses them;
+                          MODEL=LEVEL/LEVEL governs only those levels, lowest first
                           (default: one model from the current native configuration)
   --preset NAME            Use an ordered tier policy from aed/config.toml
   --host-home DIRECTORY   Use a native config directory for this invocation

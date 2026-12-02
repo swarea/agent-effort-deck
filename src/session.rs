@@ -19,6 +19,40 @@ pub const STATUS_DESCRIPTION: &str =
 pub const REQUEST_DESCRIPTION: &str =
     "Ask the AED operator for resources without changing charge, model, or effort.";
 
+/// The model of a tier as the operator names it: `MODEL`, or
+/// `MODEL=EFFORT/EFFORT` to govern only those efforts, lowest first.
+pub fn tier_model(name: &str) -> &str {
+    name.split_once('=').map_or(name, |(model, _)| model)
+}
+
+/// The efforts a tier governs: every level the host lists for the model, in
+/// the host's order, or the operator's choice of them in the operator's
+/// order. Hosts name levels their own way, and a provider's own variants
+/// need not run from least to most effort.
+pub fn tier_efforts(name: &str, offered: &[String]) -> Result<Vec<String>> {
+    let Some((model, chosen)) = name.split_once('=') else {
+        return Ok(offered.to_vec());
+    };
+    let mut efforts: Vec<String> = Vec::new();
+    for effort in chosen.split('/').map(str::trim) {
+        if !offered.iter().any(|level| level == effort) {
+            return Err(anyhow!(
+                "{model} offers {}, not {effort:?}",
+                if offered.is_empty() {
+                    "no levels".to_owned()
+                } else {
+                    offered.join(", ")
+                }
+            ));
+        }
+        if efforts.iter().any(|seen| seen == effort) {
+            return Err(anyhow!("{name} names {effort} twice"));
+        }
+        efforts.push(effort.to_owned());
+    }
+    Ok(efforts)
+}
+
 pub fn request_schema() -> Value {
     json!({"type":"object","properties":{
         "capability":{"type":"string","description":"The capability requested."},

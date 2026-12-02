@@ -210,27 +210,36 @@ pub fn models(environment: &NativeEnvironment) -> Result<Vec<Model>> {
 
 fn select_tiers(models: &[Model], names: &[String]) -> Result<Vec<Tier>> {
     let selected = if names.is_empty() {
-        vec![match models {
-            [only] => only,
-            _ => models.iter().find(|model| model.is_default).context(
-                "Codex did not advertise a default model; select --tiers from aed models codex",
-            )?,
-        }]
+        vec![(
+            match models {
+                [only] => only,
+                _ => models.iter().find(|model| model.is_default).context(
+                    "Codex did not advertise a default model; select --tiers from aed models codex",
+                )?,
+            },
+            None,
+        )]
     } else {
         names
             .iter()
             .map(|name| {
+                let wanted = crate::session::tier_model(name);
                 models
                     .iter()
-                    .find(|model| &model.model == name || &model.id == name)
-                    .with_context(|| format!("Codex does not advertise {name}; run aed models"))
+                    .find(|model| model.model == wanted || model.id == wanted)
+                    .map(|model| (model, Some(name)))
+                    .with_context(|| format!("Codex does not advertise {wanted}; run aed models"))
             })
             .collect::<Result<Vec<_>>>()?
     };
     selected
         .into_iter()
-        .map(|model| {
-            let efforts: Vec<_> = model.managed_efforts().map(str::to_owned).collect();
+        .map(|(model, name)| {
+            let offered: Vec<_> = model.managed_efforts().map(str::to_owned).collect();
+            let efforts = match name {
+                Some(name) => crate::session::tier_efforts(name, &offered)?,
+                None => offered,
+            };
             ensure!(
                 !efforts.is_empty(),
                 "{} has no governed effort levels",

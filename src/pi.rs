@@ -245,14 +245,14 @@ fn select_tiers(models: &[Model], names: &[String]) -> Result<Vec<Tier>> {
     names
         .iter()
         .map(|name| {
-            let model = find(models, name)?;
+            let model = find(models, crate::session::tier_model(name))?;
             ensure!(
                 !model.thinking_levels.is_empty(),
                 "{name} reports no thinking levels for AED to govern"
             );
             Ok(Tier {
                 model: model.reference(),
-                efforts: model.thinking_levels.clone(),
+                efforts: crate::session::tier_efforts(name, &model.thinking_levels)?,
             })
         })
         .collect()

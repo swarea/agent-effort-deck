@@ -1067,13 +1067,19 @@ fn select_tiers(models: &[Model], names: &[String]) -> Result<Vec<Tier>> {
     names
         .iter()
         .map(|name| {
+            let wanted = crate::session::tier_model(name);
             let model = models
                 .iter()
-                .find(|model| &model.value == name || model.resolved_model.as_ref() == Some(name))
+                .find(|model| {
+                    model.value == wanted || model.resolved_model.as_deref() == Some(wanted)
+                })
                 .with_context(|| {
-                    format!("Claude Code does not offer {name}; run aed models claude")
+                    format!("Claude Code does not offer {wanted}; run aed models claude")
                 })?;
-            let efforts = model.supported_effort_levels.clone().unwrap_or_default();
+            let efforts = crate::session::tier_efforts(
+                name,
+                &model.supported_effort_levels.clone().unwrap_or_default(),
+            )?;
             ensure!(
                 !efforts.is_empty(),
                 "{name} reports no effort levels for AED to govern"
@@ -1118,5 +1124,17 @@ mod tests {
             select_tiers(&catalog, &["claude-haiku-x".into()]).unwrap()[0].model,
             "claude-haiku-x"
         );
+        // An operator can govern some of a model's levels, lowest first.
+        let chosen = select_tiers(&catalog, &["opus=high/max".into()]).unwrap();
+        assert_eq!(
+            (chosen[0].model.as_str(), chosen[0].efforts.as_slice()),
+            (
+                "claude-opus-x",
+                ["high".to_owned(), "max".to_owned()].as_slice()
+            )
+        );
+        assert!(select_tiers(&catalog, &["sonnet=max".into()]).is_err());
+        assert!(select_tiers(&catalog, &["opus=high/high".into()]).is_err());
+        assert!(select_tiers(&catalog, &["legacy=low".into()]).is_err());
     }
 }

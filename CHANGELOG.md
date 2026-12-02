@@ -4,6 +4,9 @@
 
 The first version, not yet released.
 
+- Name the levels a tier governs with `--tiers MODEL=LEVEL/LEVEL`, lowest
+  first, on every host, for a subset of a model's levels or for variants
+  that do not run from least to most effort.
 - The pendulum, a sixth instrument: every push goes the same way, so it
   adds to the swing, does little or brakes it depending on when it
   lands. The readout and the control's arrow show what a push would do

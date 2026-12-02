@@ -206,7 +206,12 @@ are its thinking levels and OpenCode's its variants, and both name models
 the current native configuration. Choose an ordered list with `--tiers`
 to add model transitions. One reported effort is sufficient for a tier.
 AED requires the host to report at least one governable effort for the
-model.
+model. A tier governs every level the host lists for its model, in the
+host's order; `MODEL=LEVEL/LEVEL` governs only the levels you name,
+lowest first, such as `--tiers opus=high/max,sonnet`. Use it when a
+model offers levels you do not want, or when a provider's own variants,
+such as ones defined in your OpenCode configuration, do not run from
+least to most effort.
 
 Use `--host-home DIRECTORY` with `run` or `models` to select an existing
 native configuration directory for that invocation. AED also honors
