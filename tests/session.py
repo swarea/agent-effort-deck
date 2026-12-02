@@ -2154,15 +2154,29 @@ class SessionTests(unittest.TestCase):
 
     def test_opencode_interrupts_a_running_turn_before_it_closes(self):
         # OpenCode would resume a turn cut off by shutdown at its next start.
-        record = Path(self.tmp, "opencode-interrupted")
-        terminal = self.open("run", "opencode", env={**self.opencode_env("close"),
-                                                     "AED_TEST_OPENCODE_INTERRUPTED": str(record)})
-        terminal.expect("LIVE · OPENCODE")
-        terminal.prompt("a long task")
-        terminal.expect("fixture working")
-        terminal.send(b"\x03")
-        terminal.finish(130)
-        self.assertEqual(record.read_text(), "interrupted")
+        # Every orderly way out interrupts it first; SIGKILL cannot.
+        for ending, code in (("ctrl-c", 130), ("sigterm", 143), ("hangup", 129)):
+            record = Path(self.tmp, f"opencode-interrupted-{ending}")
+            terminal = self.open("run", "opencode", env={
+                **self.opencode_env("close"), "AED_TEST_OPENCODE_INTERRUPTED": str(record)})
+            terminal.expect("LIVE · OPENCODE")
+            terminal.prompt("a long task")
+            terminal.expect("fixture working")
+            if ending == "ctrl-c":
+                terminal.send(b"\x03")
+                terminal.finish(code)
+            else:
+                if ending == "sigterm":
+                    os.kill(terminal.pid, signal.SIGTERM)
+                else:
+                    terminal.hang_up()
+                deadline = time.monotonic() + 8
+                while not (ended := os.waitpid(terminal.pid, os.WNOHANG))[0]:
+                    self.assertLess(time.monotonic(), deadline, ending)
+                    time.sleep(0.05)
+                terminal.pid = None
+                self.assertEqual(os.waitstatus_to_exitcode(ended[1]), code, ending)
+            self.assertEqual(record.read_text(), "interrupted", ending)
 
     def test_opencode_governs_turns_it_starts_by_itself(self):
         terminal = self.open("run", "opencode", "--cycle", "3600", "--events", str(self.event_path),

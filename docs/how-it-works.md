@@ -406,13 +406,19 @@ restores the deck's target, rather than assuming none can happen.
 - **Interruption.** AED asks OpenCode to interrupt the session; OpenCode
   ends the turn with `session.execution.interrupted` and settles pending
   approvals itself.
-- **Closing.** OpenCode records a turn in flight, and when its server
-  starts again it resumes a turn that a shutdown cut off, under whatever
-  starts it then, outside any deck. A user interrupt releases that record.
-  So whenever AED closes the session, whether the operator quits, the
-  terminal hangs up or the session ends on an error, it first interrupts
-  the session and waits up to three seconds for OpenCode to settle before
-  it ends the server's lease.
+- **Closing.** OpenCode records a turn in flight. Its background
+  service (`opencode serve --service`, which the desktop app and a plain
+  `opencode` can start) resumes such a turn when it next starts, outside
+  any deck; the private server AED runs does not. A user interrupt
+  releases the record. So whenever AED closes in order, it first
+  interrupts the session and waits up to three seconds for OpenCode to
+  settle before it ends the server's lease: when the operator quits or
+  presses Ctrl+C, on SIGINT, SIGTERM or SIGHUP, when the terminal hangs
+  up, and when the session ends on an error. An abrupt end cannot: SIGKILL,
+  a crash, a power loss, the backstop that ends AED three seconds after
+  a signal it could not act on, or closing a Windows console window. A
+  turn cut off that way can resume under OpenCode's service, as an
+  offline check showed for SIGKILL; AED does not clear it afterwards.
 - **Observation.** Each step reports the model and variant OpenCode
   selected for it (`session.step.started`). AED shows them as observed
   and flags a difference from the confirmed settings after the first step
