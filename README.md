@@ -53,9 +53,12 @@ mainspring and its swinging balance, the rotor turning at its speed. A
 wide pane draws them at twice the size beside the gauge.
 `--mechanism text` describes them in one line instead.
 
-- **Pump.** Each stroke supplies six points at once. Keeping a working
-  agent charged takes about a stroke every five seconds: short, attentive
-  operation.
+- **Pump.** Each stroke supplies six points at once, as much as its
+  chamber has refilled: it refills in 0.4 seconds, so pumping faster than
+  that adds nothing. Keeping a working agent charged takes about a stroke
+  every five seconds: short, attentive operation. Where the terminal
+  reports key releases, or with the mouse, the handle stays down until you
+  let go.
 - **Stove.** A log holds 35 points, catches after three seconds in a cold
   firebox or one second on a fire that is still burning, and burns down,
   strongest at first. A fire that has burned down shows as embers for a

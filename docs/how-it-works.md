@@ -30,7 +30,13 @@ exhausted. Charge supplied beyond full, in the top 5%, accumulates; 18
 points promote one tier.
 
 **An instrument** (`src/instrument.rs`) turns operator actions into charge
-over time. The pump adds its stroke at once. The stove queues a log, which
+over time. The pump adds its stroke at once, scaled by how far its
+chamber has refilled since the last stroke; the chamber refills in 0.4
+seconds, a person's pace rather than a share of the cycle, so the pump's
+rate has a ceiling of a stroke per 0.4 seconds however it is worked. The
+refill runs from the press, whether or not the terminal reports releases,
+so every input method pumps alike; a reported release only returns the
+drawn handle. The stove queues a log, which
 catches after three seconds, or one second when fuel is already burning,
 and then releases its fuel exponentially with a
 time constant of 25/90 of the cycle; the firebox refuses a fourth log.

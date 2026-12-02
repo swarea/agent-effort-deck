@@ -23,6 +23,9 @@ const BURN_SHARE_OF_CYCLE: f64 = 25.0 / 90.0;
 pub const SPRING_PERCENT: f64 = 120.0;
 /// Charge one turn adds to a slack spring; a tighter spring takes less.
 const TURN_PERCENT: f64 = 8.0;
+/// The pump's chamber refills in this many seconds after a stroke: a
+/// person's pace, the same at every cycle length.
+pub const PUMP_REFILL_SECONDS: f64 = 0.4;
 /// The governor releases the spring at this share of the working drain rate.
 const GOVERNOR_SHARE: f64 = 0.9;
 /// An open damper burns the fire this much faster.
@@ -93,8 +96,14 @@ pub enum Response {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "instrument", rename_all = "snake_case")]
 pub enum Instrument {
-    /// Each stroke supplies its charge at once.
-    Pump { stroke_percent: f64 },
+    /// Each stroke supplies its charge at once, as much as the chamber
+    /// has refilled since the last one.
+    Pump {
+        stroke_percent: f64,
+        /// How full the chamber is, 0–1.
+        #[serde(default = "full_chamber")]
+        chamber: f64,
+    },
     /// Logs burn down and supply charge over time.
     Stove {
         fuel_percent: f64,
@@ -142,11 +151,16 @@ pub fn advance(deck: &mut Deck, instrument: &mut Instrument, elapsed: Duration, 
     }
 }
 
+fn full_chamber() -> f64 {
+    1.0
+}
+
 impl Instrument {
     pub fn new(kind: Kind, tuning: Tuning) -> Self {
         match kind {
             Kind::Pump => Self::Pump {
                 stroke_percent: tuning.stroke_percent,
+                chamber: 1.0,
             },
             Kind::Stove => Self::Stove {
                 fuel_percent: 0.0,
@@ -239,7 +253,10 @@ impl Instrument {
     pub fn valid(&self) -> bool {
         let positive = |value: f64| value.is_finite() && value > 0.0;
         match self {
-            Self::Pump { stroke_percent } => (0.1..=100.0).contains(stroke_percent),
+            Self::Pump {
+                stroke_percent,
+                chamber,
+            } => (0.1..=100.0).contains(stroke_percent) && (0.0..=1.0).contains(chamber),
             Self::Stove {
                 fuel_percent,
                 kindling,
@@ -313,8 +330,14 @@ impl Instrument {
 
     pub fn actuate(&mut self, deck: &mut Deck) -> Response {
         match self {
-            Self::Pump { stroke_percent } => {
-                deck.supply(*stroke_percent);
+            Self::Pump {
+                stroke_percent,
+                chamber,
+            } => {
+                // Strokes faster than the chamber refills deliver less, so
+                // the pump's rate has a ceiling however fast it is worked.
+                deck.supply(*stroke_percent * *chamber);
+                *chamber = 0.0;
                 Response::Accepted
             }
             Self::Stove {
@@ -434,7 +457,10 @@ impl Instrument {
     /// the rotor already turns.
     pub fn next_gain(&self) -> Option<f64> {
         match self {
-            Self::Pump { stroke_percent } => Some(*stroke_percent),
+            Self::Pump {
+                stroke_percent,
+                chamber,
+            } => Some(stroke_percent * chamber),
             Self::Stove { .. } => (self.stored_percent() + LOG_PERCENT <= FIREBOX_PERCENT + 1e-9)
                 .then_some(LOG_PERCENT),
             Self::Clockwork { stored_percent, .. } => {
@@ -465,6 +491,10 @@ impl Instrument {
     /// Advances the instrument in real time and returns the charge it
     /// released, for the caller to supply.
     pub fn release(&mut self, elapsed: Duration) -> f64 {
+        if let Self::Pump { chamber, .. } = self {
+            *chamber = (*chamber + elapsed.as_secs_f64() / PUMP_REFILL_SECONDS).min(1.0);
+            return 0.0;
+        }
         if let Self::Clockwork {
             stored_percent,
             release_per_second,
@@ -594,6 +624,32 @@ mod tests {
             ..Tuning::default()
         })
         .unwrap()
+    }
+
+    #[test]
+    fn working_the_pump_faster_than_it_refills_gains_nothing() {
+        // Two seconds of strokes at different paces: what each delivers.
+        let delivered = |every: f64| {
+            let mut pump = Instrument::new(Kind::Pump, Tuning::default());
+            let mut deck = deck();
+            let mut total = 0.0;
+            let mut time = 0.0;
+            while time < 2.0 - 1e-9 {
+                total += pump.next_gain().unwrap();
+                assert_eq!(pump.actuate(&mut deck), Response::Accepted);
+                pump.release(Duration::from_secs_f64(every));
+                time += every;
+            }
+            total
+        };
+        let stroke = Tuning::default().stroke_percent;
+        // A first stroke is always full.
+        assert!((delivered(2.0) - stroke).abs() < 1e-9);
+        let paced = delivered(PUMP_REFILL_SECONDS);
+        let mashed = delivered(PUMP_REFILL_SECONDS / 4.0);
+        assert!((paced - 5.0 * stroke).abs() < 1e-9, "{paced}");
+        // Four times the presses add only the first stroke's head start.
+        assert!(mashed < paced + stroke, "{mashed} vs {paced}");
     }
 
     #[test]

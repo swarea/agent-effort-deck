@@ -7,7 +7,9 @@
 //! drawing shows its state without movement.
 
 use crate::{
-    instrument::{EMBER_PERCENT, EMBERS_BELOW, FIREBOX_PERCENT, Instrument, LOG_PERCENT},
+    instrument::{
+        EMBER_PERCENT, EMBERS_BELOW, FIREBOX_PERCENT, Instrument, LOG_PERCENT, PUMP_REFILL_SECONDS,
+    },
     tui::{Line, Tone},
 };
 use std::f64::consts::TAU;
@@ -30,6 +32,9 @@ pub struct Scene {
     pub drain_per_second: f64,
     /// A pointer is held on the instrument's drive.
     pub contact: bool,
+    /// The pump's handle is held down by a key or a pointer, where the
+    /// terminal reports releases.
+    pub held: bool,
 }
 
 /// Unicode Braille cells as a grid of dots, two across and four down per
@@ -356,10 +361,11 @@ fn stove(
     rows
 }
 
-fn pump(stroke_percent: f64, scene: &Scene, scale: usize) -> Vec<Line> {
-    // The piston is driven in by a stroke and springs back over a third
-    // of a second.
+fn pump(stroke_percent: f64, chamber_fill: f64, scene: &Scene, scale: usize) -> Vec<Line> {
+    // The piston is driven in by a stroke and stays in while the handle is
+    // held; released, it springs back over a third of a second.
     let pressed = match scene.since_stroke {
+        _ if scene.held => 1.0,
         Some(since) if scene.motion => (1.0 - since / 0.35).max(0.0),
         Some(since) if since < 0.165 => 1.0,
         _ => 0.0,
@@ -370,10 +376,11 @@ fn pump(stroke_percent: f64, scene: &Scene, scale: usize) -> Vec<Line> {
     middle.add(Tone::Bright, format!("{}╋", " ".repeat(travel)));
     middle.add(Tone::Bright, "━".repeat(rod));
     middle.add(Tone::Bright, "█");
-    middle.add(
-        Tone::Quiet,
-        if pressed > 0.5 { "▓" } else { "░" }.repeat(chamber - 1 - travel),
-    );
+    // The chamber behind the piston fills again after each stroke.
+    let room = chamber - 1 - travel;
+    let fluid = ((chamber_fill * room as f64).round() as usize).min(room);
+    middle.add(Tone::Quiet, "░".repeat(room - fluid));
+    middle.add(Tone::Plain, "▓".repeat(fluid));
     middle.add(Tone::Quiet, "┣");
     middle.add(
         if pressed > 0.2 {
@@ -384,7 +391,14 @@ fn pump(stroke_percent: f64, scene: &Scene, scale: usize) -> Vec<Line> {
         "━▶",
     );
     let wall = format!("{}{}", " ".repeat(rod), "─".repeat(chamber + 2));
-    let row0 = Line::new(Tone::Quiet, format!("+{stroke_percent:.0} a stroke"));
+    let row0 = if chamber_fill < 0.995 {
+        Line::new(
+            Tone::Quiet,
+            format!("+{:.1} refilling", stroke_percent * chamber_fill),
+        )
+    } else {
+        Line::new(Tone::Quiet, format!("+{stroke_percent:.0} a stroke"))
+    };
     // How long one stroke holds the deck at the current drain, and how much
     // of that has passed: an estimate that changes with the drain.
     let (row1, row2) = match (scene.since_stroke, scene.drain_per_second) {
@@ -425,7 +439,10 @@ fn pump(stroke_percent: f64, scene: &Scene, scale: usize) -> Vec<Line> {
 /// The instrument's working parts: `ROWS` lines at scale 1, larger at 2.
 pub fn draw(instrument: &Instrument, scene: &Scene, scale: usize) -> Vec<Line> {
     match instrument {
-        Instrument::Pump { stroke_percent } => pump(*stroke_percent, scene, scale),
+        Instrument::Pump {
+            stroke_percent,
+            chamber,
+        } => pump(*stroke_percent, *chamber, scene, scale),
         Instrument::Stove {
             fuel_percent,
             kindling,
@@ -482,7 +499,7 @@ pub fn frame_interval(instrument: &Instrument, scene: &Scene) -> Option<u64> {
     match instrument {
         Instrument::Pump { .. } => scene
             .since_stroke
-            .is_some_and(|since| since < 0.4)
+            .is_some_and(|since| since < PUMP_REFILL_SECONDS + 0.1)
             .then_some(40),
         Instrument::Flywheel { speed, .. } => (*speed > 0.02).then_some(40),
         Instrument::Stove {
@@ -506,6 +523,7 @@ mod tests {
             since_stroke: Some(0.1),
             drain_per_second: 100.0 / 90.0,
             contact: false,
+            held: false,
         }
     }
 

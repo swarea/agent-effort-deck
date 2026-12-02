@@ -543,6 +543,9 @@ struct View {
     full_at: Option<Instant>,
     /// The column where a drag across the clockwork's control last turned it.
     crank: Option<u16>,
+    /// The pump's handle is down: its key or pointer has not been released.
+    /// Set only where the terminal reports releases.
+    handle_held: bool,
     /// F5 was pressed once to switch to this instrument, which would lose
     /// what the current one stores.
     switch_to: Option<(Instant, Kind)>,
@@ -872,6 +875,11 @@ fn instrument(
             .map(|stroke| stroke.elapsed().as_secs_f64()),
         drain_per_second: 100.0 / deck.tuning().cycle_seconds * gauge.drain,
         contact: view.crank.is_some() && gauge.instrument.kind() == Kind::Flywheel,
+        held: view.handle_held
+            && gauge.instrument.kind() == Kind::Pump
+            && gauge
+                .last_stroke
+                .is_some_and(|at| at.elapsed() < HELD_AT_MOST),
     };
     let large = beside.then(|| mechanism::draw(gauge.instrument, &scene(), 2));
     let mechanism: Vec<Line> = if beside {
@@ -885,6 +893,11 @@ fn instrument(
                 .map(|stroke| stroke.elapsed().as_secs_f64()),
             drain_per_second: 100.0 / deck.tuning().cycle_seconds * gauge.drain,
             contact: view.crank.is_some() && gauge.instrument.kind() == Kind::Flywheel,
+            held: view.handle_held
+                && gauge.instrument.kind() == Kind::Pump
+                && gauge
+                    .last_stroke
+                    .is_some_and(|at| at.elapsed() < HELD_AT_MOST),
         };
         mechanism::draw(gauge.instrument, &scene, 1)
     } else {
@@ -2242,6 +2255,7 @@ pub fn run(
                     since_stroke: gauge.last_stroke.map(|at| at.elapsed().as_secs_f64()),
                     drain_per_second: 0.0,
                     contact: false,
+                    held: false,
                 },
             );
             // A connected controller expects prompt input and smooth frames.
@@ -2494,6 +2508,7 @@ fn operate_mouse(
             } else {
                 stroke(deck, instrument, view);
                 view.crank = instrument.winds_while_held().then_some(mouse.column);
+                view.handle_held = instrument.kind() == Kind::Pump;
             }
         }
         MouseEventKind::Down(MouseButton::Left)
@@ -2525,7 +2540,10 @@ fn operate_mouse(
                 key_stroke(deck, instrument, view, at);
             }
         }
-        MouseEventKind::Up(_) => view.crank = None,
+        MouseEventKind::Up(_) => {
+            view.crank = None;
+            view.handle_held = false;
+        }
         _ => {}
     }
 }
@@ -2541,13 +2559,21 @@ fn dispatch_remote(
     controls: &Controls,
 ) {
     match input {
-        Remote::FocusLost => view.crank = None,
+        Remote::FocusLost => {
+            view.crank = None;
+            view.handle_held = false;
+        }
         Remote::Mouse(mouse) => operate_mouse(mouse, at, deck, instrument, view, controls),
         Remote::Action(action, kind) if action.instrument() => {
             let repeat = match kind {
                 KeyEventKind::Press => false,
                 KeyEventKind::Repeat => true,
-                KeyEventKind::Release => return,
+                KeyEventKind::Release => {
+                    if action == Action::Operate {
+                        view.handle_held = false;
+                    }
+                    return;
+                }
             };
             if !repeat || (action == Action::Operate && instrument.winds_while_held()) {
                 instrument_action(action, at, deck, instrument, view);
@@ -2596,7 +2622,12 @@ fn dispatch(
     let repeat = match key.kind {
         KeyEventKind::Press => false,
         KeyEventKind::Repeat => true,
-        KeyEventKind::Release => return Ok(None),
+        KeyEventKind::Release => {
+            if view.keys.action(&key, false) == Some(Action::Operate) {
+                view.handle_held = false;
+            }
+            return Ok(None);
+        }
     };
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         return Ok(Some(130));
@@ -2808,6 +2839,8 @@ fn instrument_action(
     }
 }
 
+/// A handle shown held longer than this has lost its release.
+const HELD_AT_MOST: Duration = Duration::from_secs(5);
 /// Terminal autorepeat sends presses about 25–50 ms apart, faster than a
 /// person taps. A held key therefore supplies one stroke.
 const REPEAT_WINDOW: Duration = Duration::from_millis(70);
@@ -2833,6 +2866,8 @@ fn key_stroke(deck: &mut Deck, instrument: &mut Instrument, view: &mut View, now
     view.last_key = Some(now);
     if !repeat {
         stroke(deck, instrument, view);
+        // Where releases are reported, the handle stays down until then.
+        view.handle_held = view.exact_keys && instrument.kind() == Kind::Pump;
     }
 }
 

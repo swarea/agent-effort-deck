@@ -13,6 +13,10 @@ The first version, not yet released.
   after entering the code the session pane shows. Pair before the first
   prompt; the session pane then follows the conversation, and the
   controller waits for a closed session to reopen.
+- The pump's chamber refills in 0.4 seconds after a stroke, and a
+  quicker stroke delivers only what has refilled. Its handle stays down
+  while the key or mouse button is held, where the terminal reports
+  releases.
 - The conversation keeps earlier turns, shows the commands, edits and
   tools the agent starts, sets off fenced code, says when newer output is
   below, and gives a long draft up to a third of the pane.

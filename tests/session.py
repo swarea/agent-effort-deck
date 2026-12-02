@@ -602,6 +602,11 @@ def pi_fixture():
     assert not sys.stdin.read(), request_id
 
 
+# Seconds the pump's chamber takes to refill, with a margin: a stroke
+# after this delivers in full.
+PUMP_REFILL = 0.5
+
+
 class Terminal:
     def __init__(self, args, env=None, rows=30, columns=105, kitty=False):
         self.kitty = kitty
@@ -747,6 +752,7 @@ class SessionTests(unittest.TestCase):
         terminal.send(b" ")
         terminal.expect("56%")
         # At 44×22 the control sits on row 20, after a 12-row gauge.
+        time.sleep(PUMP_REFILL)
         terminal.send(b"\x1b[<0;5;20M")
         terminal.expect("62%")
         terminal.resize(9, 42)
@@ -774,7 +780,7 @@ class SessionTests(unittest.TestCase):
         # Each tap waits for the previous one to show, as a person's would;
         # otherwise a stalled test machine delivers both at once.
         for shown in ("62%", "68%"):
-            time.sleep(0.15)
+            time.sleep(PUMP_REFILL)
             terminal.send(b" ")
             terminal.expect(shown)
         terminal.send(b"q")
@@ -788,7 +794,8 @@ class SessionTests(unittest.TestCase):
         terminal.send(b"\x1b[32u")  # Press
         terminal.expect("56%")
         terminal.send(b"\x1b[32;1:2u" * 5 + b"\x1b[32;1:3u")  # Repeats and release
-        terminal.send(b"\x1b[32u")  # A quick second press still counts.
+        time.sleep(PUMP_REFILL)
+        terminal.send(b"\x1b[32u")  # A second press after the release counts.
         terminal.expect("62%")
         terminal.send(b"q")
         terminal.finish(0)
@@ -1365,7 +1372,7 @@ class SessionTests(unittest.TestCase):
                              "--events", str(self.event_path), env={**self.env, "AED_TEST_PI": "clamp"})
         terminal.expect("LIVE · PI")
         for shown in ("68%", "74%"):
-            time.sleep(0.15)
+            time.sleep(PUMP_REFILL)
             terminal.send(b" ")
             terminal.expect(shown)
         terminal.expect("Pi applied fixture/big / low")
