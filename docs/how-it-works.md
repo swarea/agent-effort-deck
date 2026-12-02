@@ -101,6 +101,17 @@ holds about 37 points, output passes working drain above about 63% of
 the widest swing, and a well-timed push from rest stores about 2 points.
 The flywheel values every tap alike; the pendulum asks when.
 
+`python3 scripts/rhythm.py --phase` compares two schedules with the same
+40 pushes at the same mean rate over 92 seconds from 60% charge at the
+working drain: one pushes every 2.3 seconds and drifts through the
+swing, the other moves each push to the next whole swing so all land at
+the same point of it. In one run each, the locked schedule held a mean
+charge of 86.9% and kept Opus at max 71% of the time and at high for the
+rest, while the drifting one held 37.0%, spent 40% of the time at low and
+was downgraded to Sonnet once. The pushes differed only in timing. A
+script that knows the swing's period is not a person reading it, so this
+shows what the mechanism rewards, not how well people time it.
+
 At that timing a tap adds about 1 point from rest and 9 near full speed.
 Holding exactly the working drain takes a tap each time the rotor falls
 to about half speed, every 5.4 seconds for 6 points: the Pump's rhythm,

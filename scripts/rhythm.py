@@ -32,6 +32,23 @@ RHYTHMS = {
 }
 
 
+# The pendulum's swing, in seconds, whatever the cycle.
+SWING_SECONDS = 2.0
+
+
+def phase_schedules(seconds, pushes):
+    """Two schedules with the same pushes at the same mean rate. One pushes
+    at a steady interval that drifts through the swing; the other moves
+    each push to the next whole swing after the first push, which sets the
+    phase from rest, so every push lands at the same point of the swing."""
+    step = seconds / pushes
+    drifting = [step / 2 + k * step for k in range(pushes)]
+    first = drifting[0]
+    locked = [first + SWING_SECONDS * math.ceil((t - first) / SWING_SECONDS - 1e-9)
+              for t in drifting]
+    return {"drifting": drifting, "locked": locked}
+
+
 def schedule(rhythm, seconds, cycle):
     period, presses, spacing = rhythm
     period *= cycle / 90
@@ -65,7 +82,8 @@ def wait_for_start(log, fd):
 
 
 def run(aed, instrument, rhythm, seconds, cycle, budget):
-    moments = schedule(rhythm, seconds, cycle)
+    # A rhythm may carry its own press times.
+    moments = rhythm[3] if len(rhythm) > 3 else schedule(rhythm, seconds, cycle)
     sent = 0
     max_lateness = 0
     with tempfile.TemporaryDirectory() as scratch:
@@ -164,6 +182,8 @@ def main():
     parser.add_argument("--aed", type=Path, default=Path("target/release/aed"))
     parser.add_argument("--json", action="store_true", help="print one JSON object per run")
     parser.add_argument("--budget", action="store_true", help="use equal press counts")
+    parser.add_argument("--phase", action="store_true",
+                        help="pendulum: the same pushes, locked to the swing or drifting through it")
     parser.add_argument("instrument", nargs="*", metavar="INSTRUMENT")
     args = parser.parse_args()
     if not math.isfinite(args.cycle) or args.cycle <= 0:
@@ -175,6 +195,24 @@ def main():
     if args.budget and not math.isclose(seconds / budget_period, round(seconds / budget_period),
                                         rel_tol=0, abs_tol=1e-9):
         parser.error("--budget requires whole periods of every rhythm; omit --seconds for the default")
+    if args.phase:
+        seconds = args.seconds if args.seconds is not None else 92
+        for label, moments in phase_schedules(seconds, 40).items():
+            try:
+                result = run(str(args.aed.resolve()), "pendulum",
+                             (seconds / 40, 1, 0, moments), seconds, args.cycle, False)
+            except (OSError, EOFError, ValueError, RuntimeError) as error:
+                sys.exit(f"pendulum, {label}: {error}")
+            result["schedule"] = label
+            if args.json:
+                print(json.dumps(result), flush=True)
+                continue
+            residency = ", ".join(f"{key} {share:.0%}"
+                                  for key, share in result["capability_share"].items())
+            print(f"pendulum   {label:<9} {result['presses_sent']} pushes  "
+                  f"{result['mean_charge']:>5}% mean charge  {residency}  "
+                  f"{result['critical']}", flush=True)
+        return
     chosen = args.instrument or (["pump", "flywheel"] if args.budget else list(RHYTHMS))
     if any(instrument not in RHYTHMS for instrument in chosen):
         parser.error(f"choose from {', '.join(RHYTHMS)}")
