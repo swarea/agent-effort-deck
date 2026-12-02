@@ -117,6 +117,13 @@ AED with a local stand-in in place of the provider (see the dated entry).
 | Windows Server 2025 x64, MSVC (CI) | `scripts/check.sh` with the native ConPTY fixtures, and a ZIP snapshot |
 | Operating from another pane (`aed control`) | Observed on Linux with Unix sockets. Tested on Windows with named-pipe discovery, pairing, strokes, detach and reconnect. |
 
+Closing a Windows console window, logging off or shutting down reaches
+AED as a console event, which it handles as a terminal hangup on Unix: it
+holds the close while it saves its record, ends its log and stops its
+host. This is not verified; pywinpty ends a process instead of closing
+its console, and a console started from a non-interactive session had no
+window to close.
+
 On Windows each host is created suspended inside a job that AED itself
 belongs to, then moved into a job of its own before its first thread
 runs. A forced AED termination at any point therefore ends the host with

@@ -52,6 +52,36 @@ pub struct Signals {
     registrations: Vec<signal_hook::SigId>,
 }
 
+/// The shutdown flag that console events set, as signals do on Unix.
+#[cfg(windows)]
+static CONSOLE: std::sync::OnceLock<Arc<AtomicUsize>> = std::sync::OnceLock::new();
+
+/// Closing the console window, logging off or shutting down ends AED as
+/// SIGHUP would on Unix, and Ctrl+C or Ctrl+Break outside raw mode as
+/// SIGINT would. Windows ends the process once this handler returns, or
+/// about five seconds after a close, so the handler holds the close while
+/// the session shuts down in order: it saves its record, ends its log and
+/// stops its host. The process exits from its main thread before then.
+#[cfg(windows)]
+unsafe extern "system" fn console_event(kind: u32) -> windows_sys::core::BOOL {
+    use windows_sys::Win32::System::Console::{
+        CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
+    };
+    let Some(status) = CONSOLE.get() else {
+        return 0;
+    };
+    let code = match kind {
+        CTRL_C_EVENT | CTRL_BREAK_EVENT => 130,
+        CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT => crate::input::HANGUP as usize,
+        _ => return 0,
+    };
+    let _ = status.compare_exchange(0, code, Ordering::Relaxed, Ordering::Relaxed);
+    if kind != CTRL_C_EVENT && kind != CTRL_BREAK_EVENT {
+        std::thread::sleep(Duration::from_millis(4800));
+    }
+    1
+}
+
 /// How long a signal may go unanswered before the backstop ends AED.
 #[cfg(unix)]
 const UNANSWERED: Duration = Duration::from_secs(3);
@@ -86,11 +116,19 @@ impl Signals {
             signals.watch();
             Ok(signals)
         }
-        #[cfg(not(unix))]
-        Ok(Self {
-            status,
-            settled: Default::default(),
-        })
+        #[cfg(windows)]
+        {
+            let _ = CONSOLE.set(status.clone());
+            // SAFETY: Registers a handler for this process's console events;
+            // it only stores the flag and waits.
+            unsafe {
+                windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(console_event), 1)
+            };
+            Ok(Self {
+                status,
+                settled: Default::default(),
+            })
+        }
     }
 
     /// A backstop for a signal the session does not act on, whatever the
