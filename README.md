@@ -26,8 +26,8 @@ interface, so your interaction changes what the agent actually runs on.
 > - **Windows:** terminal tests pass natively. A real Codex 0.146 session
 >   started and confirmed its settings before the account's usage limit
 >   ended its first turn; a completed Windows turn is still to be seen.
-> - **macOS:** builds and passes its unit tests; its terminal tests are
->   being brought up and it has not been run interactively.
+> - **macOS:** Apple silicon and Intel pass the full terminal test suite
+>   in CI; not yet operated by hand or with a real agent.
 > - **Pi is experimental:** tested with protocol fixtures and the real Pi
 >   1.7.0 binary against a local stand-in provider, never with a real model.
 >

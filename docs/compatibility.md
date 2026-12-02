@@ -78,7 +78,7 @@ with a local stand-in in place of the provider (see the dated entry).
 | Terminals without it | Tested (120 ms repeat heuristic, which covers macOS's default repeat rate) |
 | Static Linux archive (`x86_64-unknown-linux-musl`) | Tested by `scripts/package.sh`: runs outside the checkout with an empty environment |
 | Static Linux archive (`aarch64-unknown-linux-musl`) | Cross-built and packaged; not run |
-| macOS ARM64 (macos-15, CI) | Rust 1.88 formatting, Clippy and 51 unit tests pass natively. The terminal fixtures stall where closing a pseudo-terminal blocks, so CI reports them without failing. Not run interactively. |
+| macOS ARM64 and x86_64 (macos-15 and macos-15-intel, CI) | `scripts/check.sh` passes natively: formatting, Clippy, 51 unit tests and the 43 terminal fixtures in a pseudo-terminal. Both build a snapshot package and run it outside the checkout. Not yet operated by hand or with a real agent. |
 | Windows ARM64 MSVC | Rust 1.88 cross-target check |
 | Windows 11 x64, GNU build | Five native ConPTY fixtures passed. Covered the demo, a managed Codex fixture through an npm-style shim, process and controller lifecycle, and resume from a differently cased directory. Observed with the real Codex CLI 0.146.0 up to its account limit (see below). |
 | Windows Server 2025 x64, MSVC (CI) | `scripts/check.sh` with the native ConPTY fixtures, and a ZIP snapshot |
