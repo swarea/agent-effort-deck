@@ -739,6 +739,32 @@ fn spring(instrument: &Instrument) -> Option<Line> {
     Some(line)
 }
 
+fn tank(instrument: &Instrument) -> Option<Line> {
+    let Instrument::Accumulator {
+        stored_percent,
+        valve_open,
+        output_per_second,
+        ..
+    } = instrument
+    else {
+        return None;
+    };
+    let cells = 8;
+    let filled = ((instrument.load() * cells as f64).round() as usize).min(cells);
+    let mut line = Line::new(Tone::Quiet, "TANK    [");
+    line.add(Tone::Accent, "▓".repeat(filled));
+    line.add(Tone::Quiet, format!("{}]", "·".repeat(cells - filled)));
+    if *stored_percent > 0.05 {
+        line.add(Tone::Accent, format!("  {stored_percent:.0}"));
+    }
+    if *valve_open && *output_per_second > 0.005 {
+        line.add(Tone::Charge, format!("  out +{output_per_second:.1}%/s"));
+    } else {
+        line.add(Tone::Quiet, if *valve_open { "  open" } else { "  shut" });
+    }
+    Some(line)
+}
+
 fn firebox(instrument: &Instrument) -> Option<Line> {
     let Instrument::Stove {
         fuel_percent,
@@ -904,6 +930,7 @@ fn instrument(
         firebox(gauge.instrument)
             .or_else(|| spring(gauge.instrument))
             .or_else(|| flywheel(gauge.instrument, gauge.motion))
+            .or_else(|| tank(gauge.instrument))
             .into_iter()
             .collect()
     };
@@ -1040,6 +1067,7 @@ fn instrument(
                 Kind::Stove => "EXHAUSTED   Add a log to recover",
                 Kind::Clockwork => "EXHAUSTED   Wind to recover",
                 Kind::Flywheel => "EXHAUSTED   Spin to recover",
+                Kind::Accumulator => "EXHAUSTED   Charge and open the valve",
             },
         )),
         Condition::Available => {
@@ -1054,6 +1082,7 @@ fn instrument(
                 match gauge.instrument.kind() {
                     Kind::Clockwork => "FULLY WOUND".into(),
                     Kind::Flywheel => "FULL SPEED".into(),
+                    Kind::Accumulator => "TANK FULL".into(),
                     _ => "FIREBOX FULL".into(),
                 }
             } else if animate {
@@ -1062,6 +1091,7 @@ fn instrument(
                     Kind::Stove => "LOG IN".into(),
                     Kind::Clockwork => "WINDING".into(),
                     Kind::Flywheel => "ACCELERATING".into(),
+                    Kind::Accumulator => "PRESSURISING".into(),
                 }
             } else if let Some((_, text)) = transition {
                 text.clone()
@@ -1076,6 +1106,7 @@ fn instrument(
                 match gauge.instrument.kind() {
                     Kind::Clockwork => "RUNNING".into(),
                     Kind::Flywheel => "GENERATING".into(),
+                    Kind::Accumulator => "DISCHARGING".into(),
                     _ => "BURNING".into(),
                 }
             } else if gauge.drain == 0.0 {
@@ -1146,6 +1177,8 @@ fn instrument(
         // Equal widths keep the damper where a click on it will land.
         (Kind::Stove, true) => format!(" [ {key} ▼ ] {action} "),
         (Kind::Stove, false) => format!(" [ {key} ▽ ] {action} "),
+        (Kind::Accumulator, true) => format!(" [ {key} ▲ ] {action} "),
+        (Kind::Accumulator, false) => format!(" [ {key} △ ] {action} "),
         (Kind::Flywheel, _) => {
             if width >= 34 {
                 format!(" [ {key} ] SPIN   ← drag → ")
@@ -1542,6 +1575,7 @@ fn layout(
                             Kind::Stove => "Log",
                             Kind::Clockwork => "Wind",
                             Kind::Flywheel => "Spin",
+                            Kind::Accumulator => "Charge",
                         },
                     )],
                 ),
@@ -2821,8 +2855,10 @@ fn instrument_action(
     let chosen = match action {
         Action::Operate => return key_stroke(deck, instrument, view, at),
         Action::Secondary => {
-            if instrument.secondary().is_some() {
-                view.count("damper");
+            match instrument.kind() {
+                Kind::Stove => view.count("damper"),
+                Kind::Accumulator => view.count("valve"),
+                _ => {}
             }
             return instrument.operate_secondary();
         }
@@ -2832,6 +2868,7 @@ fn instrument_action(
         Action::Stove => Kind::Stove,
         Action::Clockwork => Kind::Clockwork,
         Action::Flywheel => Kind::Flywheel,
+        Action::Accumulator => Kind::Accumulator,
         _ => return,
     };
     if chosen != instrument.kind() {
@@ -2958,6 +2995,7 @@ fn stroke(deck: &mut Deck, instrument: &mut Instrument, view: &mut View) {
                 Kind::Stove => "log",
                 Kind::Clockwork => "wind",
                 Kind::Flywheel => "spin",
+                Kind::Accumulator => "charge",
             });
         }
         Response::Full => {

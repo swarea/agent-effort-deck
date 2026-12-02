@@ -13,6 +13,9 @@ The first version, not yet released.
   after entering the code the session pane shows. Pair before the first
   prompt; the session pane then follows the conversation, and the
   controller waits for a closed session to reopen.
+- The accumulator, a fifth instrument: strokes charge a tank, and its
+  charge reaches the deck only through a valve you open, so you
+  choose when the agent gets more.
 - The pump's chamber refills in 0.4 seconds after a stroke, and a
   quicker stroke delivers only what has refilled. Its handle stays down
   while the key or mouse button is held, where the terminal reports

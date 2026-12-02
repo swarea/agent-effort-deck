@@ -72,6 +72,22 @@ stops subdividing once the rotor is at rest. At the default timing, a
 full-speed rotor initially supplies three times working drain and holds
 about 27 points of potential charge.
 
+The accumulator stores charge in a tank of 120 points; a stroke adds 10
+and a full tank refuses more. The tank always leaks with a time constant
+of three cycles, and with the valve open it also discharges into the deck
+with a time constant of 10/90 of the cycle, so the open valve's share of
+what leaves, about 96%, reaches the deck. Both are exponential and
+computed exactly; AED splits advancement where the discharge falls to the
+drain rate, as for the stove. The other instruments supply when they are
+worked or on their own schedule. The accumulator is the one whose
+operator chooses when stored charge is delivered. In a scripted run from
+60% charge at working drain, twelve strokes at the start lifted the Pump
+deck at once, and its surplus was lost at the top tier, while the
+accumulator held the same strokes, shut, until a valve opened at 40
+seconds raised the effort from low to high within ten seconds. That is
+one scripted run; whether people use the reserve this way has not been
+measured.
+
 At that timing a tap adds about 1 point from rest and 9 near full speed.
 Holding exactly the working drain takes a tap each time the rotor falls
 to about half speed, every 5.4 seconds for 6 points: the Pump's rhythm,
@@ -377,9 +393,9 @@ recomputes effort for the selected tier. Use this to recover when a
 recorded model disappears or the provider refuses an advertised model.
 
 **F5** switches the instrument within a session, in the order pump,
-stove, clockwork, flywheel. The deck, its charge, tier, effort, grace
+stove, clockwork, flywheel, accumulator. The deck, its charge, tier, effort, grace
 countdown and any pending host change are unaffected. Stored supply
-belongs to its mechanism: unlit and burning logs, a wound spring or a
+belongs to its mechanism: unlit and burning logs, a wound spring, a charged tank or a
 spinning rotor is lost, and the next instrument starts empty, so
 switching never adds charge. When something is stored, the first press
 names what would be lost and a second press within three seconds

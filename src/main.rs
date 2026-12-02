@@ -47,10 +47,12 @@ Usage
                                    another pane, after pairing with its code
 
 Options
-  --instrument pump|stove|clockwork|flywheel
+  --instrument pump|stove|clockwork|flywheel|accumulator
                           Pump strokes charge at once, stove logs burn down
                           over time, a wound clockwork releases at a steady
-                          rate, a flywheel supplies from momentum (default: pump)
+                          rate, a flywheel supplies from momentum, an
+                          accumulator holds charge until its valve opens
+                          (default: pump)
   --tiers MODEL,MODEL,...  Host model tiers, in descending order
                           (default: one model from the current native configuration)
   --preset NAME            Use an ordered tier policy from aed/config.toml
@@ -307,10 +309,9 @@ fn parse_options(args: &[String], host: Option<Host>) -> Result<Options> {
                 options.idle_drain_percent = Some(percent);
             }
             "--instrument" => {
-                options.instrument = Some(
-                    instrument::Kind::parse(value()?)
-                        .context("--instrument must be pump, stove, clockwork or flywheel")?,
-                );
+                options.instrument = Some(instrument::Kind::parse(value()?).context(
+                    "--instrument must be pump, stove, clockwork, flywheel or accumulator",
+                )?);
             }
             "--fork-native" if live => options.fork_native = Some(value()?.clone()),
             "--host-home" if live => options.host_home = Some(PathBuf::from(value()?)),
@@ -747,7 +748,9 @@ fn catalog_command(args: &[String]) -> Result<i32> {
                 instrument = Some(
                     args.next()
                         .and_then(|name| instrument::Kind::parse(name))
-                        .context("--instrument must be pump, stove, clockwork or flywheel")?,
+                        .context(
+                            "--instrument must be pump, stove, clockwork, flywheel or accumulator",
+                        )?,
                 )
             }
             _ => bail!("unknown option {arg}; see aed --help"),

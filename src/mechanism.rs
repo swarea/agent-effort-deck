@@ -488,7 +488,75 @@ pub fn draw(instrument: &Instrument, scene: &Scene, scale: usize) -> Vec<Line> {
             scene,
             scale,
         ),
+        Instrument::Accumulator {
+            stored_percent,
+            valve_open,
+            leak_seconds,
+            output_per_second,
+            ..
+        } => accumulator(
+            (*stored_percent, instrument.load(), *leak_seconds),
+            *valve_open,
+            *output_per_second,
+            instrument.next_gain(),
+            scale,
+        ),
     }
+}
+
+/// A tank with its pressure, the valve and what leaves through it.
+fn accumulator(
+    (stored_percent, load, leak_seconds): (f64, f64, f64),
+    valve_open: bool,
+    output_per_second: f64,
+    next_gain: Option<f64>,
+    scale: usize,
+) -> Vec<Line> {
+    let inside = 10 * scale;
+    let filled = ((load * inside as f64).round() as usize).min(inside);
+    let flowing = valve_open && output_per_second > 0.005;
+    let mut middle = Line::new(Tone::Quiet, "│");
+    middle.add(Tone::Accent, "▓".repeat(filled));
+    middle.add(Tone::Quiet, format!("{}├─", "░".repeat(inside - filled)));
+    middle.add(
+        if valve_open {
+            Tone::Bright
+        } else {
+            Tone::Quiet
+        },
+        if valve_open { "○" } else { "⊗" },
+    );
+    middle.add(Tone::Quiet, "─");
+    middle.add(
+        if flowing { Tone::Charge } else { Tone::Quiet },
+        if flowing { "━▶" } else { "  " },
+    );
+    let row0 = match next_gain {
+        Some(gain) => Line::new(Tone::Quiet, format!("+{gain:.0} a stroke")),
+        None => Line::new(Tone::Accent, "tank full"),
+    };
+    let row1 = Line::new(Tone::Quiet, format!("{stored_percent:.0} held"));
+    let row2 = if flowing {
+        Line::new(Tone::Charge, format!("out {output_per_second:.1}/s"))
+    } else if stored_percent > 0.05 {
+        Line::new(
+            Tone::Quiet,
+            format!("shut · leaks {:.1}/s", stored_percent / leak_seconds),
+        )
+    } else {
+        Line::new(Tone::Quiet, if valve_open { "open" } else { "shut" })
+    };
+    let mut rows = vec![
+        Line::new(Tone::Quiet, format!("┌{}┐", "─".repeat(inside))),
+        middle,
+        Line::new(Tone::Quiet, format!("└{}┘", "─".repeat(inside))),
+    ];
+    for (line, readout) in rows.iter_mut().zip([row0, row1, row2]) {
+        let pad = (inside + 9).saturating_sub(line.width());
+        line.add(Tone::Plain, " ".repeat(pad));
+        line.append(readout);
+    }
+    rows
 }
 
 /// How often a drawing in motion needs a new frame, in milliseconds.
@@ -506,6 +574,9 @@ pub fn frame_interval(instrument: &Instrument, scene: &Scene) -> Option<u64> {
             output_per_second, ..
         }
         | Instrument::Clockwork {
+            output_per_second, ..
+        }
+        | Instrument::Accumulator {
             output_per_second, ..
         } => (*output_per_second > 0.005).then_some(100),
     }
@@ -529,7 +600,13 @@ mod tests {
 
     #[test]
     fn every_drawing_has_its_rows_and_stays_narrow() {
-        for kind in [Kind::Pump, Kind::Stove, Kind::Clockwork, Kind::Flywheel] {
+        for kind in [
+            Kind::Pump,
+            Kind::Stove,
+            Kind::Clockwork,
+            Kind::Flywheel,
+            Kind::Accumulator,
+        ] {
             let instrument = Instrument::new(kind, Tuning::default());
             let lines = draw(&instrument, &scene(), 1);
             assert_eq!(lines.len(), ROWS);

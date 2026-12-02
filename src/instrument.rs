@@ -26,6 +26,17 @@ const TURN_PERCENT: f64 = 8.0;
 /// The pump's chamber refills in this many seconds after a stroke: a
 /// person's pace, the same at every cycle length.
 pub const PUMP_REFILL_SECONDS: f64 = 0.4;
+/// Charge the accumulator's tank holds.
+pub const TANK_PERCENT: f64 = 120.0;
+/// Charge one stroke pumps into the tank.
+const CHARGE_PERCENT: f64 = 10.0;
+/// With the valve open the tank discharges with this time constant, as a
+/// share of the cycle: a full tank delivers most of its charge in a few
+/// seconds.
+const DISCHARGE_SHARE_OF_CYCLE: f64 = 10.0 / 90.0;
+/// A tank leaks with this time constant, as a share of the cycle, whether
+/// or not the valve is open: a reserve held for long loses some of itself.
+const LEAK_SHARE_OF_CYCLE: f64 = 3.0;
 /// The governor releases the spring at this share of the working drain rate.
 const GOVERNOR_SHARE: f64 = 0.9;
 /// An open damper burns the fire this much faster.
@@ -53,6 +64,7 @@ pub enum Kind {
     Stove,
     Clockwork,
     Flywheel,
+    Accumulator,
 }
 
 impl Kind {
@@ -62,7 +74,8 @@ impl Kind {
             Self::Pump => Self::Stove,
             Self::Stove => Self::Clockwork,
             Self::Clockwork => Self::Flywheel,
-            Self::Flywheel => Self::Pump,
+            Self::Flywheel => Self::Accumulator,
+            Self::Accumulator => Self::Pump,
         }
     }
 
@@ -72,6 +85,7 @@ impl Kind {
             Self::Stove => "stove",
             Self::Clockwork => "clockwork",
             Self::Flywheel => "flywheel",
+            Self::Accumulator => "accumulator",
         }
     }
 
@@ -81,6 +95,7 @@ impl Kind {
             "stove" => Some(Self::Stove),
             "clockwork" => Some(Self::Clockwork),
             "flywheel" => Some(Self::Flywheel),
+            "accumulator" => Some(Self::Accumulator),
             _ => None,
         }
     }
@@ -135,6 +150,18 @@ pub enum Instrument {
         full_output: f64,
         output_per_second: f64,
     },
+    /// Strokes pump charge into a tank. It reaches the deck only through a
+    /// valve the operator opens, faster the fuller the tank; a closed tank
+    /// keeps its charge as a reserve, leaking slowly.
+    Accumulator {
+        stored_percent: f64,
+        #[serde(default)]
+        valve_open: bool,
+        discharge_seconds: f64,
+        leak_seconds: f64,
+        /// Charge released by the last advance, per second.
+        output_per_second: f64,
+    },
 }
 
 /// Constant and zero output advance up to their next mechanical boundary.
@@ -180,6 +207,13 @@ impl Instrument {
                 turn: 0.0,
                 drag_seconds: tuning.cycle_seconds * FLYWHEEL_DRAG,
                 full_output: 100.0 / tuning.cycle_seconds * FLYWHEEL_GENERATOR,
+                output_per_second: 0.0,
+            },
+            Kind::Accumulator => Self::Accumulator {
+                stored_percent: 0.0,
+                valve_open: false,
+                discharge_seconds: tuning.cycle_seconds * DISCHARGE_SHARE_OF_CYCLE,
+                leak_seconds: tuning.cycle_seconds * LEAK_SHARE_OF_CYCLE,
                 output_per_second: 0.0,
             },
         }
@@ -241,6 +275,25 @@ impl Instrument {
                     }
                 }
             }
+            Self::Accumulator {
+                stored_percent,
+                valve_open: true,
+                discharge_seconds,
+                leak_seconds,
+                ..
+            } if *stored_percent > 0.0 => {
+                let rate = 1.0 / discharge_seconds + 1.0 / leak_seconds;
+                let mut span = (1.0 / rate / 1000.0).max(0.05);
+                let output = stored_percent / discharge_seconds;
+                if output > drain_per_second && drain_per_second > 0.0 {
+                    // Split where the tank switches from net supply to net drain.
+                    let balance = (output / drain_per_second).ln() / rate;
+                    if balance > 1e-9 {
+                        span = span.min(balance);
+                    }
+                }
+                span
+            }
             _ => return remaining,
         };
         if seconds >= remaining.as_secs_f64() {
@@ -297,6 +350,19 @@ impl Instrument {
                         .contains(full_output)
                     && (0.0..=*full_output).contains(output_per_second)
             }
+            Self::Accumulator {
+                stored_percent,
+                discharge_seconds,
+                leak_seconds,
+                output_per_second,
+                ..
+            } => {
+                (0.0..=TANK_PERCENT).contains(stored_percent)
+                    && positive(*discharge_seconds)
+                    && positive(*leak_seconds)
+                    && output_per_second.is_finite()
+                    && *output_per_second >= 0.0
+            }
         }
     }
 
@@ -306,6 +372,7 @@ impl Instrument {
             Self::Stove { .. } => Kind::Stove,
             Self::Clockwork { .. } => Kind::Clockwork,
             Self::Flywheel { .. } => Kind::Flywheel,
+            Self::Accumulator { .. } => Kind::Accumulator,
         }
     }
 
@@ -315,6 +382,7 @@ impl Instrument {
             Self::Stove { .. } => "STOVE",
             Self::Clockwork { .. } => "CLOCKWORK",
             Self::Flywheel { .. } => "FLYWHEEL",
+            Self::Accumulator { .. } => "ACCUMULATOR",
         }
     }
 
@@ -325,6 +393,7 @@ impl Instrument {
             Self::Stove { .. } => "ADD LOG",
             Self::Clockwork { .. } => "WIND",
             Self::Flywheel { .. } => "SPIN",
+            Self::Accumulator { .. } => "CHARGE",
         }
     }
 
@@ -378,6 +447,13 @@ impl Instrument {
                 *speed = (*speed + FLYWHEEL_KICK).min(1.0);
                 Response::Accepted
             }
+            Self::Accumulator { stored_percent, .. } => {
+                if *stored_percent > TANK_PERCENT - 0.01 {
+                    return Response::Full;
+                }
+                *stored_percent = (*stored_percent + CHARGE_PERCENT).min(TANK_PERCENT);
+                Response::Accepted
+            }
         }
     }
 
@@ -414,13 +490,19 @@ impl Instrument {
                 damper_open: true, ..
             } => Some("DAMPER OPEN"),
             Self::Stove { .. } => Some("DAMPER SHUT"),
+            Self::Accumulator {
+                valve_open: true, ..
+            } => Some("VALVE OPEN"),
+            Self::Accumulator { .. } => Some("VALVE SHUT"),
             _ => None,
         }
     }
 
     pub fn operate_secondary(&mut self) {
-        if let Self::Stove { damper_open, .. } = self {
-            *damper_open = !*damper_open;
+        match self {
+            Self::Stove { damper_open, .. } => *damper_open = !*damper_open,
+            Self::Accumulator { valve_open, .. } => *valve_open = !*valve_open,
+            _ => {}
         }
     }
 
@@ -439,7 +521,9 @@ impl Instrument {
                 kindling,
                 ..
             } => fuel_percent + kindling.len() as f64 * LOG_PERCENT,
-            Self::Clockwork { stored_percent, .. } => *stored_percent,
+            Self::Clockwork { stored_percent, .. } | Self::Accumulator { stored_percent, .. } => {
+                *stored_percent
+            }
             Self::Flywheel {
                 speed,
                 drag_seconds,
@@ -476,6 +560,8 @@ impl Instrument {
                 let energy = |s: f64| full_output * drag_seconds * s * s / 2.0;
                 (*speed < 1.0).then(|| energy((speed + FLYWHEEL_KICK).min(1.0)) - energy(*speed))
             }
+            Self::Accumulator { stored_percent, .. } => (*stored_percent <= TANK_PERCENT - 0.01)
+                .then(|| CHARGE_PERCENT.min(TANK_PERCENT - stored_percent)),
         }
     }
 
@@ -494,6 +580,31 @@ impl Instrument {
         if let Self::Pump { chamber, .. } = self {
             *chamber = (*chamber + elapsed.as_secs_f64() / PUMP_REFILL_SECONDS).min(1.0);
             return 0.0;
+        }
+        if let Self::Accumulator {
+            stored_percent,
+            valve_open,
+            discharge_seconds,
+            leak_seconds,
+            output_per_second,
+        } = self
+        {
+            // The tank empties through the valve and the leak together; the
+            // valve's share of what leaves reaches the deck.
+            let seconds = elapsed.as_secs_f64();
+            let through_valve = if *valve_open {
+                1.0 / *discharge_seconds
+            } else {
+                0.0
+            };
+            let rate = through_valve + 1.0 / *leak_seconds;
+            let left = *stored_percent * -(-seconds * rate).exp_m1();
+            *stored_percent = (*stored_percent - left).max(0.0);
+            let supplied = left * through_valve / rate;
+            if seconds > 0.0 {
+                *output_per_second = supplied / seconds;
+            }
+            return supplied;
         }
         if let Self::Clockwork {
             stored_percent,
@@ -594,6 +705,7 @@ impl Instrument {
             } => (fuel_percent + kindling.len() as f64 * LOG_PERCENT) / FIREBOX_PERCENT,
             Self::Clockwork { stored_percent, .. } => stored_percent / SPRING_PERCENT,
             Self::Flywheel { speed, .. } => *speed,
+            Self::Accumulator { stored_percent, .. } => stored_percent / TANK_PERCENT,
         }
     }
 
@@ -608,6 +720,9 @@ impl Instrument {
                 output_per_second, ..
             }
             | Self::Clockwork {
+                output_per_second, ..
+            }
+            | Self::Accumulator {
                 output_per_second, ..
             } => *output_per_second,
         }
@@ -624,6 +739,53 @@ mod tests {
             ..Tuning::default()
         })
         .unwrap()
+    }
+
+    #[test]
+    fn the_accumulator_holds_its_charge_until_the_valve_opens() {
+        let tuning = Tuning::default();
+        let mut tank = Instrument::new(Kind::Accumulator, tuning);
+        let mut spare = deck();
+        for _ in 0..12 {
+            assert_eq!(tank.actuate(&mut spare), Response::Accepted);
+        }
+        assert_eq!(tank.stored_percent(), TANK_PERCENT);
+        assert_eq!(tank.actuate(&mut spare), Response::Full);
+        assert_eq!(tank.next_gain(), None);
+        // Shut, it supplies nothing and loses a little to its leak.
+        assert_eq!(tank.release(Duration::from_secs(30)), 0.0);
+        let held = tank.stored_percent();
+        let leak = tuning.cycle_seconds * LEAK_SHARE_OF_CYCLE;
+        assert!((held - TANK_PERCENT * (-30.0 / leak).exp()).abs() < 1e-9);
+        // Open, it delivers most of what it holds within a few time
+        // constants, and the valve's share of everything that leaves.
+        tank.operate_secondary();
+        assert_eq!(tank.secondary(), Some("VALVE OPEN"));
+        let mut split = tank.clone();
+        let whole = tank.release(Duration::from_secs(30));
+        let halves =
+            split.release(Duration::from_secs(15)) + split.release(Duration::from_secs(15));
+        assert!((whole - halves).abs() < 1e-9);
+        let discharge = tuning.cycle_seconds * DISCHARGE_SHARE_OF_CYCLE;
+        let share = (1.0 / discharge) / (1.0 / discharge + 1.0 / leak);
+        assert!((whole - (held - tank.stored_percent()) * share).abs() < 1e-9);
+        assert!(whole > 0.9 * held, "{whole} of {held}");
+        // Supplying through `advance` matches the closed form.
+        let mut board = deck();
+        let mut advanced = Instrument::new(Kind::Accumulator, tuning);
+        for _ in 0..4 {
+            advanced.actuate(&mut board);
+        }
+        advanced.operate_secondary();
+        let before = board.snapshot().charge_percent;
+        advance(&mut board, &mut advanced, Duration::from_secs(5), 0.0);
+        let mut reference = Instrument::new(Kind::Accumulator, tuning);
+        for _ in 0..4 {
+            reference.actuate(&mut deck());
+        }
+        reference.operate_secondary();
+        let expected = reference.release(Duration::from_secs(5));
+        assert!((board.snapshot().charge_percent - before - expected).abs() < 1e-6);
     }
 
     #[test]

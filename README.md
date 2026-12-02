@@ -10,7 +10,8 @@ reasoning effort.**
 </div>
 
 A coding agent works on a real task while you keep its deck charged:
-stroke a pump, feed a stove, wind a clockwork or spin up a flywheel. While
+stroke a pump, feed a stove, wind a clockwork, spin up a flywheel or
+charge an accumulator. While
 the charge holds, the agent keeps its strongest model and effort. As it
 runs down, the deck lowers the effort and then moves the agent to a
 smaller model. Your interaction changes what the agent actually runs on.
@@ -94,6 +95,14 @@ wide pane draws them at twice the size beside the gauge.
   it up again from rest takes a burst.
 
 ![Flywheel recorded in a terminal. Taps build speed, the generator runs above working drain, and the rotor coasts.](docs/flywheel.gif)
+
+- **Accumulator.** Each stroke pumps ten points into a tank that holds
+  120, and nothing reaches the deck until you open the valve with **D**.
+  Open, the tank discharges fastest while it is full: a full tank delivers
+  most of its charge within half a minute. Shut, it keeps its charge as a
+  reserve, losing a little to a slow leak. It is the instrument for
+  choosing *when* the agent gets more: charge it while things are quiet,
+  then open the valve when the work needs a stronger tier.
 
 ## Govern a real agent
 
@@ -200,12 +209,12 @@ mouse = true
 
 [controls.keys]         # each named action gets exactly these keys
 operate = ["space", "f2"]
-pump = ["1"]            # pump, stove, clockwork and flywheel have no key by default
+pump = ["1"]            # the instruments have no key of their own by default
 stove = ["2"]
 ```
 
 The bindable actions are `operate`, `secondary`, `next-instrument`,
-`pump`, `stove`, `clockwork`, `flywheel`, `gauge-fill`, `compose`,
+`pump`, `stove`, `clockwork`, `flywheel`, `accumulator`, `gauge-fill`, `compose`,
 `conversation`, `details`, `focus`, `scroll-up`, `scroll-down`,
 `scroll-end`, `approve`, `decline`, `refresh`, `interrupt` and `quit`.
 Keys are names such as `space`, `enter`, `f5`, `pageup`, a character, or

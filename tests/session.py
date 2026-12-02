@@ -940,6 +940,29 @@ class SessionTests(unittest.TestCase):
         terminal.finish(0)
         self.assertEqual(self.read_events()[-1]["state"]["strokes"], 1)
 
+    def test_accumulator_holds_charge_until_its_valve_opens(self):
+        terminal = self.open("demo", "--instrument", "accumulator", "--initial", "50",
+                             "--cycle", "3600", "--events", str(self.event_path))
+        terminal.expect("VALVE SHUT")
+        for count in (1, 2, 3):
+            time.sleep(0.15)  # Apart, as a person's taps, not autorepeat.
+            terminal.send(b" ")
+            self.wait_for(lambda: self.read_events()[-1]["state"]["strokes"] == count)
+        terminal.expect("30 held")
+        # Shut, the tank supplies nothing; open, the charge reaches the deck.
+        self.assertLess(self.read_events()[-1]["charge_percent"], 50.01)
+        terminal.send(b"d")
+        terminal.expect("VALVE OPEN")
+        terminal.expect("DISCHARGING")
+        terminal.expect("out ")
+        time.sleep(3)
+        terminal.send(b"q")
+        terminal.finish(0)
+        # At this slow cycle the drain is small and the open tank outpaces it.
+        self.assertGreater(self.read_events()[-1]["charge_percent"], 50.05)
+        operations = self.read_events()[-1]["state"]["operations"]["local"]
+        self.assertEqual(operations, {"charge": 3, "valve": 1})
+
     def test_stove_burns_logs_over_time(self):
         terminal = self.open("demo", "--instrument", "stove", "--initial", "50",
                              "--events", str(self.event_path))
