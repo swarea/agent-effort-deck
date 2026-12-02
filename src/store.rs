@@ -5,6 +5,7 @@
 
 use crate::engine::{Deck, Saved, Tier, Tuning};
 use crate::instrument::Instrument;
+use crate::platform;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -62,9 +63,7 @@ impl NativeEnvironment {
             .or_else(|| inherited.map(PathBuf::from));
         let home = match &custom {
             Some(path) => std::path::absolute(path)?,
-            None => {
-                PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join(default)
-            }
+            None => platform::home()?.join(default),
         };
         Ok(Self {
             home: home.canonicalize().unwrap_or(home),
@@ -107,8 +106,8 @@ impl NativeRouting {
     }
 }
 
-/// Session records name directories and environments, so their directory
-/// is created readable by its owner only.
+/// Session records name directories and environments. On Unix create
+/// their directory with owner-only permissions. Windows inherits its ACL.
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
@@ -121,13 +120,21 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 pub fn dir() -> Result<PathBuf> {
-    let base = match std::env::var_os("XDG_STATE_HOME").filter(|value| !value.is_empty()) {
-        Some(path) => PathBuf::from(path),
-        None => {
-            PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join(".local/state")
+    if let Some(base) = platform::env_path("XDG_STATE_HOME") {
+        return Ok(base.join("aed/sessions"));
+    }
+    #[cfg(windows)]
+    {
+        let legacy = platform::env_path("HOME").map(|home| home.join(".local/state/aed/sessions"));
+        if let Some(legacy) = legacy.filter(|dir| dir.is_dir()) {
+            return Ok(legacy);
         }
-    };
-    Ok(base.join("aed/sessions"))
+        Ok(platform::app_data("LOCALAPPDATA", "Local")
+            .context("set LOCALAPPDATA or XDG_STATE_HOME to save sessions")?
+            .join("aed/sessions"))
+    }
+    #[cfg(unix)]
+    Ok(platform::home()?.join(".local/state/aed/sessions"))
 }
 
 fn file_name(host: &str, session_id: &str) -> Result<String> {
@@ -287,6 +294,8 @@ pub fn find(
 pub struct Lock {
     #[cfg(unix)]
     _file: fs::File,
+    #[cfg(windows)]
+    file: fs::File,
     path: PathBuf,
 }
 
@@ -298,38 +307,26 @@ impl Lock {
     fn acquire_in(dir: &Path, host: &str, native_id: &str) -> Result<Self> {
         create_private_dir(dir)?;
         let path = dir.join(file_name(host, native_id)?).with_extension("lock");
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]
         {
-            use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
-            let mut file = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .mode(0o600)
-                .open(&path)?;
-            // SAFETY: The descriptor is owned by file and remains open with the lock.
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-                let error = std::io::Error::last_os_error();
-                if error.kind() == std::io::ErrorKind::WouldBlock {
-                    bail!("this session is already open in another AED");
-                }
-                return Err(error).context("lock managed session");
-            }
-            file.set_len(0)?;
-            write!(file, "{}", std::process::id())?;
-            Ok(Self { _file: file, path })
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
-        #[cfg(not(unix))]
-        {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-                .context("this session may already be open in another AED")?;
-            write!(file, "{}", std::process::id())?;
-            Ok(Self { path })
+        let mut file = options.open(&path)?;
+        if !platform::try_lock(&file, true).context("lock managed session")? {
+            bail!("this session is already open in another AED");
         }
+        file.set_len(0)?;
+        write!(file, "{}", std::process::id())?;
+        Ok(Self {
+            #[cfg(unix)]
+            _file: file,
+            #[cfg(windows)]
+            file,
+            path,
+        })
     }
 }
 
@@ -342,10 +339,10 @@ impl Lock {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 impl Drop for Lock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        platform::unlock(&self.file);
     }
 }
 
@@ -357,15 +354,8 @@ pub fn holder(host: &str, native_id: &str) -> Option<u32> {
         .join(file_name(host, native_id).ok()?)
         .with_extension("lock");
     let mut file = fs::File::open(path).ok()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        // SAFETY: A shared lock succeeds only when no writer holds this file.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0
-            || std::io::Error::last_os_error().kind() != std::io::ErrorKind::WouldBlock
-        {
-            return None;
-        }
+    if platform::try_lock(&file, false).ok()? {
+        return None;
     }
     let mut pid = String::new();
     file.read_to_string(&mut pid).ok()?;
@@ -375,24 +365,7 @@ pub fn holder(host: &str, native_id: &str) -> Option<u32> {
 /// A random version-4 UUID for a new native session.
 pub fn new_session_id() -> Result<String> {
     let mut bytes = [0u8; 16];
-    #[cfg(unix)]
-    {
-        use std::io::Read;
-        fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    }
-    #[cfg(not(unix))]
-    {
-        use std::hash::{BuildHasher, Hasher};
-        for chunk in bytes.chunks_mut(8) {
-            let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-            hasher.write_u128(
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |time| time.as_nanos()),
-            );
-            chunk.copy_from_slice(&hasher.finish().to_le_bytes());
-        }
-    }
+    platform::random(&mut bytes)?;
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -420,7 +393,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn a_session_opens_once_and_a_dead_holder_is_replaced() {
         let dir = std::env::temp_dir().join(format!("aed-lock-{}", new_session_id().unwrap()));
         let held = Lock::acquire_in(&dir, "claude", "one").unwrap();

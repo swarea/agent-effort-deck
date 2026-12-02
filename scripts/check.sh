@@ -8,4 +8,7 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --locked
-AED_TEST_BIN=target/debug/aed python3 tests/session.py
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*) AED_TEST_BIN=target/debug/aed.exe python tests/windows.py ;;
+  *) AED_TEST_BIN=target/debug/aed python3 tests/session.py ;;
+esac

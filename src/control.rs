@@ -10,8 +10,6 @@
 //! owner renders for it. Remote input reaches the instrument and nothing
 //! else: prompts, approvals, interruption and quitting stay with the owner.
 
-#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
-
 use crate::{
     config::{Appearance, GaugeFill, GaugeStyle, MechanismStyle, Motion},
     input::{Action, Keymap},
@@ -30,12 +28,18 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
-#[cfg(unix)]
 use std::{
     fs,
-    io::{self, BufRead, Read, Write},
-    os::unix::net::{UnixListener, UnixStream},
+    io::{self, Read, Write},
 };
+
+#[cfg(unix)]
+#[path = "control/unix.rs"]
+mod transport;
+#[cfg(windows)]
+#[path = "control/windows.rs"]
+mod transport;
+use transport::{Listener, Stream};
 
 /// A controller sends small messages; the owner sends whole frames.
 const CONTROLLER_LIMIT: usize = 64 * 1024;
@@ -59,7 +63,7 @@ const COOLING: &str = "Wait a moment before trying another code.";
 const EXPIRED: &str = "The pairing code expired.";
 const CLOSED: &str = "The session closed in AED.";
 
-pub fn socket_path(host: &str, native_id: &str) -> Result<PathBuf> {
+fn endpoint(host: &str, native_id: &str) -> Result<PathBuf> {
     ensure!(
         matches!(host, "claude" | "codex" | "pi")
             && !native_id.is_empty()
@@ -68,56 +72,8 @@ pub fn socket_path(host: &str, native_id: &str) -> Result<PathBuf> {
                 .all(|ch| ch.is_ascii_alphanumeric() || ch == '-'),
         "invalid session {host}:{native_id}"
     );
-    Ok(socket_dir()?.join(format!("{host}-{native_id}.control")))
+    Ok(transport::directory()?.join(format!("{host}-{native_id}{}", transport::SUFFIX)))
 }
-
-/// Sockets live in the user's runtime directory, which is private, short
-/// and cleared at logout, or beside the session records without one.
-/// When neither leaves room for a socket path, a private directory under
-/// the system's temporary directory takes them.
-fn socket_dir() -> Result<PathBuf> {
-    // "claude-", the longest host prefix, a 36-character ID, ".control" and a separator.
-    let fits = |dir: &std::path::Path| dir.as_os_str().len() + 52 <= SOCKET_PATH_LIMIT;
-    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .filter(|dir| dir.is_absolute() && dir.is_dir())
-        .map(|dir| dir.join("aed"))
-        .filter(|dir| fits(dir))
-    {
-        return Ok(runtime);
-    }
-    // Beside the session records, in a directory of its own that AED
-    // creates private; the records' directory may predate that.
-    let state = store::dir()?.with_file_name("control");
-    if fits(&state) {
-        return Ok(state);
-    }
-    #[cfg(unix)]
-    // SAFETY: getuid has no preconditions.
-    let user = unsafe { libc::getuid() };
-    #[cfg(not(unix))]
-    let user = 0;
-    Ok(std::env::temp_dir().join(format!("aed-{user}")))
-}
-
-/// A socket directory must belong to this user and admit no one else, so
-/// another user cannot place or read a socket there.
-#[cfg(unix)]
-fn ensure_private(dir: &std::path::Path) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let metadata = fs::symlink_metadata(dir).with_context(|| format!("read {}", dir.display()))?;
-    // SAFETY: getuid has no preconditions.
-    let user = unsafe { libc::getuid() };
-    ensure!(
-        metadata.is_dir() && metadata.uid() == user && metadata.mode() & 0o077 == 0,
-        "{} is not a private directory of this user; AED will not use it for sockets",
-        dir.display()
-    );
-    Ok(())
-}
-
-/// The longest socket path every supported platform accepts.
-const SOCKET_PATH_LIMIT: usize = 100;
 
 /// How the controller's own pane wants the instrument drawn. These change
 /// presentation only.
@@ -149,18 +105,16 @@ impl Preferences {
     }
 }
 
-#[cfg(unix)]
 /// Newline-delimited JSON over a non-blocking stream.
 struct Wire {
-    stream: UnixStream,
+    stream: Stream,
     inbox: Vec<u8>,
     outbox: Vec<u8>,
     limit: usize,
 }
 
-#[cfg(unix)]
 impl Wire {
-    fn new(stream: UnixStream, limit: usize) -> io::Result<Self> {
+    fn new(stream: Stream, limit: usize) -> io::Result<Self> {
         stream.set_nonblocking(true)?;
         Ok(Self {
             stream,
@@ -217,10 +171,9 @@ impl Wire {
     }
 }
 
-#[cfg(unix)]
 fn pairing_code() -> Result<String> {
     let mut bytes = [0u8; 4];
-    fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    crate::platform::random(&mut bytes)?;
     Ok(format!("{:06}", u32::from_le_bytes(bytes) % 1_000_000))
 }
 
@@ -232,7 +185,6 @@ enum Stage {
     Paired,
 }
 
-#[cfg(unix)]
 struct Peer {
     wire: Wire,
     stage: Stage,
@@ -250,7 +202,6 @@ struct Peer {
     layout: u64,
 }
 
-#[cfg(unix)]
 impl Peer {
     /// Places a controller timestamp on the owner's clock. Gaps between
     /// inputs keep their controller timing even when they arrive together.
@@ -258,6 +209,7 @@ impl Peer {
         let at = match (sent_ms, self.clock) {
             (Some(sent), Some((origin, at)))
                 if sent >= origin
+                    && sent - origin <= (now - at).as_millis() as u64
                     && at + Duration::from_millis(sent - origin) <= now
                     && now.duration_since(at + Duration::from_millis(sent - origin))
                         < Duration::from_secs(1) =>
@@ -282,11 +234,9 @@ pub enum Status<'a> {
     Paired,
 }
 
-#[cfg(unix)]
 /// The owning pane's end of the control socket.
 pub struct Server {
-    listener: UnixListener,
-    path: PathBuf,
+    listener: Listener,
     /// What a connection learns before pairing: host, native session, its
     /// directory and native environment, and whether it is recorded yet.
     description: Value,
@@ -296,44 +246,16 @@ pub struct Server {
     failures: u32,
 }
 
-#[cfg(unix)]
 impl Server {
     /// The caller holds the session lock, so a socket already at the path
     /// was left by an owner that has closed.
     pub fn bind(host: &str, native_id: &str, mut description: Value) -> Result<Self> {
-        let path = socket_path(host, native_id)?;
-        ensure!(
-            path.as_os_str().len() <= SOCKET_PATH_LIMIT,
-            "{} is too long for a Unix socket; set XDG_RUNTIME_DIR to a shorter directory",
-            path.display()
-        );
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            let dir = path.parent().context("socket directory")?;
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(dir)
-                .with_context(|| format!("create {}", dir.display()))?;
-            ensure_private(dir)?;
-        }
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).context("remove a stale control socket"),
-        }
-        let listener =
-            UnixListener::bind(&path).with_context(|| format!("listen at {}", path.display()))?;
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-        }
-        listener.set_nonblocking(true)?;
+        let path = endpoint(host, native_id)?;
+        let listener = Listener::bind(&path)?;
         description["host"] = json!(host);
         description["native_id"] = json!(native_id);
         Ok(Self {
             listener,
-            path,
             description,
             peer: None,
             refuse_until: None,
@@ -368,7 +290,7 @@ impl Server {
         self.peer.as_mut()?.preferences.take()
     }
 
-    fn admit(&mut self, stream: UnixStream, now: Instant, events: &mut Vec<(Remote, Instant)>) {
+    fn admit(&mut self, stream: Stream, now: Instant, events: &mut Vec<(Remote, Instant)>) {
         let Ok(mut wire) = Wire::new(stream, CONTROLLER_LIMIT) else {
             return;
         };
@@ -422,7 +344,7 @@ impl Server {
         // not turn away the pane that replaces it.
         self.read_peer(now, &mut events);
         for _ in 0..ACCEPTS_PER_POLL {
-            let Ok((stream, _)) = self.listener.accept() else {
+            let Ok(stream) = self.listener.accept() else {
                 break;
             };
             self.admit(stream, now, &mut events);
@@ -549,14 +471,12 @@ impl Server {
     }
 }
 
-#[cfg(unix)]
 impl Drop for Server {
     fn drop(&mut self) {
         if let Some(peer) = &mut self.peer {
             peer.wire.send(&json!({ "closed": CLOSED }));
             let _ = peer.wire.flush();
         }
-        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -639,14 +559,12 @@ fn encode(
 }
 
 /// An open AED session as its control socket describes it.
-#[cfg(unix)]
 struct Instance {
     host: String,
     native_id: String,
     hello: Value,
 }
 
-#[cfg(unix)]
 impl Instance {
     fn label(&self) -> String {
         let cwd = self.hello["cwd"].as_str().unwrap_or("?");
@@ -671,42 +589,50 @@ impl Instance {
 }
 
 /// Reads the description an open session's socket sends on connection.
-#[cfg(unix)]
-fn probe(path: &std::path::Path) -> Option<Value> {
-    let stream = UnixStream::connect(path).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
-    let mut line = String::new();
-    io::BufReader::new(stream.take(CONTROLLER_LIMIT as u64))
-        .read_line(&mut line)
-        .ok()?;
-    let message: Value = serde_json::from_str(&line).ok()?;
-    message.get("hello").cloned()
+fn probe(path: &std::path::Path, owner: u32) -> Option<Value> {
+    let mut wire = Wire::new(transport::connect(path, owner).ok()?, CONTROLLER_LIMIT).ok()?;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline {
+        let open = wire.fill().ok()?;
+        if let Some(message) = wire.next() {
+            return message.get("hello").cloned();
+        }
+        if !open {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    None
 }
 
 /// Every AED instance open now, as its control socket describes it.
-#[cfg(unix)]
 fn open_instances() -> Result<Vec<Instance>> {
-    let dir = socket_dir()?;
+    let dir = transport::directory()?;
     let entries: Vec<fs::DirEntry> = match fs::read_dir(&dir) {
         Ok(entries) => entries.flatten().collect(),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error).context("read AED sessions"),
     };
     // Only this user's own directory is trusted to describe sessions.
-    ensure_private(&dir)?;
+    #[cfg(unix)]
+    transport::validate_directory(&dir)?;
     let mut open = Vec::new();
     for entry in entries {
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some((host, id)) = name
-            .strip_suffix(".control")
+            .strip_suffix(transport::SUFFIX)
             .and_then(|stem| stem.split_once('-'))
         else {
             continue;
         };
-        if socket_path(host, id).is_err() || store::holder(host, id).is_none() {
+        let Some(owner) = store::holder(host, id) else {
             continue;
-        }
-        if let Some(hello) = probe(&entry.path()) {
+        };
+        if endpoint(host, id).is_ok()
+            && let Some(hello) = probe(&entry.path(), owner)
+            && hello["host"] == host
+            && hello["native_id"] == id
+        {
             open.push(Instance {
                 host: host.into(),
                 native_id: id.into(),
@@ -719,7 +645,6 @@ fn open_instances() -> Result<Vec<Instance>> {
 
 /// Open instances whose native session has not started a turn, and so has
 /// no record yet, as `HOST:ID (directory)` lines.
-#[cfg(unix)]
 pub fn unstarted() -> Vec<String> {
     open_instances()
         .unwrap_or_default()
@@ -729,18 +654,12 @@ pub fn unstarted() -> Vec<String> {
         .collect()
 }
 
-#[cfg(not(unix))]
-pub fn unstarted() -> Vec<String> {
-    Vec::new()
-}
-
 /// Finds the session to operate. A session is open from launch, before its
 /// native conversation has anything to resume, so the open sessions are
 /// found through their sockets rather than their records.
-#[cfg(unix)]
 fn discover(selector: Option<&str>) -> Result<(String, String)> {
     if let Some((host, id)) = selector.and_then(|selector| selector.split_once(':')) {
-        socket_path(host, id)?;
+        endpoint(host, id)?;
         ensure!(
             store::holder(host, id).is_some(),
             "{host}:{id} is not open in AED; open it with `aed run {host} --resume {id}`"
@@ -785,7 +704,6 @@ enum Link {
     Paired,
 }
 
-#[cfg(unix)]
 /// `aed control`: operate a session's instrument from this terminal.
 pub fn run(
     selector: Option<&str>,
@@ -796,7 +714,7 @@ pub fn run(
 ) -> Result<i32> {
     let keys = Keymap::new(bindings)?;
     let (host, native_id) = discover(selector)?;
-    let path = socket_path(&host, &native_id)?;
+    let path = endpoint(&host, &native_id)?;
     let mut preferences = Preferences::of(appearance, bindings);
     // The appearance as launched, then each look, for the next-look key.
     let looks: Vec<(String, Appearance)> =
@@ -828,14 +746,17 @@ pub fn run(
             }
             let now = Instant::now();
             if wire.is_none() && now >= retry_at {
-                match UnixStream::connect(&path).and_then(|stream| Wire::new(stream, OWNER_LIMIT)) {
-                    Ok(connected) => {
+                let connected = store::holder(&host, &native_id)
+                    .and_then(|owner| transport::connect(&path, owner).ok())
+                    .and_then(|stream| Wire::new(stream, OWNER_LIMIT).ok());
+                match connected {
+                    Some(connected) => {
                         wire = Some(connected);
                         link = Link::Hello;
                         entered.clear();
                         sent_size = None;
                     }
-                    Err(_) => retry_at = now + Duration::from_millis(500),
+                    None => retry_at = now + Duration::from_millis(500),
                 }
             }
             let size = screen.terminal_size()?;
@@ -1031,57 +952,11 @@ pub fn run(
     result
 }
 
-/// Another pane can operate the instrument through a Unix socket only.
-#[cfg(not(unix))]
-pub struct Server(std::convert::Infallible);
-
-#[cfg(not(unix))]
-impl Server {
-    pub fn bind(_host: &str, _native_id: &str, _description: Value) -> Result<Self> {
-        bail!("operating from another pane needs a Unix platform")
-    }
-
-    pub fn set_recorded(&mut self, _recorded: bool) {
-        match self.0 {}
-    }
-
-    pub fn status(&self) -> Status<'_> {
-        match self.0 {}
-    }
-
-    pub fn viewport(&self) -> Option<((u16, u16), bool)> {
-        match self.0 {}
-    }
-
-    pub fn take_preferences(&mut self) -> Option<Preferences> {
-        match self.0 {}
-    }
-
-    pub fn poll(&mut self, _now: Instant) -> Vec<(Remote, Instant)> {
-        match self.0 {}
-    }
-
-    pub fn send_frame(&mut self, _lines: Vec<Line>, _layout: u64) {
-        match self.0 {}
-    }
-}
-
-#[cfg(not(unix))]
-pub fn run(
-    _selector: Option<&str>,
-    _appearance: &Appearance,
-    _looks: &[(String, Appearance)],
-    _mouse: bool,
-    _bindings: &BTreeMap<Action, Vec<String>>,
-) -> Result<i32> {
-    bail!("operating from another pane needs a Unix platform")
-}
-
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    fn peer(stream: UnixStream) -> Peer {
+    fn peer(stream: Stream) -> Peer {
         Peer {
             wire: Wire::new(stream, CONTROLLER_LIMIT).unwrap(),
             stage: Stage::Paired,
@@ -1098,7 +973,7 @@ mod tests {
 
     #[test]
     fn controller_input_keeps_its_spacing_and_never_runs_ahead() {
-        let (left, _right) = UnixStream::pair().unwrap();
+        let (left, _right) = Stream::pair().unwrap();
         let mut peer = peer(left);
         let now = Instant::now() + Duration::from_secs(5);
         let first = peer.stamp(Some(1_000), now - Duration::from_millis(400));
@@ -1151,14 +1026,11 @@ mod tests {
 
     fn server(name: &str) -> (Server, PathBuf) {
         let dir = std::env::temp_dir().join(format!("aed-control-{}-{name}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
         let path = dir.join("test.control");
         let _ = fs::remove_file(&path);
-        let listener = UnixListener::bind(&path).unwrap();
-        listener.set_nonblocking(true).unwrap();
+        let listener = Listener::bind(&path).unwrap();
         let server = Server {
             listener,
-            path: path.clone(),
             description: json!({}),
             peer: None,
             refuse_until: None,
@@ -1174,7 +1046,7 @@ mod tests {
         let mut waits = Vec::new();
         for attempt in 0..3u64 {
             let now = start + Duration::from_secs(200 * attempt);
-            let (owner_end, mut prober) = UnixStream::pair().unwrap();
+            let (owner_end, mut prober) = Stream::pair().unwrap();
             let mut peer = peer(owner_end);
             peer.stage = Stage::Hello;
             server.peer = Some(peer);
@@ -1201,7 +1073,7 @@ mod tests {
     #[test]
     fn input_sent_just_before_leaving_still_counts() {
         let (mut server, dir) = server("leave");
-        let (owner_end, mut controller) = UnixStream::pair().unwrap();
+        let (owner_end, mut controller) = Stream::pair().unwrap();
         server.peer = Some(peer(owner_end));
         writeln!(controller, "{}", json!({"action": "operate", "t": 1})).unwrap();
         writeln!(controller, "{}", json!({"detach": true})).unwrap();
@@ -1222,20 +1094,17 @@ mod tests {
     #[test]
     fn a_click_aimed_at_another_layout_size_is_dropped() {
         let dir = std::env::temp_dir().join(format!("aed-control-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
         let path = dir.join("test.control");
         let _ = fs::remove_file(&path);
-        let listener = UnixListener::bind(&path).unwrap();
-        listener.set_nonblocking(true).unwrap();
+        let listener = Listener::bind(&path).unwrap();
         let mut server = Server {
             listener,
-            path: path.clone(),
             description: json!({}),
             peer: None,
             refuse_until: None,
             failures: 0,
         };
-        let (owner_end, mut controller) = UnixStream::pair().unwrap();
+        let (owner_end, mut controller) = Stream::pair().unwrap();
         server.peer = Some(peer(owner_end));
         let click = |size: [u16; 2], layout: u64| {
             json!({"mouse": "down", "column": 3, "row": 4, "t": 1, "size": size, "layout": layout})

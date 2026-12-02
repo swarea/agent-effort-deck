@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
-"""Exercise the Linux terminal and App Server contracts without credentials."""
+"""Exercise AED in a POSIX terminal against credential-free host fixtures."""
 
 import errno
-import fcntl
 import json
 import os
 from pathlib import Path
-import pty
 import re
 import select
 import signal
@@ -14,9 +12,13 @@ import struct
 import subprocess
 import sys
 import tempfile
-import termios
 import time
 import unittest
+
+if os.name != "nt":
+    import fcntl
+    import pty
+    import termios
 
 
 BIN = Path(os.getenv("AED_TEST_BIN", "target/debug/aed")).resolve()
@@ -145,6 +147,14 @@ def fixture():
             marker.write_text(str(os.getpid()))
             while True:
                 time.sleep(60)
+        if os.name == "nt":
+            child = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(60)"],
+                stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr)
+            marker.write_text(str(child.pid))
+            if mode == "owner-crash":
+                sys.stdin.read()
+            os._exit(0)
         # The leader exits while a same-group descendant owns both pipes.
         # The descendant ignores TERM so the fixture exercises final group cleanup.
         pid = os.fork()
@@ -152,7 +162,9 @@ def fixture():
             if mode == "detached":
                 os.setsid()
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
-            marker.write_text(str(os.getpid()))
+            partial = marker.with_suffix(".partial")
+            partial.write_text(str(os.getpid()))
+            partial.replace(marker)
             while True:
                 time.sleep(60)
         deadline = time.monotonic() + 3
@@ -605,6 +617,19 @@ def pi_fixture():
 # Seconds the pump's chamber takes to refill, with a margin: a stroke
 # after this delivers in full.
 PUMP_REFILL = 0.5
+
+
+def process_exited(pid):
+    if sys.platform.startswith("linux"):
+        try:
+            # PID 1 may have yet to reap an orphaned zombie.
+            state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        except FileNotFoundError:
+            return True
+    else:
+        state = subprocess.run(["ps", "-p", str(pid), "-o", "stat="],
+                               text=True, capture_output=True).stdout.strip()
+    return not state or state.startswith("Z")
 
 
 class Terminal:
@@ -1438,9 +1463,7 @@ class SessionTests(unittest.TestCase):
         final = self.read_events()[-1]
         self.assertEqual((final["event"], final["exit_code"]), ("session_end", 1))
         pid = int(marker.read_text())
-        stat = Path(f"/proc/{pid}/stat")
-        # PID 1 may have yet to reap an orphaned zombie.
-        self.wait_for(lambda: not stat.exists() or stat.read_text().rsplit(")", 1)[1].split()[0] == "Z")
+        self.wait_for(lambda: process_exited(pid))
 
     def test_detached_descriptor_holder_does_not_strand_aed(self):
         marker = Path(self.tmp, "detached")
@@ -1657,11 +1680,14 @@ class SessionTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    if Path(sys.argv[0]).name == "codex":
+    host = Path(sys.argv[0]).name
+    if os.name == "nt" and len(sys.argv) > 1:
+        host = sys.argv.pop(1)
+    if host == "codex":
         fixture()
-    elif Path(sys.argv[0]).name == "claude":
+    elif host == "claude":
         claude_fixture()
-    elif Path(sys.argv[0]).name == "pi":
+    elif host == "pi":
         pi_fixture()
     else:
         unittest.main()

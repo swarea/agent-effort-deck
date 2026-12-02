@@ -12,10 +12,12 @@ scripts/check.sh
 RUSTUP_TOOLCHAIN=1.88.0 scripts/check.sh   # the minimum supported Rust
 ```
 
-It runs formatting, Clippy, the unit tests and `tests/session.py`, which
-drives AED in a pseudo-terminal against fixtures that play the Claude Code,
-Codex and Pi protocols. No account or model is needed. CI runs the same
-script with Rust 1.88.
+The script runs formatting, Clippy, unit tests and terminal fixtures with
+no account or model. Linux and macOS use `tests/session.py` for Claude Code,
+Codex and Pi. Windows uses `tests/windows.py` for the demo, Codex fixture,
+controller and process lifecycle. Install `pywinpty==3.1.2` for the Windows
+fixtures. Run the script in Git Bash, or run it from PowerShell using
+`bash scripts/check.sh`. CI uses Rust 1.88 on all three platforms.
 
 A live check needs a signed-in host CLI and uses its quota. Run it in a
 scratch directory, and record what it showed in
@@ -94,8 +96,9 @@ it only when the session view changes.
 
 ## Packaging
 
-`scripts/package.sh --snapshot` defaults to the Rust host target (usually
-GNU on Linux). Pass `--target x86_64-unknown-linux-musl` to verify and
-package the static Linux build. Both build from a
-clean committed tree. It verifies the archive outside the checkout. Do
-not upload the result; there is no release yet.
+`scripts/package.sh --snapshot` defaults to the Rust host target. On
+Windows, use `python scripts/package.py --snapshot` for a ZIP. Pass
+`--target x86_64-unknown-linux-musl` for the static Linux build. The packager
+needs Python 3.11 or later and builds from a clean committed tree. It checks
+the archive and runs the executable outside the checkout when the target
+can run locally. Keep snapshots local while the repository is unreleased.

@@ -436,20 +436,19 @@ connection.
 An open session and a resumable one are different things. AED knows the
 native session or thread it runs from launch: Claude Code's session ID is
 chosen by AED, and Codex starts its thread before the first prompt. From
-then on AED holds that session's lock and listens on a socket readable
-and writable only by its user. The socket is in `$XDG_RUNTIME_DIR/aed`,
-which is private and short enough for Unix socket paths. Without one it
-is in `$XDG_STATE_HOME/aed/control`, a private directory beside the
-session records, and when that path is too long for a socket, in a
-directory named for the user under the system's temporary directory. Owner and
-controller both refuse a socket directory that another user owns or can
-enter. `aed sessions` lists open instances that have not started a turn
-alongside the recorded sessions. The session record, which
-`aed sessions`, `watch` and `--resume` use, is written only once a turn
-has started and the host has something to resume. An instance that
-closes without a turn removes its lock and socket and leaves no record.
+then on AED holds that session's lock and listens on a local endpoint.
+On Unix it uses a socket in `$XDG_RUNTIME_DIR/aed`, beside the session
+records, or in a private temporary directory if socket paths are too long.
+Owner and controller reject socket directories another user owns or can
+enter. On Windows it uses a named pipe restricted to the owning user
+and local connections. The controller finds it through the locked session
+file and verifies the pipe's server process ID.
 
-A connection to the socket first receives a short description: host,
+`aed sessions` lists open instances alongside the recorded sessions. AED
+writes a resumable record once the host has something to resume. Closing
+without a turn removes the endpoint and lock and leaves no record.
+
+A connection first receives a short description with the host,
 session, working directory, native environment, whether the session is
 recorded yet and whether a controller is already attached. Without a
 selector, `aed control` reads the description of every open session and

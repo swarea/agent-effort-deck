@@ -15,6 +15,7 @@ dependencies = [
  "toml",
  "unicode-segmentation",
  "unicode-width",
+ "windows-sys",
 ]
 
 [[package]]

@@ -142,7 +142,7 @@ pub enum Launch {
 }
 
 fn command(launch: &Launch, environment: &NativeEnvironment) -> Command {
-    let mut command = Command::new("claude");
+    let mut command = crate::process::command("claude");
     environment.apply(&mut command, "CLAUDE_CONFIG_DIR");
     let mcp = json!({"mcpServers":{"aed":{"type":"sdk","name":"aed"}}});
     command.args([

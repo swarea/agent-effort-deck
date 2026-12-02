@@ -4,7 +4,7 @@ use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
-    process::{Child, Command, Stdio},
+    process::{Child, Command},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -13,6 +13,12 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+#[cfg(unix)]
+use std::process::Stdio;
+
+#[cfg(windows)]
+mod windows;
 
 const MESSAGE_LIMIT: u64 = 8 * 1024 * 1024;
 
@@ -51,10 +57,29 @@ const INHERITED_IDENTITY: [&str; 21] = [
     "PI_REASONING_LEVEL",
 ];
 
+/// Locate the hosts installed as npm command wrappers on Windows as well
+/// as native executables. Command applies Windows' batch-file quoting.
+pub fn command(program: &str) -> Command {
+    #[cfg(windows)]
+    if let Some(path) = std::env::var_os("PATH") {
+        for directory in std::env::split_paths(&path).filter(|dir| dir.is_absolute()) {
+            for extension in ["exe", "cmd", "bat"] {
+                let candidate = directory.join(format!("{program}.{extension}"));
+                if candidate.is_file() {
+                    return Command::new(candidate);
+                }
+            }
+        }
+    }
+    Command::new(program)
+}
+
 /// A child process that speaks newline-delimited JSON on stdio.
 pub struct Pipe {
     name: &'static str,
     child: Child,
+    #[cfg(windows)]
+    job: Option<windows::Job>,
     input: Option<SyncSender<Value>>,
     output: Option<Receiver<Result<Value>>>,
     exited_since: Option<Instant>,
@@ -73,33 +98,40 @@ impl Pipe {
         for key in INHERITED_IDENTITY {
             command.env_remove(key);
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
         let program = command.get_program().to_string_lossy().into_owned();
-        let mut child = match command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(child) => child,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(anyhow!(
+        let start_error = |error: io::Error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                anyhow!(
                     "{name} (`{program}`) is not on PATH; install it and sign in, then try again"
-                ));
+                )
+            } else {
+                anyhow::Error::from(error).context(format!("start {name} (`{program}`)"))
             }
-            Err(error) => return Err(error).with_context(|| format!("start {name} (`{program}`)")),
         };
-        let stdin = child.stdin.take().expect("piped stdin");
-        let stdout = child.stdout.take().expect("piped stdout");
+        #[cfg(unix)]
+        let (child, stdin, stdout) = {
+            use std::os::unix::process::CommandExt;
+            let mut child = command
+                .process_group(0)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(start_error)?;
+            let stdin = child.stdin.take().expect("piped stdin");
+            let stdout = child.stdout.take().expect("piped stdout");
+            (child, stdin, stdout)
+        };
+        #[cfg(windows)]
+        let (child, job, stdin, stdout) = windows::spawn(&mut command).map_err(start_error)?;
+        drop(command);
         let (input, writes) = mpsc::sync_channel::<Value>(64);
         let (reads, output) = mpsc::sync_channel(128);
         let mut pipe = Self {
             name,
             child,
+            #[cfg(windows)]
+            job: Some(job),
             input: Some(input),
             output: Some(output),
             shutdown,
@@ -112,6 +144,11 @@ impl Pipe {
         let (stdin, stdout) = (
             unix::Io::new(stdin, pipe.cancel_io.clone())?,
             unix::Io::new(stdout, pipe.cancel_io.clone())?,
+        );
+        #[cfg(windows)]
+        let (stdin, stdout) = (
+            windows::Io::new(stdin, pipe.cancel_io.clone()),
+            windows::Io::new(stdout, pipe.cancel_io.clone()),
         );
         let mut stdin = stdin;
         let mut stdout = BufReader::new(stdout);
@@ -281,10 +318,8 @@ impl Drop for Pipe {
                 let _ = self.child.kill();
             }
         }
-        #[cfg(not(unix))]
-        if !exited {
-            let _ = self.child.kill();
-        }
+        #[cfg(windows)]
+        drop(self.job.take());
         if exited || self.drain_until_exit(Duration::from_millis(250)) {
             let _ = self.child.wait();
         }
@@ -294,6 +329,8 @@ impl Drop for Pipe {
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
+        #[cfg(windows)]
+        windows::finish_workers(&mut self.workers);
     }
 }
 

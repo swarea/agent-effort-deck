@@ -38,9 +38,10 @@ cargo install --locked --path .
 aed
 ```
 
-The demo needs no account or agent. **Space** operates the instrument
-and **Q** quits. `aed demo --instrument stove`, `--instrument clockwork`
-and `--instrument flywheel` open the other mechanisms.
+The demo needs no account or agent. **Space** operates the instrument,
+**F5** switches mechanisms, and **Q** quits. Start directly on one with
+`aed demo --instrument stove|clockwork|flywheel|accumulator`, choosing
+one name.
 `aed demo --initial 10 --cycle 15 --grace 5` reaches the critical state
 quickly. `aed --help` lists every option. To remove AED, run
 `cargo uninstall agent-effort-deck`.
@@ -183,7 +184,10 @@ native sandbox, approval, and reviewer settings.
 `aed run claude`, `aed run codex` and `aed run pi` start on the effective
 native model.
 For a reusable multi-tier deck, add a preset to
-`$XDG_CONFIG_HOME/aed/config.toml` (default `~/.config/aed/config.toml`).
+`$XDG_CONFIG_HOME/aed/config.toml`. The default is
+`~/.config/aed/config.toml` on Unix and `%APPDATA%\aed\config.toml` on
+Windows. AED also reads an existing Windows configuration under
+`%HOME%\.config\aed`.
 Use the advertised IDs or aliases from `aed models HOST`, in the order
 you want the deck to use them.
 
@@ -295,7 +299,9 @@ inside the working directory. Your `APPEND_SYSTEM.md` still applies.
 
 `--events PATH` writes a local log of deck and host transitions with
 per-call token counts, without prompts or replies. Session records live in
-`$XDG_STATE_HOME/aed/sessions` (by default `~/.local/state/aed/sessions`).
+`$XDG_STATE_HOME/aed/sessions`. By default AED uses
+`~/.local/state/aed/sessions` on Unix and
+`%LOCALAPPDATA%\aed\sessions` on Windows.
 
 ## Develop and package
 
@@ -305,8 +311,9 @@ scripts/package.sh --snapshot          # build for the Rust host target
 scripts/package.sh --snapshot --target x86_64-unknown-linux-musl # static Linux
 ```
 
-`scripts/package.sh` builds from a clean committed tree, includes the
-licence texts of every crate used, writes a SHA-256 file, and runs the
-unpacked binary outside the checkout. It publishes nothing.
+On native Windows, run `python scripts/package.py --snapshot` for a ZIP.
+The packager builds from a clean committed tree, includes crate licences,
+writes a SHA-256 file, and runs the unpacked binary outside the checkout
+when its target can run locally.
 
 [MIT license](LICENSE) · [Changelog](CHANGELOG.md)

@@ -236,11 +236,21 @@ pub struct Preset {
 }
 
 fn path() -> Option<PathBuf> {
-    let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
-    let home = std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config"));
-    xdg.filter(|path| path.is_absolute())
-        .or(home)
-        .map(|base| base.join("aed/config.toml"))
+    use crate::platform::env_path;
+    if let Some(base) = env_path("XDG_CONFIG_HOME").filter(|path| path.is_absolute()) {
+        return Some(base.join("aed/config.toml"));
+    }
+    #[cfg(windows)]
+    {
+        let legacy = env_path("HOME").map(|home| home.join(".config/aed/config.toml"));
+        legacy.filter(|path| path.is_file()).or_else(|| {
+            crate::platform::app_data("APPDATA", "Roaming").map(|base| base.join("aed/config.toml"))
+        })
+    }
+    #[cfg(unix)]
+    crate::platform::home()
+        .ok()
+        .map(|home| home.join(".config/aed/config.toml"))
 }
 
 fn valid_name(name: &str) -> bool {
@@ -320,7 +330,8 @@ pub fn save_preset(name: &str, preset: &Preset) -> Result<()> {
         valid_name(name),
         "preset names use letters, numbers, '-' and '_'"
     );
-    let path = path().context("set XDG_CONFIG_HOME or HOME to save a preset")?;
+    let path = path()
+        .context("set XDG_CONFIG_HOME to save a preset without a user configuration directory")?;
     fs::create_dir_all(path.parent().expect("config directory"))?;
     let mut open = fs::OpenOptions::new();
     open.read(true).append(true).create(true);
@@ -332,14 +343,10 @@ pub fn save_preset(name: &str, preset: &Preset) -> Result<()> {
     let mut file = open
         .open(&path)
         .with_context(|| format!("open {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd;
-        // SAFETY: The descriptor stays open until the append completes.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(io::Error::last_os_error()).context("lock AED configuration");
-        }
-    }
+    ensure!(
+        crate::platform::try_lock(&file, true).context("lock AED configuration")?,
+        "another AED is updating the configuration"
+    );
     let mut text = String::new();
     file.read_to_string(&mut text)?;
     let current: Config =

@@ -12,7 +12,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    process::Command,
     sync::{Arc, atomic::AtomicUsize},
     time::Instant,
 };
@@ -34,7 +33,7 @@ impl Server {
         environment: &NativeEnvironment,
         shutdown: Option<Arc<AtomicUsize>>,
     ) -> Result<Self> {
-        let mut command = Command::new("codex");
+        let mut command = crate::process::command("codex");
         environment.apply(&mut command, "CODEX_HOME");
         command.args([
             "app-server",

@@ -77,8 +77,8 @@ with a local stand-in in place of the provider (see the dated entry).
 | Terminals without it | Tested (70 ms repeat heuristic) |
 | Static Linux archive (`x86_64-unknown-linux-musl`) | Tested by `scripts/package.sh`: runs outside the checkout with an empty environment |
 | Static Linux archive (`aarch64-unknown-linux-musl`) | Cross-built and packaged; not run |
-| macOS, native Windows | Not verified |
-| Operating from another pane (`aed control`) | Unix only; on Windows the build type-checks and the command reports that it needs a Unix platform |
+| macOS ARM64, Windows x64 MSVC | Rust 1.88 cross-target checks |
+| Operating from another pane (`aed control`) | Observed on Linux with Unix sockets. Windows uses local named pipes. |
 
 Whether a held key in a particular outer terminal arrives as repeat events
 through Herdr has not been checked by hand.
@@ -416,3 +416,32 @@ model or real provider was contacted.
 - **Not available.** This machine has no Pi command on its path and no
   Pi credentials, so no run with a real provider or model has been made.
 
+
+## Native host investigations
+
+### 2026-12-02 · OpenCode 2.4.1 · local provider stand-in
+
+- The native HTTP API changed model and named variant at the next
+  provider request within one turn. Session reads confirmed the
+  selection. A plugin changed outbound effort while the step event
+  kept reporting the selected variant. The event describes OpenCode's
+  selection. The stand-in's distinct response model was absent from the
+  event stream. [OpenCode API](https://opencode.ai/docs/api)
+- An ephemeral loopback server rejected anonymous session reads,
+  interrupted a delayed request and exited when its stdio lease closed.
+  An earlier user policy overrode an inline plugin deny. A dedicated
+  configuration directory excluded the plugin while retaining the
+  synthetic provider. The recovered run also exercised one-time
+  permission replies and an experimental client MCP tool.
+  [Standalone launcher](https://github.com/anomalyco/opencode/blob/v2.4.1/packages/cli/src/services/standalone.ts)
+  [Configuration precedence](https://github.com/anomalyco/opencode/blob/v2.4.1/packages/core/src/config.ts)
+- Native ACP set and confirmed the model and effort together, rejected
+  an invalid effort, and retained them through load and fork. The stand-in
+  observed a high-effort conversation request and a separate low-effort
+  title request. The ACP stream contained text and usage without either
+  call's model and effort. [OpenCode ACP](https://opencode.ai/docs/cli/acp/)
+
+OpenCode remains an investigation. A managed launch needs to preserve
+native authentication while constraining plugins, auxiliary calls
+and delegation. All model requests in these experiments went to a
+fixed-response local provider.

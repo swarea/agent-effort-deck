@@ -4,6 +4,11 @@
 
 The first version, not yet released.
 
+- On Windows, use the native configuration and state directories,
+  launch executable and npm host installs, and pair a controller over a
+  local named pipe. A job object owns each managed host process tree.
+- Build local snapshots on Linux and macOS as tarballs and on Windows
+  as ZIPs.
 - Govern a Pi session with `aed run pi`, `aed models pi` and `aed choose pi`
   (experimental). AED loads only its own Pi extension, which carries AED's
   tools and asks for tool approvals, and confirms each model and thinking

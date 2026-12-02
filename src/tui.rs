@@ -10,7 +10,9 @@ use crate::{
     session::Activity,
     store,
 };
-use anyhow::{Result, ensure};
+use anyhow::Result;
+#[cfg(unix)]
+use anyhow::ensure;
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
     event::{
@@ -185,11 +187,17 @@ impl Screen {
             screen.out,
             EnterAlternateScreen,
             Clear(ClearType::All),
-            Hide,
-            EnableBracketedPaste,
-            EnableFocusChange
+            Hide
         )?;
+        if let Err(error) = execute!(screen.out, EnableBracketedPaste)
+            && error.kind() != io::ErrorKind::Unsupported
+        {
+            return Err(error.into());
+        }
+        execute!(screen.out, EnableFocusChange)?;
         if mouse {
+            #[cfg(windows)]
+            crossterm::Command::execute_winapi(&event::EnableMouseCapture)?;
             // Clicks and drags only (1000, 1002, SGR 1006): hover reports
             // (1003) would send an event for every pointer move.
             execute!(screen.out, Print("\x1b[?1000h\x1b[?1002h\x1b[?1006h"))?;
@@ -294,10 +302,10 @@ impl Drop for Screen {
         if self.mouse {
             let _ = execute!(self.out, Print("\x1b[?1006l\x1b[?1002l\x1b[?1000l"));
         }
+        let _ = execute!(self.out, DisableBracketedPaste);
         let _ = execute!(
             self.out,
             EndSynchronizedUpdate,
-            DisableBracketedPaste,
             DisableFocusChange,
             Show,
             LeaveAlternateScreen
@@ -2172,6 +2180,7 @@ pub fn run(
             if let Some(agent) = &mut agent {
                 agent.poll(&deck)?;
                 agent.ui_mut().track_request(&deck);
+                keeper.lock_session(&deck, agent.as_ref())?;
                 keeper.keep(&deck, &instrument, idle_drain, agent.as_mut(), false);
                 if let Some(server) = &mut control {
                     server.set_recorded(agent.state(&deck).native_id.is_some());
@@ -2409,7 +2418,6 @@ pub fn run(
 struct Keeper {
     cwd: std::path::PathBuf,
     last: Option<(Instant, Value)>,
-    failed: bool,
     lock: Option<store::Lock>,
     /// The host and native session the lock belongs to.
     session: Option<(&'static str, String)>,
@@ -2450,7 +2458,6 @@ impl Keeper {
         Ok(Self {
             cwd: std::env::current_dir()?,
             last: None,
-            failed: false,
             // A resumed session's lock arrives with its record.
             lock,
             session: None,
@@ -2459,6 +2466,16 @@ impl Keeper {
             closing_by: None,
             environment,
         })
+    }
+
+    fn lock_session(&mut self, deck: &Deck, agent: &Live) -> Result<()> {
+        let id = agent.session_id();
+        if self.lock.is_none() && !id.is_empty() {
+            let host = agent.state(deck).host;
+            self.lock = Some(store::Lock::acquire(host, id)?);
+            self.session = Some((host, id.to_owned()));
+        }
+        Ok(())
     }
 
     fn keep(
@@ -2472,22 +2489,7 @@ impl Keeper {
         let state = agent.state(deck);
         // The lock marks a running instance from launch; the record waits
         // until the native session can be resumed.
-        if self.lock.is_none() && !self.failed && !agent.session_id().is_empty() {
-            match store::Lock::acquire(state.host, agent.session_id()) {
-                Ok(lock) => {
-                    self.lock = Some(lock);
-                    self.session = Some((state.host, agent.session_id().to_owned()));
-                }
-                Err(error) => {
-                    if !self.failed {
-                        agent.ui_mut().notice =
-                            format!("Could not lock the session deck. {error:#}");
-                    }
-                    self.failed = true;
-                    return None;
-                }
-            }
-        }
+        self.lock.as_ref()?;
         // Saves that failed are retried, after a pause, until one succeeds;
         // the writer's news is read on every pass, not only when a save is due.
         if let Some(saver) = &self.saver {
@@ -2530,7 +2532,7 @@ impl Keeper {
         let due = self.last.as_ref().is_none_or(|(at, last)| {
             *last != value && (now || at.elapsed() >= Duration::from_secs(2))
         });
-        if !(due || now) || self.failed {
+        if !(due || now) {
             return None;
         }
         let saver = self.saver.get_or_insert_with(crate::writer::Saver::new);

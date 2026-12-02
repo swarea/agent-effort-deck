@@ -114,7 +114,7 @@ enum Launch {
 }
 
 fn command(launch: &Launch, environment: &NativeEnvironment, extension: Option<&Path>) -> Command {
-    let mut command = Command::new("pi");
+    let mut command = crate::process::command("pi");
     environment.apply(&mut command, "PI_CODING_AGENT_DIR");
     // Without other extensions nothing else in the process can change the
     // model or thinking level.

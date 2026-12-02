@@ -7,6 +7,7 @@ mod input;
 mod instrument;
 mod mechanism;
 mod pi;
+mod platform;
 mod process;
 mod session;
 mod store;
