@@ -68,8 +68,10 @@ look.
 
 ![The clockwork in the demo: two held winds fill the spring with smaller gains each time, and the governor slows the deck's decline.](docs/clockwork.gif)
 
-- **Flywheel.** Tap **Space** to build speed, or drag right across the
-  drive to accelerate and left to brake. Each tap adds the same speed,
+- **Flywheel.** Tap **Space** to build speed, or swipe right along the
+  drive. The drive turns the rotor through a freewheel, so only a swipe
+  faster than the rim adds speed; a slower one slips. Drag left to brake.
+  Each tap adds the same speed,
   but the rotor's stored charge grows with the square of its speed, so a
   tap is worth more the faster the rotor already turns: about one point
   from rest and nine at high speed. Above about 58% speed it generates

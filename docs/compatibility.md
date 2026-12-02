@@ -264,3 +264,19 @@ cycle and no operator.
   reported Haiku for the responses. This run establishes operation
   during real work. It provides no comparison of operator attention
   or task quality between instruments.
+
+### 2026-12-02 · Inherited identity in the installed client, and a second pane
+
+- **Observed.** AED was started from a shell that a Claude Code 2.1.331
+  session had opened in a Herdr pane, so the shell carried the pane's
+  identifiers and the session's ID and messaging token. `aed models
+  claude` started the installed Claude Code for catalog discovery, which
+  makes no model call. That child received `HERDR_ENV`, `HERDR_BIN_PATH`,
+  `HOME` and `PATH` and none of the pane or session identifiers, and the
+  catalog was read normally.
+- **Tested.** With the Codex fixture, a controller pane was refused for a
+  wrong pairing code, then paired, worked the pump during a native
+  approval it could not answer, and detached. The owning AED recorded its
+  stroke as remote and removed the socket on exit. Both panes were
+  inspected at 90×24 and 40×16. No live model turn was run with a
+  controller attached.

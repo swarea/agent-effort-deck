@@ -489,6 +489,8 @@ struct View {
     full_at: Option<Instant>,
     /// The column where a drag across the clockwork's control last turned it.
     crank: Option<u16>,
+    /// When the pointer last moved along the flywheel's drive.
+    crank_at: Option<Instant>,
     drive_moved: bool,
     model_change: Option<(Instant, String)>,
     strokes: u64,
@@ -1984,6 +1986,7 @@ fn operate_mouse(
         MouseEventKind::Down(MouseButton::Left) if hit(controls.pump, mouse.row, mouse.column) => {
             if instrument.kind() == Kind::Flywheel {
                 view.crank = Some(mouse.column);
+                view.crank_at = Some(at);
                 view.drive_moved = false;
             } else {
                 stroke(deck, instrument, view);
@@ -2004,11 +2007,15 @@ fn operate_mouse(
             {
                 let distance = f64::from(mouse.column) - f64::from(from);
                 let span = right.saturating_sub(left + 1).max(1) as f64;
-                if instrument.drive(distance / span) && !view.drive_moved {
+                let seconds = view
+                    .crank_at
+                    .map_or(0.0, |last| at.saturating_duration_since(last).as_secs_f64());
+                if instrument.drive(distance / span, seconds) && !view.drive_moved {
                     view.strokes += 1;
                     view.drive_moved = true;
                 }
                 view.crank = Some(mouse.column);
+                view.crank_at = Some(at);
             } else if let Some(from) = view.crank
                 && mouse.column.abs_diff(from) >= 2
             {

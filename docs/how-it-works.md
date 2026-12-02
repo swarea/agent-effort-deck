@@ -50,8 +50,14 @@ On Linux, kernel suspend time does not advance that clock. Rendering
 reads the resulting state.
 
 The flywheel stores angular speed. Each key tap increases speed by a
-fixed impulse. A drag contributes signed travel along the drive, with
-travel in the opposite direction braking the rotor. Speed decays
+fixed impulse. A drag along the drive turns the rotor through a
+freewheel. Moving forward faster than the rim pulls the rotor toward the
+pointer's speed; a swipe across the whole drive in a third of a second
+matches full speed. Slower movement slips. Moving backward brakes. Either
+acts more strongly the farther the pointer moves. Terminals report drags
+cell by cell, so each movement is timed from the previous report, and
+reports less than 16 ms apart count as one burst rather than a faster
+hand. A controller pane's drags keep their own timing. Speed decays
 exponentially and generator output is proportional to speed squared.
 AED integrates the supplied charge and rotor angle over elapsed time.
 It splits advancement near the point where output matches drain and
