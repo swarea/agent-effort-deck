@@ -9,7 +9,7 @@ flowchart LR
     operator(["Operator"]) -- "keys, mouse" --> instrument["Instrument<br/>pump · stove · clockwork"]
     instrument -- "charge over time" --> deck["Deck<br/>tiers, effort, grace, promotion"]
     deck -- "target model and effort" --> adapter["Host adapter"]
-    adapter -- "settings, notes" --> host["Agent CLI<br/>claude -p · codex app-server · pi --mode rpc"]
+    adapter -- "settings, notes" --> host["Agent CLI<br/>claude -p · codex app-server · pi --mode rpc · opencode serve"]
     host -- "confirmed settings, served model, usage" --> adapter
     host -- "aed_status, aed_request_resources" --> adapter
     adapter -- "requests, approvals" --> operator
@@ -147,7 +147,8 @@ block, such as rate limiting or unavailable credentials, deck time pauses.
 The instrument still advances in elapsed time. A real response clears the
 block. The provider manages its own retry and usage policy.
 
-**A host adapter** (`src/claude.rs`, `src/codex.rs`, `src/pi.rs`) turns the deck's
+**A host adapter** (`src/claude.rs`, `src/codex.rs`, `src/pi.rs`,
+`src/opencode.rs`) turns the deck's
 target into host settings, confirms what the host applied, and reports
 what it observed. The readout keeps four things apart:
 
@@ -170,7 +171,8 @@ which is the order every host used in every catalog observed. Each host
 also keeps its own terms: Claude Code has sessions and effort levels
 (`effortLevel`), Codex has threads and reasoning effort
 (`reasoningEffort`), Pi has sessions, runs and thinking levels
-(`thinkingLevel`). A setting with the same name, such as `high`, is not
+(`thinkingLevel`), OpenCode has sessions, turns, steps and variants
+(`variant`). A setting with the same name, such as `high`, is not
 assumed to mean the same thing on another model or host.
 
 ## Claude Code
@@ -310,6 +312,126 @@ Pi's built-in MCP support is an extension too and is not loaded.
 - **Not offered.** Pi reports no account, plan or rate-limit details over
   RPC, and AED adds no transition notes to the agent's context.
 
+## OpenCode (experimental)
+
+OpenCode support is tested against protocol fixtures and was run with the
+real OpenCode 2.4.1 server against a local stand-in for a provider. It has
+not run with a real model. The findings behind it are in
+[Compatibility](compatibility.md).
+
+AED starts `opencode serve --stdio --hostname 127.0.0.1 --port 0` with a
+password it generates for that launch. The server's stdio is AED's lease:
+it prints its address when it is ready and exits when AED closes its
+input. Everything else goes over the server's HTTP API on loopback:
+requests, its event stream, and a WebSocket for AED's tools
+(`src/opencode/http.rs`). Each request has one deadline for its whole
+exchange, and settings changes are sent on a worker of their own, so
+other requests cannot hold one up.
+
+AED is not the server's only possible client. OpenCode removes the
+password from the environment its tools inherit, but the server process
+still holds it in its own environment, which other processes of the same
+user, the agent's shell among them, can read. That is why AED treats
+every model selection it did not ask for as foreign, counts it and
+restores the deck's target, rather than assuming none can happen.
+
+- **What the launch keeps.** The server reads the user's own OpenCode
+  configuration, providers, sign-in, permission rules, MCP servers and
+  instructions.
+- **Plugins.** A plugin can change the model or the outgoing request, so
+  AED adds one inline configuration document (`OPENCODE_CONFIG_CONTENT`,
+  after any the user set) that denies every plugin (`plugin.use`) and turns
+  automations off. OpenCode ranks inline policies below the user's and the
+  project's own, and a policy there that allows a plugin wins over AED's
+  deny. AED therefore does not rely on it: it waits until OpenCode has
+  activated its plugins, reads the list OpenCode reports, and refuses to
+  start while any plugin other than OpenCode's built-in ones is loaded. It
+  reads the list again whenever OpenCode reports a plugin or configuration
+  change, and closes the session if one has appeared. A separate
+  configuration directory would also exclude plugins, but it would drop the
+  user's providers and settings with them.
+- **The session's own rules.** AED creates the session with permission
+  rules of its own. OpenCode evaluates a session's rules after the agent's,
+  the last matching rule decides, and a denial there also holds over saved
+  approvals. They deny subagents, which run in another session on a model
+  they may choose; the agent's question tool, which would wait for an
+  answer AED has no place to ask; and the tool that moves a session to
+  another directory, whose project configuration would outrank AED's
+  plugin deny. They allow AED's two tools. OpenCode leaves wholly denied
+  tools out of the agent's list. If the session moves anyway, for example
+  through another client, AED closes it. AED reads the rules back
+  with every read of the session and closes the session if they are gone.
+  On resume AED sets them again before it confirms them.
+- **Other model switches.** A command that names a model runs only when a
+  client asks for that command; AED sends the operator's prompt as text,
+  which OpenCode does not run as a command. Code Mode's access to
+  OpenCode's own API is limited to local and development builds. OpenCode
+  reports every model selection on a session (`session.model.selected`).
+  One AED did not ask for is counted as an unguarded switch; AED reads the
+  session and restores the deck's target. Events and replies travel on
+  separate connections, so when such a selection arrives while a change of
+  AED's is still being confirmed, AED reads the session again once that
+  change completes instead of trusting a read that may predate it.
+- **Agent awareness.** AED hosts an MCP server named `aed` on OpenCode's
+  experimental client MCP WebSocket, with the tools `status` and
+  `request_resources`. OpenCode offers them to the agent as `aed_status`
+  and `aed_request_resources` inside its Code Mode `execute` tool, and adds
+  AED's instructions from the server's `instructions`. OpenCode does not
+  list such a server among its MCP servers; it asks for the tool list when
+  it connects, and AED does not start until it has. A call naming another
+  session is refused. If the connection closes, AED closes the session.
+- **Catalog.** AED reads `/api/model` once OpenCode has activated its
+  plugins, which contribute its providers; OpenCode's own CLI waits the
+  same way. Models are named `provider/id`, and their effort levels are the
+  variants OpenCode lists, in its order. A model without variants cannot
+  be a tier. The default model is OpenCode's `/api/model/default`.
+- **Applying a target.** One request (`POST /api/session/{id}/model`)
+  carries model and variant, so no model request can start between them.
+  Only a read of the session then confirms: a read that differs from the
+  request is shown as what OpenCode applied and the request is held as
+  refused until the deck moves on, as is one OpenCode rejects. OpenCode
+  takes the session's model and variant at its next model request, also
+  inside a running turn. AED reads the session again after every turn.
+- **Approvals.** A tool permission that asks (`permission.asked`) reaches
+  AED's approval with OpenCode's action name and resources. AED answers
+  `once`, or `reject` with a short message: OpenCode ends the turn on a
+  rejection without one, and with one the agent reads it and continues.
+  Forms, such as an MCP server's elicitation, are cancelled.
+- **Turns.** OpenCode's own events say when a turn starts and ends, and
+  AED follows them rather than its own requests. Background work, such as
+  a shell or a Code Mode job finishing, can wake the session into a turn
+  nobody prompted. AED shows that turn, its output and approvals like the
+  operator's, Esc interrupts it, and the deck drains for it; if the deck
+  is exhausted, AED interrupts it at once, as it would refuse a prompt.
+- **Interruption.** AED asks OpenCode to interrupt the session; OpenCode
+  ends the turn with `session.execution.interrupted` and settles pending
+  approvals itself.
+- **Closing.** OpenCode records a turn in flight, and when its server
+  starts again it resumes a turn that a shutdown cut off, under whatever
+  starts it then, outside any deck. A user interrupt releases that record.
+  So whenever AED closes the session, whether the operator quits, the
+  terminal hangs up or the session ends on an error, it first interrupts
+  the session and waits up to three seconds for OpenCode to settle before
+  it ends the server's lease.
+- **Observation.** Each step reports the model and variant OpenCode
+  selected for it (`session.step.started`). AED shows them as observed
+  and flags a difference from the confirmed settings after the first step
+  following a change. They are OpenCode's selection, not the provider's
+  execution: in an offline check a plugin changed the outgoing effort
+  while the step kept the selected variant, and the provider's own model
+  name was not in the stream. Usage is kept under OpenCode's names:
+  `session.step.ended` `tokens` for the latest step and
+  `session.usage.updated` `tokens` for the session, with the nested cache
+  counts as `cache.read` and `cache.write`. The version comes from
+  `/api/info`.
+- **Requests outside the deck.** AED names a new session, so OpenCode
+  makes no title request on another model. Compaction uses the session's
+  model unless the user configured a compaction agent with its own.
+  OpenCode's image and video tools call models of their own; they ask
+  under the user's permission rules and are not governed by the deck.
+- **Not offered.** Account, plan and rate-limit details, and transition
+  notes to the agent.
+
 ## Host problems and shutdown
 
 Claude Code and Codex report provider and account problems in their own terms: Claude
@@ -319,6 +441,9 @@ Codex with an `error` notification carrying `codexErrorInfo` and
 rate limit, overloaded, sign-in, billing, context window, connection,
 provider error, model unavailable). Pi reports a failed response or a
 retry with its message text only, so AED shows that text unclassified.
+OpenCode reports a failed step or turn with its own error type, such as
+`provider.rate-limit`, and a retry with `session.retry.scheduled`; AED
+groups the types it knows and shows the rest as host errors.
 Claude defers automatic settings
 changes during a provider block. When work can resume, AED takes the
 current deck target. The operator can retry a failed turn with a new
@@ -392,7 +517,8 @@ it; Claude Code clears the same set itself before starting an independent
 process. AED also removes the session details Pi gives the commands its
 bash tool runs (`PI_SESSION_ID`, `PI_SESSION_FILE`, `PI_PROVIDER`,
 `PI_MODEL` and `PI_REASONING_LEVEL`), which Pi replaces itself for its
-own. Terminal capabilities, native configuration, authentication,
+own, and the session ID OpenCode gives the commands its shell tool runs
+(`OPENCODE_SESSION_ID`). Terminal capabilities, native configuration, authentication,
 providers, proxies and general execution settings are inherited. Catalog
 discovery, Pi's catalog process and Claude forks use the same launch
 boundary.
@@ -429,8 +555,8 @@ names what would be lost and a second press within three seconds
 switches. A controller pane can switch too.
 
 Resume uses the original working directory and native configuration
-location. `--host-home` sets `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or
-`PI_CODING_AGENT_DIR` in the child process. AED also checks the reported provider and, for Codex, the
+location. `--host-home` sets `CLAUDE_CONFIG_DIR`, `CODEX_HOME`,
+`PI_CODING_AGENT_DIR` or `OPENCODE_CONFIG_DIR` in the child process. AED also checks the reported provider and, for Codex, the
 authentication kind when available. Account identity within the same
 native environment remains under the host's control. Older records
 acquire this metadata on their next save. Select an older record
@@ -548,6 +674,15 @@ Pi keeps a managed session in its own session file. AED's extension and
 instructions are launch-scoped: the same session opened with `pi` runs
 with the user's own extensions and without AED's tools or approvals, and
 its transcript may still mention AED.
+
+OpenCode keeps a managed session in its own storage. AED's tools,
+plugin policy and instructions are launch-scoped, while the session's
+permission rules are stored with it: the same session opened with
+`opencode` keeps denying subagents, questions and moves until they are
+changed there, and runs with the user's plugins and without AED's tools.
+Because AED interrupts a running turn before it closes, reopening the
+session, with AED or with `opencode`, does not continue a turn on its
+own.
 
 AED starts and owns its protocol child. Native CLI attachment and App
 Server thread subscriptions do not transfer a running process into that

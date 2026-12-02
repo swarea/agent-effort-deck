@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Exercise AED in a POSIX terminal against credential-free host fixtures."""
 
+import base64
 import contextlib
 import errno
 import faulthandler
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -16,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import unittest
 import warnings
 
@@ -36,6 +40,7 @@ INHERITED_IDENTITY = (
     "CLAUDE_CODE_CHILD_NOTES_DIR", "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_PID", "CLAUDE_EFFORT",
     "AI_AGENT", "TRACEPARENT", "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN",
     "PI_SESSION_ID", "PI_SESSION_FILE", "PI_PROVIDER", "PI_MODEL", "PI_REASONING_LEVEL",
+    "OPENCODE_SESSION_ID",
 )
 
 
@@ -43,7 +48,8 @@ def report_child_environment():
     if not (path := os.getenv("AED_TEST_CHILD_ENV")):
         return
     names = (*INHERITED_IDENTITY, "HERDR_ENV", "HERDR_BIN_PATH", "TERM", "PATH", "HTTPS_PROXY",
-             "CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR", "ANTHROPIC_BASE_URL",
+             "CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR", "OPENCODE_CONFIG_DIR",
+             "ANTHROPIC_BASE_URL",
              "OPENAI_BASE_URL")
     Path(path).write_text(json.dumps({name: os.getenv(name) for name in names}))
 
@@ -634,6 +640,450 @@ def pi_fixture():
 warnings.filterwarnings("ignore", r".*use of forkpty\(\) may lead to deadlocks",
                         DeprecationWarning)
 
+# OpenCode's catalog: models with the variants OpenCode lists for them, one
+# with none to govern.
+OPENCODE_MODELS = {"fixture/big": ["low", "medium", "high"], "fixture/small": ["low"],
+                   "fixture/plain": []}
+OPENCODE_RULES = [
+    {"action": "subagent", "resource": "*", "effect": "deny"},
+    {"action": "question", "resource": "*", "effect": "deny"},
+    {"action": "opencode_session_move", "resource": "*", "effect": "deny"},
+    {"action": "aed_status", "resource": "*", "effect": "allow"},
+    {"action": "aed_request_resources", "resource": "*", "effect": "allow"},
+]
+
+
+def opencode_model(reference):
+    provider, model_id = reference.split("/")
+    return {"id": model_id, "modelID": model_id, "providerID": provider,
+            "name": f"Fixture {model_id.title()}", "enabled": True, "status": "active",
+            "capabilities": {"tools": True, "input": ["text"], "output": ["text"]},
+            "variants": [{"id": variant, "settings": {"reasoningEffort": variant}}
+                         for variant in OPENCODE_MODELS[reference]],
+            "time": {"released": 0}, "cost": [], "limit": {"context": 1000, "output": 100}}
+
+
+def opencode_ref(reference, variant):
+    provider, model_id = reference.split("/")
+    return {"providerID": provider, "id": model_id, "variant": variant}
+
+
+def opencode_query(value):
+    from urllib.parse import quote
+    return quote(value, safe="/-_.~")
+
+
+def opencode_fixture():
+    """A strict `opencode serve --stdio` fixture in the shapes OpenCode 2.4.1 produced."""
+    report_child_environment()
+    args = sys.argv[1:]
+    assert args == ["serve", "--stdio", "--hostname", "127.0.0.1", "--port", "0"], args
+    scenario = os.getenv("AED_TEST_OPENCODE", "default")
+    password = os.environ["OPENCODE_PASSWORD"]
+    assert len(password) >= 32 and "OPENCODE_SERVER_PASSWORD" not in os.environ
+    config = json.loads(os.environ["OPENCODE_CONFIG_CONTENT"])
+    assert config["automations"] is False, config
+    assert config["policies"][-1] == {"action": "plugin.use", "resource": "*", "effect": "deny"}
+    authorization = "Basic " + base64.b64encode(f"opencode:{password}".encode()).decode()
+    directory = os.getcwd()
+    lock = threading.Condition()
+    state = {"session": None, "streams": [], "socket": None, "replies": {}, "switches": [],
+             "deleted": [], "interrupted": False, "reads": 0, "running": False, "raced": False}
+    if scenario == "resume":
+        # A stored session; its rules are whatever an earlier client left.
+        state["session"] = {"id": os.environ["AED_TEST_SESSION"], "projectID": "global",
+                            "model": opencode_ref("fixture/small", "low"), "permissions": [],
+                            "location": {"directory": directory}, "title": "Agent Effort Deck"}
+
+    def failed():
+        if path := os.getenv("AED_TEST_OPENCODE_FAILURE"):
+            Path(path).write_text(traceback.format_exc())
+        os._exit(3)
+
+    def emit(kind, **data):
+        line = f"data: {json.dumps({'id': 'evt', 'created': 0, 'type': kind, 'data': data})}\n\n"
+        with lock:
+            for stream in list(state["streams"]):
+                try:
+                    stream.write(line.encode())
+                    stream.flush()
+                except OSError:
+                    state["streams"].remove(stream)
+
+    def wait(condition, seconds=10):
+        deadline = time.monotonic() + seconds
+        with lock:
+            while not condition():
+                left = deadline - time.monotonic()
+                assert left > 0, "fixture wait timed out"
+                lock.wait(left)
+
+    def ws_send(stream, message):
+        payload = json.dumps(message).encode()
+        head = bytes([0x81])
+        if len(payload) < 126:
+            head += bytes([len(payload)])
+        else:
+            head += bytes([126]) + struct.pack(">H", len(payload))
+        stream.write(head + payload)
+        stream.flush()
+
+    def ws_receive(source):
+        first, second = source.read(2)
+        assert first == 0x81 and second & 0x80, (first, second)  # clients mask
+        length = second & 0x7f
+        if length == 126:
+            length = struct.unpack(">H", source.read(2))[0]
+        elif length == 127:
+            length = struct.unpack(">Q", source.read(8))[0]
+        mask = source.read(4)
+        return json.loads(bytes(b ^ mask[i % 4] for i, b in enumerate(source.read(length))))
+
+    calls = iter(range(10, 1000))
+
+    def mcp_call(name, arguments, session=None):
+        source, sink = state["socket"]
+        call_id = next(calls)
+        ws_send(sink, {"jsonrpc": "2.0", "id": call_id, "method": "tools/call", "params": {
+            "name": name, "arguments": arguments,
+            "_meta": {"ai.opencode/sessionID": session or state["session"]["id"]}}})
+        reply = ws_receive(source)
+        assert reply["id"] == call_id, reply
+        return reply["result"]
+
+    def step(index):
+        session = state["session"]
+        emit("session.step.started", sessionID=session["id"], assistantMessageID=f"msg_{index}",
+             agent="build", model=session["model"], started=0)
+
+    def step_ended(index):
+        emit("session.step.ended", sessionID=state["session"]["id"],
+             assistantMessageID=f"msg_{index}", finish="tool-calls", cost=0,
+             tokens={"input": 10, "output": 2, "reasoning": 0, "cache": {"read": 5, "write": 0}})
+
+    def ask(request_id, command):
+        emit("permission.asked", id=request_id, sessionID=state["session"]["id"], action="shell",
+             resources=[command], save=["printf *"],
+             source={"type": "tool", "messageID": "msg_1", "id": "call_1"})
+
+    def started():
+        with lock:
+            state["running"] = True
+        emit("session.execution.started", sessionID=state["session"]["id"])
+
+    def interrupted():
+        """Settles a turn AED interrupted, as OpenCode does for a user interrupt."""
+        wait(lambda: state["interrupted"])
+        with lock:
+            state["running"] = False
+        if path := os.getenv("AED_TEST_OPENCODE_INTERRUPTED"):
+            Path(path).write_text("interrupted")
+        emit("session.execution.interrupted", sessionID=state["session"]["id"], reason="user")
+
+    def held_turn():
+        # A turn that runs until AED interrupts it, as when AED closes.
+        try:
+            started()
+            step(1)
+            emit("session.text.delta", sessionID=state["session"]["id"],
+                 assistantMessageID="msg_1", ordinal=0, delta="fixture working")
+            interrupted()
+        except BaseException:
+            failed()
+
+    def self_started():
+        # Background work finishing wakes the session into a turn of its own.
+        try:
+            time.sleep(0.3 if scenario == "self" else 2)
+            sid = state["session"]["id"]
+            started()
+            step(1)
+            emit("session.text.delta", sessionID=sid, assistantMessageID="msg_1", ordinal=0,
+                 delta="fixture self work")
+            if scenario == "self-exhausted":
+                interrupted()
+                return
+            ask("per_s", "printf self")
+            wait(lambda: "per_s" in state["replies"])
+            assert state["replies"]["per_s"] == {"decision": "once"}, state["replies"]
+            emit("session.text.ended", sessionID=sid, assistantMessageID="msg_1", ordinal=0,
+                 text="fixture self result")
+            with lock:
+                state["running"] = False
+            emit("session.execution.succeeded", sessionID=sid)
+        except BaseException:
+            failed()
+
+    def moved():
+        time.sleep(0.3)
+        emit("session.moved", sessionID=state["session"]["id"], projectID="global",
+             location={"directory": "/fixture/elsewhere"})
+
+    def turn(prompt):
+        try:
+            if scenario == "close":
+                return held_turn()
+            assert prompt == "first confidential prompt", prompt
+            sid = state["session"]["id"]
+            started()
+            step(1)
+            emit("session.text.delta", sessionID=sid, assistantMessageID="msg_1", ordinal=0,
+                 delta="fixture first")
+            emit("session.tool.input.started", sessionID=sid, assistantMessageID="msg_1",
+                 id="call_0", name="execute")
+            emit("session.tool.called", sessionID=sid, assistantMessageID="msg_1", id="call_0",
+                 input={"code": "await tools.aed.status()"}, executed=True)
+            # AED's tools answer through the MCP connection AED hosts.
+            result = mcp_call("status", {})
+            assert not result["isError"], result
+            status = json.loads(result["content"][0]["text"])
+            assert status["host"]["host"] == "opencode", status
+            assert status["host"]["applies_at"] == "next_model_call", status
+            assert status["host"]["confirmed"] == {"model": "fixture/big", "effort": "low"}, status
+            assert status["host"]["host_version"] == "2.4.1-fixture", status
+            assert mcp_call("request_resources", {"reason": "malformed"})["isError"]
+            assert not mcp_call("request_resources", {
+                "capability": "extra effort", "reason": "fixture private reason"})["isError"]
+            # No AED tool adds charge, and AED serves only its own session.
+            assert mcp_call("charge", {})["isError"]
+            assert mcp_call("status", {}, session="ses_other")["isError"]
+            # A form from elsewhere, such as an MCP elicitation, is cancelled.
+            emit("form.created", form={"id": "frm_1", "sessionID": sid, "title": "Pick",
+                                       "fields": []})
+            wait(lambda: "frm_1" in state["deleted"])
+            emit("session.retry.scheduled", sessionID=sid, assistantMessageID="msg_1", attempt=1,
+                 at=0, error={"type": "provider.rate-limit", "message": "429 slow down"})
+            time.sleep(0.3)  # The retry is under way for a moment.
+            step_ended(1)
+            ask("per_1", "printf fixture-only")
+            wait(lambda: "per_1" in state["replies"])
+            assert state["replies"]["per_1"] == {"decision": "once"}, state["replies"]
+            # The deck runs out of grace while the turn works. OpenCode takes
+            # the new model from its next request, inside the same turn.
+            wait(lambda: state["switches"])
+            assert state["switches"] == [opencode_ref("fixture/small", "low")], state["switches"]
+            step(2)
+            emit("session.text.ended", sessionID=sid, assistantMessageID="msg_2", ordinal=0,
+                 text="fixture first result")
+            step_ended(2)
+            emit("session.usage.updated", sessionID=sid, cost=0,
+                 tokens={"input": 20, "output": 4, "reasoning": 0, "cache": {"read": 5, "write": 0}})
+            ask("per_2", "sleep 60")
+            wait(lambda: state["interrupted"])
+            emit("permission.replied", sessionID=sid, requestID="per_2", reply="reject")
+            emit("session.step.failed", sessionID=sid, assistantMessageID="msg_2",
+                 error={"type": "aborted", "message": "aborted"})
+            interrupted()
+        except BaseException:
+            failed()
+
+    def foreign():
+        # Something other than AED, such as a command, selects a model.
+        try:
+            time.sleep(0.3)
+            with lock:
+                previous = state["session"]["model"]
+                state["session"]["model"] = opencode_ref("fixture/small", "low")
+            emit("session.model.selected", sessionID=state["session"]["id"],
+                 model=opencode_ref("fixture/small", "low"), previous=previous)
+        except BaseException:
+            failed()
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_):
+            pass
+
+        def reply(self, status, body=None):
+            data = b"" if body is None else json.dumps(body).encode()
+            self.send_response(status)
+            if body is not None:
+                self.send_header("Content-Type", "application/json")
+            if status != 204:
+                self.send_header("Content-Length", str(len(data)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(data)
+            self.close_connection = True
+
+        def read_json(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            return json.loads(self.rfile.read(length)) if length else None
+
+        def route(self, method):
+            try:
+                if self.headers.get("Authorization") != authorization:
+                    return self.reply(401, {"_tag": "UnauthorizedError", "message": "unauthorized"})
+                path, _, query = self.path.partition("?")
+                located = f"location%5Bdirectory%5D={opencode_query(directory)}"
+                if path in ("/api/plugin", "/api/model", "/api/model/default"):
+                    assert located in query.split("&"), self.path
+                body = self.read_json()
+                session = state["session"]
+                if (method, path) == ("GET", "/api/plugin"):
+                    plugins = [{"id": "opencode.plan", "source": {"type": "builtin"},
+                                "features": {"server": True}, "state": {"status": "active"}}]
+                    if scenario == "plugin" or (scenario == "plugin-later" and state["reads"]):
+                        plugins.append({"id": "mine", "source": {"type": "local",
+                                                                  "path": "/fixture/plugin"},
+                                        "features": {"server": True},
+                                        "state": {"status": "active"}})
+                    return self.reply(200, {"location": {"directory": directory}, "data": plugins})
+                if (method, path) == ("GET", "/api/model"):
+                    return self.reply(200, {"location": {"directory": directory},
+                                            "data": [opencode_model(ref) for ref in OPENCODE_MODELS]})
+                if (method, path) == ("GET", "/api/model/default"):
+                    return self.reply(200, {"data": opencode_model("fixture/big")})
+                if (method, path) == ("GET", "/api/info"):
+                    return self.reply(200, {"version": "2.4.1-fixture", "pid": os.getpid(),
+                                            "urls": [], "paths": {"tmp": "/tmp"}})
+                if (method, path) == ("GET", "/api/event"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    self.wfile.write(b'data: {"type":"server.connected","data":{}}\n\n')
+                    with lock:
+                        state["streams"].append(self.wfile)
+                    while True:
+                        time.sleep(3600)
+                if (method, path) == ("GET", "/api/experimental/client-mcp"):
+                    assert "name=aed" in query.split("&"), query
+                    key = self.headers["Sec-WebSocket-Key"]
+                    accept = base64.b64encode(hashlib.sha1(
+                        (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+                    self.send_response(101)
+                    self.send_header("Upgrade", "websocket")
+                    self.send_header("Connection", "Upgrade")
+                    self.send_header("Sec-WebSocket-Accept", accept)
+                    self.end_headers()
+                    ws_send(self.wfile, {"jsonrpc": "2.0", "id": 0, "method": "initialize",
+                                         "params": {"protocolVersion": "2025-11-25",
+                                                    "capabilities": {},
+                                                    "clientInfo": {"name": "opencode",
+                                                                   "version": "2.4.1-fixture"}}})
+                    init = ws_receive(self.rfile)["result"]
+                    assert "This session runs under Agent Effort Deck" in init["instructions"], init
+                    ws_send(self.wfile, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+                    ws_send(self.wfile, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+                    listed = ws_receive(self.rfile)["result"]["tools"]
+                    assert [tool["name"] for tool in listed] == ["status", "request_resources"], listed
+                    with lock:
+                        state["socket"] = (self.rfile, self.wfile)
+                        lock.notify_all()
+                    while True:
+                        time.sleep(3600)
+                if (method, path) == ("POST", "/api/session"):
+                    assert session is None and scenario != "resume"
+                    assert state["socket"], "AED's tools attach before the session starts"
+                    assert body["permissions"] == OPENCODE_RULES, body
+                    assert body["title"] and body["location"] == {"directory": directory}, body
+                    session = {"id": "ses_fixture1", "projectID": "global", "model": body["model"],
+                               "permissions": body["permissions"], "title": body["title"],
+                               "location": body["location"], "cost": 0}
+                    Path(os.environ["AED_TEST_SESSION_FILE"]).write_text(session["id"])
+                    with lock:
+                        state["session"] = session
+                    return self.reply(200, {"data": session})
+                route = f"/api/session/{session['id']}" if session else None
+                if (method, path) == ("GET", route):
+                    with lock:
+                        state["reads"] += 1
+                        lock.notify_all()
+                    if scenario == "race" and state["switches"] and not state["raced"]:
+                        # This read is served from the session before a
+                        # selection from elsewhere, and answered after its
+                        # event has gone out.
+                        with lock:
+                            state["raced"] = True
+                            snapshot = json.loads(json.dumps(session))
+                            previous = session["model"]
+                            session["model"] = opencode_ref("fixture/small", "low")
+                        emit("session.model.selected", sessionID=session["id"],
+                             model=opencode_ref("fixture/small", "low"), previous=previous)
+                        time.sleep(0.4)
+                        return self.reply(200, {"data": snapshot})
+                    if scenario == "foreign" and state["reads"] == 1:
+                        threading.Thread(target=foreign, daemon=True).start()
+                    if scenario in ("self", "self-exhausted") and state["reads"] == 1:
+                        threading.Thread(target=self_started, daemon=True).start()
+                    if scenario == "move" and state["reads"] == 1:
+                        threading.Thread(target=moved, daemon=True).start()
+                    if scenario == "plugin-later" and state["reads"] == 1:
+                        # A configuration change brings in a plugin.
+                        threading.Timer(0.3, emit, args=("plugin.updated",)).start()
+                    return self.reply(200, {"data": session})
+                if (method, path) == ("PATCH", route):
+                    assert scenario == "resume" and body == {"permissions": OPENCODE_RULES}, body
+                    session["permissions"] = body["permissions"]
+                    return self.reply(200, {"data": session})
+                if (method, path) == ("POST", f"{route}/model"):
+                    wanted = body["model"]
+                    if scenario == "refuse" and wanted["variant"] == "high":
+                        return self.reply(400, {"_tag": "InvalidRequestError",
+                                                "message": "variant unavailable"})
+                    applied = dict(wanted)
+                    if scenario == "mismatch" and wanted["variant"] == "high":
+                        applied["variant"] = "medium"
+                    with lock:
+                        previous = session["model"]
+                        session["model"] = applied
+                        state["switches"].append(wanted)
+                        lock.notify_all()
+                    emit("session.model.selected", sessionID=session["id"], model=wanted,
+                         previous=previous)
+                    return self.reply(204)
+                if (method, path) == ("POST", f"{route}/prompt"):
+                    threading.Thread(target=turn, args=(body["text"],), daemon=True).start()
+                    return self.reply(200, {"data": {"id": "msg_user", "sessionID": session["id"],
+                                                     "type": "user",
+                                                     "payload": {"text": body["text"]},
+                                                     "delivery": "steer"}})
+                if (method, path) == ("POST", f"{route}/interrupt"):
+                    assert query == "resume=false", query
+                    with lock:
+                        running = state["running"]
+                        state["interrupted"] = True
+                        lock.notify_all()
+                    return self.reply(200, {"interrupted": running})
+                if method == "POST" and route and path.startswith(f"{route}/permission/"):
+                    request_id = path.split("/")[-2]
+                    with lock:
+                        state["replies"][request_id] = body
+                        lock.notify_all()
+                    emit("permission.replied", sessionID=session["id"], requestID=request_id,
+                         reply=body["decision"])
+                    return self.reply(204)
+                if method == "DELETE" and route and path.startswith(f"{route}/form/"):
+                    with lock:
+                        state["deleted"].append(path.split("/")[-1])
+                        lock.notify_all()
+                    return self.reply(204)
+                raise AssertionError(f"unexpected {method} {self.path}")
+            except BaseException:
+                failed()
+
+        def do_GET(self):
+            self.route("GET")
+
+        def do_POST(self):
+            self.route("POST")
+
+        def do_PATCH(self):
+            self.route("PATCH")
+
+        def do_DELETE(self):
+            self.route("DELETE")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    print(json.dumps({"url": f"http://127.0.0.1:{server.server_port}"}), flush=True)
+    # Closing stdin is the lease's end.
+    sys.stdin.read()
+    os._exit(0)
+
+
 # Seconds the pump's chamber takes to refill, with a margin: a stroke
 # after this delivers in full.
 PUMP_REFILL = 0.5
@@ -819,7 +1269,7 @@ class SessionTests(unittest.TestCase):
         # paths these tests expect beside the session records.
         base = os.path.realpath("/tmp") if sys.platform == "darwin" else None
         self.tmp = self.enterContext(tempfile.TemporaryDirectory(dir=base))
-        for host in ("codex", "claude", "pi"):
+        for host in ("codex", "claude", "pi", "opencode"):
             Path(self.tmp, host).symlink_to(Path(__file__).resolve())
         env_path = str(Path(self.tmp)) + ":" + os.environ["PATH"]
         self.session_file = Path(self.tmp, "session-id")
@@ -1425,7 +1875,8 @@ class SessionTests(unittest.TestCase):
             "ANTHROPIC_BASE_URL": "https://claude.fixture.invalid",
             "OPENAI_BASE_URL": "https://codex.fixture.invalid",
         }
-        homes = {"claude": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME", "pi": "PI_CODING_AGENT_DIR"}
+        homes = {"claude": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME", "pi": "PI_CODING_AGENT_DIR",
+                 "opencode": "OPENCODE_CONFIG_DIR"}
         for host, variable in homes.items():
             with self.subTest(host=host):
                 path = Path(self.tmp, f"{host}-environment")
@@ -1556,6 +2007,219 @@ class SessionTests(unittest.TestCase):
         terminal = self.open("run", "pi", env={**self.env, "AED_TEST_PI": "noext"})
         terminal.expect("Pi did not load AED's extension")
         terminal.finish(1, restored=False)
+
+    def opencode_env(self, scenario):
+        failure = Path(self.tmp, f"opencode-{scenario}-failure")
+        self.addCleanup(lambda: self.assertFalse(
+            failure.exists(), failure.read_text() if failure.exists() else ""))
+        return {**self.env, "AED_TEST_OPENCODE": scenario,
+                "AED_TEST_OPENCODE_FAILURE": str(failure)}
+
+    def opencode_hosts(self):
+        """The host state of every event line, waiting until the last is idle and settled."""
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            host = self.read_events()[-1]["state"]["agent"]["state"]
+            if host["phase"] == "idle" and not host["pending"]:
+                break
+            time.sleep(0.05)
+
+    def test_opencode_catalog_lists_variants_and_chooses_tiers(self):
+        env = {**os.environ, **self.opencode_env("default")}
+        listed = subprocess.check_output([BIN, "models", "opencode"], env=env, text=True)
+        self.assertEqual(listed.splitlines(), [
+            "fixture/big (Fixture Big)  low  medium  high",
+            "fixture/small (Fixture Small)  low (fixed)",
+            "fixture/plain (Fixture Plain)  effort unreported",
+        ])
+        catalog = json.loads(subprocess.check_output([BIN, "models", "opencode", "--json"], env=env))
+        self.assertEqual([(row["provider"], row["id"], row["variants"]) for row in catalog], [
+            ("fixture", "big", ["low", "medium", "high"]), ("fixture", "small", ["low"]),
+            ("fixture", "plain", [])])
+        terminal = self.open("choose", "opencode", env=env)
+        terminal.expect("Tier numbers in order")
+        terminal.send(b"3\r")  # OpenCode lists no variants for it.
+        terminal.expect("Choose distinct numbered models")
+        terminal.send(b"1 2\r")
+        terminal.expect("aed run opencode --tiers 'fixture/big,fixture/small'")
+        terminal.finish(0, restored=False)
+
+    def test_opencode_governs_tools_approvals_and_interrupt(self):
+        terminal = self.open("run", "opencode", "--tiers", "fixture/big,small", "--initial", "0",
+                             "--grace", "1.5", "--cycle", "30", "--idle-drain", "0",
+                             "--events", str(self.event_path), env=self.opencode_env("main"))
+        terminal.expect("LIVE · OPENCODE")
+        terminal.prompt("first confidential prompt")
+        terminal.expect("OPENCODE APPROVAL")
+        terminal.expect("printf fixture-only")
+        terminal.send(b"y")
+        terminal.expect("sleep 60")  # The second approval arrives after the change.
+        terminal.send(b"\x1b")
+        terminal.expect("Turn interrupted.")
+        self.opencode_hosts()
+        terminal.send(b"q")
+        terminal.finish(0)
+        events = self.read_events()
+        agents = [row["state"]["agent"] for row in events]
+        final = agents[-1]
+        host = final["state"]
+        self.assertEqual(host["confirmed"], {"model": "fixture/small", "effort": "low"})
+        self.assertEqual((host["observed_model"], host["observed_effort"]), ("fixture/small", "low"))
+        self.assertEqual(host["applies_at"], "next_model_call")
+        self.assertEqual(host["host_version"], "2.4.1-fixture")
+        self.assertEqual(host["unguarded_switches"], 0)
+        self.assertFalse(host["observed_mismatch"])
+        self.assertIsNone(host["host_issue"])
+        self.assertEqual(final["turn_result"], "interrupted")
+        # OpenCode confirmed the new tier while the turn was still working,
+        # and the step after it used it.
+        self.assertTrue(any(agent["state"]["phase"] in ("running", "approval")
+                            and agent["state"]["confirmed"]["model"] == "fixture/small"
+                            for agent in agents))
+        self.assertTrue(any(agent["state"]["phase"] in ("running", "approval")
+                            and agent["state"]["observed_model"] == "fixture/small"
+                            for agent in agents))
+        self.assertTrue(any(agent["state"]["phase"] == "approval" for agent in agents))
+        self.assertTrue(any((agent["state"]["host_issue"] or {}).get("native") == "provider.rate-limit"
+                            and agent["state"]["host_issue"]["kind"] == "rate_limit"
+                            for agent in agents))
+        # Usage keeps OpenCode's own field names and where it reported them.
+        self.assertEqual(final["usage_latest"], {
+            "source": "session.step.ended.tokens", "input": 10, "output": 2, "reasoning": 0,
+            "cache.read": 5, "cache.write": 0})
+        self.assertEqual(final["usage_total"], {
+            "source": "session.usage.updated.tokens", "input": 20, "output": 4, "reasoning": 0,
+            "cache.read": 5, "cache.write": 0})
+        self.assertEqual((final["resource_request_count"], final["status_read_count"]), (1, 1))
+        self.assertEqual(events[-1]["state"]["strokes"], 0)
+        log = self.event_path.read_text()
+        self.assertNotIn("confidential", log)
+        self.assertNotIn("fixture private reason", log)
+
+        session_id = self.session_file.read_text()
+        listed = json.loads(subprocess.check_output([BIN, "sessions", "--json"], env={
+            **os.environ, **self.env}))
+        self.assertEqual([(row["host"], row["native_id"]) for row in listed],
+                         [("opencode", session_id)])
+        terminal = self.open("run", "opencode", "--resume",
+                             env={**self.opencode_env("resume"), "AED_TEST_SESSION": session_id})
+        terminal.expect("LIVE · OPENCODE")
+        terminal.send(b"\x03")
+        terminal.finish(130)
+
+    def test_opencode_settings_it_did_not_apply_are_never_reported_as_applied(self):
+        for scenario, notice in (
+            ("mismatch", "OpenCode applied fixture/big / medium, not fixture/big / high"),
+            ("refuse", "Settings rejected. Model switch: variant unavailable"),
+        ):
+            with self.subTest(scenario=scenario):
+                self.event_path.unlink(missing_ok=True)
+                terminal = self.open("run", "opencode", "--initial", "62", "--cycle", "3600",
+                                     "--events", str(self.event_path),
+                                     env=self.opencode_env(scenario))
+                terminal.expect("LIVE · OPENCODE")
+                for shown in ("68%", "74%"):
+                    time.sleep(PUMP_REFILL)
+                    terminal.send(b" ")
+                    terminal.expect(shown)
+                terminal.expect(notice)
+                terminal.send(b"q")
+                terminal.finish(0)
+                hosts = [row["state"]["agent"]["state"] for row in self.read_events()]
+                self.assertTrue(all(host["confirmed"] == {"model": "fixture/big", "effort": "medium"}
+                                    for host in hosts))
+                self.assertEqual(hosts[-1]["requested"], {"model": "fixture/big", "effort": "high"})
+                self.assertTrue(hosts[-1]["transition_rejected"] and hosts[-1]["pending"])
+
+    def test_opencode_restores_a_model_it_did_not_select(self):
+        terminal = self.open("run", "opencode", "--cycle", "3600", "--events", str(self.event_path),
+                             env=self.opencode_env("foreign"))
+        terminal.expect("LIVE · OPENCODE")
+        terminal.expect("OpenCode selected fixture/small / low without AED")
+        self.opencode_hosts()
+        terminal.send(b"q")
+        terminal.finish(0)
+        hosts = [row["state"]["agent"]["state"] for row in self.read_events()]
+        self.assertEqual(hosts[-1]["unguarded_switches"], 1)
+        self.assertEqual(hosts[-1]["confirmed"], {"model": "fixture/big", "effort": "high"})
+        self.assertTrue(any(host["confirmed"]["model"] == "fixture/small" for host in hosts))
+
+    def test_opencode_interrupts_a_running_turn_before_it_closes(self):
+        # OpenCode would resume a turn cut off by shutdown at its next start.
+        record = Path(self.tmp, "opencode-interrupted")
+        terminal = self.open("run", "opencode", env={**self.opencode_env("close"),
+                                                     "AED_TEST_OPENCODE_INTERRUPTED": str(record)})
+        terminal.expect("LIVE · OPENCODE")
+        terminal.prompt("a long task")
+        terminal.expect("fixture working")
+        terminal.send(b"\x03")
+        terminal.finish(130)
+        self.assertEqual(record.read_text(), "interrupted")
+
+    def test_opencode_governs_turns_it_starts_by_itself(self):
+        terminal = self.open("run", "opencode", "--cycle", "3600", "--events", str(self.event_path),
+                             env=self.opencode_env("self"))
+        terminal.expect("LIVE · OPENCODE")
+        terminal.expect("OPENCODE APPROVAL")
+        terminal.expect("printf self")
+        terminal.send(b"y")
+        terminal.expect("Turn complete.")
+        self.opencode_hosts()
+        terminal.send(b"q")
+        terminal.finish(0)
+        agents = [row["state"]["agent"] for row in self.read_events()]
+        self.assertTrue(any(agent["state"]["phase"] == "approval" for agent in agents))
+        self.assertTrue(any(agent["state"]["phase"] == "running" for agent in agents))
+        self.assertEqual(agents[-1]["turn_result"], "completed")
+        # With the deck exhausted, AED interrupts such a turn at once.
+        record = Path(self.tmp, "opencode-interrupted")
+        terminal = self.open("run", "opencode", "--initial", "0", "--grace", "0.5",
+                             "--idle-drain", "100", "--cycle", "30",
+                             env={**self.opencode_env("self-exhausted"),
+                                  "AED_TEST_OPENCODE_INTERRUPTED": str(record)})
+        terminal.expect("LIVE · OPENCODE")
+        terminal.expect("OpenCode started this turn itself")
+        terminal.expect("turn interrupted")
+        self.wait_for(record.exists)
+        terminal.send(b"q")
+        terminal.finish(0)
+
+    def test_opencode_rereads_a_selection_that_raced_its_confirmation(self):
+        terminal = self.open("run", "opencode", "--initial", "62", "--cycle", "3600",
+                             "--events", str(self.event_path), env=self.opencode_env("race"))
+        terminal.expect("LIVE · OPENCODE")
+        for shown in ("68%", "74%"):
+            time.sleep(PUMP_REFILL)
+            terminal.send(b" ")
+            terminal.expect(shown)
+        terminal.expect("OpenCode selected fixture/small / low without AED")
+        time.sleep(1)
+        self.opencode_hosts()
+        terminal.send(b"q")
+        terminal.finish(0)
+        hosts = [row["state"]["agent"]["state"] for row in self.read_events()]
+        # The stale read did not hide the selection: AED saw it and undid it.
+        self.assertTrue(any(host["confirmed"]["model"] == "fixture/small" for host in hosts))
+        self.assertEqual(hosts[-1]["confirmed"], {"model": "fixture/big", "effort": "high"})
+        self.assertEqual(hosts[-1]["unguarded_switches"], 1)
+        self.assertFalse(hosts[-1]["transition_rejected"])
+
+    def test_opencode_closes_a_session_moved_elsewhere(self):
+        terminal = self.open("run", "opencode", env=self.opencode_env("move"))
+        terminal.expect("LIVE · OPENCODE")
+        terminal.finish(1)
+        self.assertIn(b"OpenCode moved the session to /fixture/elsewhere",
+                      ANSI.sub(b"", terminal.raw))
+
+    def test_opencode_refuses_plugins_it_cannot_govern(self):
+        terminal = self.open("run", "opencode", env=self.opencode_env("plugin"))
+        terminal.expect("OpenCode loaded plugins AED cannot govern (/fixture/plugin)")
+        terminal.finish(1, restored=False)
+        # A plugin OpenCode loads later closes the session.
+        terminal = self.open("run", "opencode", env=self.opencode_env("plugin-later"))
+        terminal.expect("LIVE · OPENCODE")
+        terminal.finish(1)
+        self.assertIn(b"(/fixture/plugin); closing the managed session", ANSI.sub(b"", terminal.raw))
 
     def test_exited_host_with_inherited_stdout_is_detected_and_reaped(self):
         marker = Path(self.tmp, "descendant")
@@ -1829,5 +2493,7 @@ if __name__ == "__main__":
         claude_fixture()
     elif host == "pi":
         pi_fixture()
+    elif host == "opencode":
+        opencode_fixture()
     else:
         unittest.main()

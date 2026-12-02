@@ -14,6 +14,17 @@ The first version, not yet released.
 - Set a slower deck for long sessions with `[deck]` in the configuration
   file, or per preset: `cycle`, `grace` and `idle_drain` apply to new
   managed sessions, and a flag given for the run still takes precedence.
+- Govern an OpenCode session with `aed run opencode`, `aed models opencode`
+  and `aed choose opencode` (experimental). AED starts OpenCode's own
+  server privately on loopback, refuses to govern while any plugin other
+  than OpenCode's built-in ones is loaded, denies subagents and moves in
+  the session's own rules, hosts its tools over OpenCode's client MCP
+  connection and confirms each model and variant by reading the session.
+  Turns OpenCode starts by itself are governed like the operator's, and a
+  running turn is interrupted before AED closes, so OpenCode does not
+  resume it later outside the deck.
+  Tested against fixtures and the real OpenCode 2.4.1 server with a local
+  stand-in, not with a real model.
 - When a demo closes, it prints how long the deck held each model and
   effort, the time spent critical and the operator's action count, so a
   person can compare instruments by trying each with the same settings.

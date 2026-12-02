@@ -54,6 +54,18 @@ pub struct NativeEnvironment {
 
 impl NativeEnvironment {
     pub fn resolve(selected: Option<&Path>, variable: &str, default: &str) -> Result<Self> {
+        Self::resolve_with(selected, variable, None, default)
+    }
+
+    /// As `resolve`, for a host whose built-in location can move with the
+    /// environment, such as an XDG base directory: `located` when given,
+    /// otherwise `default` under the home directory.
+    pub fn resolve_with(
+        selected: Option<&Path>,
+        variable: &str,
+        located: Option<PathBuf>,
+        default: &str,
+    ) -> Result<Self> {
         if let Some(path) = selected {
             anyhow::ensure!(path.is_dir(), "--host-home must name an existing directory");
         }
@@ -63,7 +75,10 @@ impl NativeEnvironment {
             .or_else(|| inherited.map(PathBuf::from));
         let home = match &custom {
             Some(path) => std::path::absolute(path)?,
-            None => platform::home()?.join(default),
+            None => match located {
+                Some(path) => path,
+                None => platform::home()?.join(default),
+            },
         };
         Ok(Self {
             home: home.canonicalize().unwrap_or(home),
@@ -138,11 +153,11 @@ pub fn dir() -> Result<PathBuf> {
 }
 
 fn file_name(host: &str, session_id: &str) -> Result<String> {
-    if !matches!(host, "claude" | "codex" | "pi")
+    if !matches!(host, "claude" | "codex" | "pi" | "opencode")
         || session_id.is_empty()
         || !session_id
             .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
     {
         bail!("invalid session ID {session_id:?}");
     }
@@ -390,6 +405,8 @@ mod tests {
         assert_eq!(&id[14..15], "4");
         assert!(file_name("claude", &id).is_ok());
         assert!(file_name("claude", "../escape").is_err());
+        // OpenCode's own session IDs.
+        assert!(file_name("opencode", "ses_dca996031ffer2Jt3CAkbiWRjS").is_ok());
     }
 
     #[test]

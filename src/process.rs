@@ -27,7 +27,7 @@ const MESSAGE_LIMIT: u64 = 8 * 1024 * 1024;
 /// agent's lineage, or hold credentials for messaging it. Terminal
 /// capabilities, native configuration, authentication, providers, proxies
 /// and the rest of the execution environment are inherited.
-const INHERITED_IDENTITY: [&str; 21] = [
+const INHERITED_IDENTITY: [&str; 22] = [
     // Herdr's pane integration reports through these.
     "HERDR_PANE_ID",
     "HERDR_TAB_ID",
@@ -55,6 +55,8 @@ const INHERITED_IDENTITY: [&str; 21] = [
     "PI_PROVIDER",
     "PI_MODEL",
     "PI_REASONING_LEVEL",
+    // OpenCode sets this for the commands its shell tool runs.
+    "OPENCODE_SESSION_ID",
 ];
 
 /// The process groups of the hosts this process owns, for the shutdown

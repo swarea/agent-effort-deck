@@ -64,11 +64,11 @@ const CLOSED: &str = "The session closed in AED.";
 
 fn endpoint(host: &str, native_id: &str) -> Result<PathBuf> {
     ensure!(
-        matches!(host, "claude" | "codex" | "pi")
+        matches!(host, "claude" | "codex" | "pi" | "opencode")
             && !native_id.is_empty()
             && native_id
                 .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-'),
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'),
         "invalid session {host}:{native_id}"
     );
     Ok(transport::directory()?.join(format!("{host}-{native_id}{}", transport::SUFFIX)))

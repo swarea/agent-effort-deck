@@ -28,8 +28,9 @@ interface, so your interaction changes what the agent actually runs on.
 >   ended its first turn; a completed Windows turn is still to be seen.
 > - **macOS:** Apple silicon and Intel pass the full terminal test suite
 >   in CI; not yet operated by hand or with a real agent.
-> - **Pi is experimental:** tested with protocol fixtures and the real Pi
->   1.7.0 binary against a local stand-in provider, never with a real model.
+> - **Pi and OpenCode are experimental:** each is tested with protocol
+>   fixtures and its real binary (Pi 1.7.0, OpenCode 2.4.1) against a local
+>   stand-in provider, never with a real model.
 >
 > [Compatibility](docs/compatibility.md) separates what is tested, what was
 > observed with real agents, and what the hosts do not let AED observe.
@@ -149,6 +150,7 @@ aed run claude                         # use the current native model
 aed run claude --tiers sonnet,haiku --instrument stove
 aed run codex --tiers MODEL,MODEL       # IDs from aed models codex
 aed run pi --tiers PROVIDER/MODEL,...  # experimental; IDs from aed models pi
+aed run opencode --tiers PROVIDER/MODEL,...  # experimental; aed models opencode
 aed sessions                           # resumable managed sessions
 aed run claude --resume                # latest in this directory and native home
 aed run claude --fork-native SESSION   # carry a closed conversation into a new deck
@@ -188,18 +190,19 @@ terminal's foreground color, as does `NO_COLOR`. You can also disable
 animation with `--reduced-motion` or mouse reporting with `--no-mouse`.
 [40×16 compact Stove](docs/compact.gif) · [31×14 Stove with a separate damper control](docs/stove-narrow.gif)
 
-| | Claude Code | Codex | Pi (experimental) |
-| --- | --- | --- | --- |
-| A new target applies from | the next model call, also inside a running turn | the next turn | the next model request, also inside a running run |
-| AED confirms it through | the host's applied settings | the host's settings notification | the host's state, read after each change |
-| Each response reports the model that served it | yes | only when the host reroutes | the model and thinking level Pi used, and the provider's model name when it reports one |
-| Effort as executed by the backend | not observable | not observable | not observable |
-| Model switches from other sources | refused | not offered to the agent | no other extension is loaded; settings are re-read after each run |
-| Resume with the same deck | yes | yes | yes |
+| | Claude Code | Codex | Pi (experimental) | OpenCode (experimental) |
+| --- | --- | --- | --- | --- |
+| A new target applies from | the next model call, also inside a running turn | the next turn | the next model request, also inside a running run | the next model request, also inside a running turn |
+| AED confirms it through | the host's applied settings | the host's settings notification | the host's state, read after each change | the session, read after each change |
+| Each response reports the model that served it | yes | only when the host reroutes | the model and thinking level Pi used, and the provider's model name when it reports one | the model and variant OpenCode selected for each step |
+| Effort as executed by the backend | not observable | not observable | not observable | not observable |
+| Model switches from other sources | refused | not offered to the agent | no other extension is loaded; settings are re-read after each run | no plugin but OpenCode's own is loaded and subagents are denied; a selection AED did not make is counted and undone |
+| Resume with the same deck | yes | yes | yes | yes |
 
-`aed models claude`, `aed models codex` and `aed models pi` list the
-advertised models and effort levels; Pi's are its thinking levels, and
-its models are named `provider/id`. Each host starts with one model from
+`aed models claude`, `aed models codex`, `aed models pi` and
+`aed models opencode` list the advertised models and effort levels; Pi's
+are its thinking levels and OpenCode's its variants, and both name models
+`provider/id`. Each host starts with one model from
 the current native configuration. Choose an ordered list with `--tiers`
 to add model transitions. One reported effort is sufficient for a tier.
 AED requires the host to report at least one governable effort for the
@@ -207,15 +210,16 @@ model.
 
 Use `--host-home DIRECTORY` with `run` or `models` to select an existing
 native configuration directory for that invocation. AED also honors
-`CLAUDE_CONFIG_DIR`, `CODEX_HOME` and Pi's `PI_CODING_AGENT_DIR`. To
+`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, Pi's `PI_CODING_AGENT_DIR` and
+OpenCode's `OPENCODE_CONFIG_DIR`. To
 resume, select the same native home as before. If a provider refuses a saved tier, resume with
 `--tiers` to replace it without refilling the deck. Codex uses your
 native sandbox, approval, and reviewer settings.
 
 ## Save a deck policy
 
-`aed run claude`, `aed run codex` and `aed run pi` start on the effective
-native model.
+`aed run claude`, `aed run codex`, `aed run pi` and `aed run opencode`
+start on the effective native model.
 For a reusable multi-tier deck, add a preset to
 `$XDG_CONFIG_HOME/aed/config.toml`. The default is
 `~/.config/aed/config.toml` on Unix and `%APPDATA%\aed\config.toml` on
@@ -266,8 +270,8 @@ and Ctrl+C always closes the session. In the composer, keys that type or
 edit text stay text; an instrument key that types nothing, such as F2,
 still works the instrument. Hints on screen follow the bindings.
 
-`aed choose claude`, `aed choose codex` or `aed choose pi` opens an
-optional numbered catalog. Enter model numbers in the order you want to govern them.
+`aed choose claude`, `aed choose codex`, `aed choose pi` or
+`aed choose opencode` opens an optional numbered catalog. Enter model numbers in the order you want to govern them.
 `--save NAME` appends a new preset while retaining your existing
 preferences. The selector shows what the host advertises; whether your
 account can run a model is known only once the host accepts it.
@@ -339,6 +343,16 @@ loads AED's own extension and no other: your Pi extensions, including
 Pi's built-in MCP support, are not loaded while AED governs it. The
 extension asks you before every tool call except Pi's `read` and `ls`
 inside the working directory. Your `APPEND_SYSTEM.md` still applies.
+
+A managed OpenCode session runs on OpenCode's own server, started privately
+for AED with your configuration, providers and sign-in. AED denies every
+plugin but OpenCode's built-in ones and will not govern while one is
+loaded; if a policy in your OpenCode configuration allows a plugin, AED
+says which and stops. The session's own rules deny subagents, the
+agent's questions and moving the session, and your permission rules
+decide the rest: whatever asks reaches AED as a one-time approval.
+Automations are off. AED interrupts a running turn before it closes, so
+OpenCode does not resume it later on its own.
 
 `--events PATH` writes a local log of deck and host transitions with
 per-call token counts, without prompts or replies. Session records live in

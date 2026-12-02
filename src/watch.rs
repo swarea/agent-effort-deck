@@ -31,10 +31,15 @@ pub fn find(id: Option<&str>) -> Result<Record> {
     }
 
     let cwd = std::env::current_dir()?;
-    let environments = [crate::Host::Claude, crate::Host::Codex, crate::Host::Pi]
-        .map(|host| Ok((host.name(), host.environment(None)?)))
-        .into_iter()
-        .collect::<Result<Vec<_>>>()?;
+    let environments = [
+        crate::Host::Claude,
+        crate::Host::Codex,
+        crate::Host::Pi,
+        crate::Host::OpenCode,
+    ]
+    .map(|host| Ok((host.name(), host.environment(None)?)))
+    .into_iter()
+    .collect::<Result<Vec<_>>>()?;
     let mut candidates: Vec<_> = records
         .into_iter()
         .filter(|record| {
