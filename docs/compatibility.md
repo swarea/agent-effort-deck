@@ -84,10 +84,12 @@ with a local stand-in in place of the provider (see the dated entry).
 | Windows Server 2025 x64, MSVC (CI) | `scripts/check.sh` with the native ConPTY fixtures, and a ZIP snapshot |
 | Operating from another pane (`aed control`) | Observed on Linux with Unix sockets. Tested on Windows with named-pipe discovery, pairing, strokes, detach and reconnect. |
 
-The native Windows job owns the host before AED resumes its initial
-thread. A forced AED termination between suspended process creation and
-job assignment can leave a suspended host. The crash fixture exercises
-cleanup after the host has launched.
+On Windows each host is created suspended inside a job that AED itself
+belongs to, then moved into a job of its own before its first thread
+runs. A forced AED termination at any point therefore ends the host with
+AED. The crash fixture exercises cleanup after the host has launched; 30
+terminations at random moments during launch on Windows 11 left no host
+running, a smoke check rather than proof of the short window.
 
 Whether a held key in a particular outer terminal arrives as repeat events
 through Herdr has not been checked by hand.

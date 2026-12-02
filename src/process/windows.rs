@@ -8,7 +8,7 @@ use std::{
     process::{Child, Command, Stdio},
     ptr::{null, null_mut},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
@@ -28,8 +28,8 @@ use windows_sys::Win32::{
         },
         Pipes::CreatePipe,
         Threading::{
-            CREATE_NO_WINDOW, CREATE_SUSPENDED, GetProcessIdOfThread, OpenThread, ResumeThread,
-            THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
+            CREATE_NO_WINDOW, CREATE_SUSPENDED, GetCurrentProcess, GetProcessIdOfThread,
+            OpenThread, ResumeThread, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
         },
     },
 };
@@ -140,7 +140,25 @@ fn pipe() -> io::Result<(File, File)> {
     }
 }
 
+/// Puts AED in a job of its own that ends every member when AED's last
+/// handle to it closes, as AED exits. Windows creates a job member's child
+/// inside the same job, so each host belongs to it from creation, before
+/// its own job can be assigned. If AED dies between the two, the host
+/// still ends with AED instead of staying suspended. Nested jobs need
+/// Windows 8; where joining fails, hosts keep their own job only.
+fn join_owner_job() {
+    static OWNER: OnceLock<Option<Job>> = OnceLock::new();
+    OWNER.get_or_init(|| {
+        let job = Job::new().ok()?;
+        // SAFETY: The job handle is live and the pseudo-handle names this process.
+        let joined =
+            unsafe { AssignProcessToJobObject(job.0.as_raw_handle(), GetCurrentProcess()) } != 0;
+        joined.then_some(job)
+    });
+}
+
 pub fn spawn(command: &mut Command) -> io::Result<(Child, Job, File, File)> {
+    join_owner_job();
     let job = Job::new()?;
     let (child_in, stdin) = pipe()?;
     let (stdout, child_out) = pipe()?;
