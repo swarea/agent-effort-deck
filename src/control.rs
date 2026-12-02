@@ -427,7 +427,13 @@ fn plain(text: impl Into<String>) -> Line {
 #[cfg(unix)]
 /// `aed control`: operate a session's instrument from this terminal.
 pub fn run(id: Option<&str>, appearance: &Appearance, mouse: bool) -> Result<i32> {
-    let record = crate::watch::find(id)?;
+    // A session is recorded, and so can be found, once its first turn has
+    // started; before that the host has nothing to resume.
+    let record = crate::watch::find(id).map_err(|error| {
+        anyhow::anyhow!(
+            "{error:#}. A new session can be operated from another pane after its first prompt"
+        )
+    })?;
     let (host, native_id) = (record.host.as_str(), record.native_id.as_str());
     if store::holder(host, native_id).is_none() {
         bail!(

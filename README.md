@@ -108,8 +108,8 @@ process. Outside the composer, **Esc** interrupts the agent.
 
 **F4** toggles an instrument-focused view with the current host status.
 To keep the conversation in one pane and the instrument in another, run
-`aed control` in the second pane and enter the code the session pane
-shows. The second pane works the same instrument and shows its gauge,
+`aed control` in the second pane once the first prompt is sent, and
+enter the code the session pane shows. The second pane works the same instrument and shows its gauge,
 while prompts and approvals stay with the session.
 [How the second pane is paired](docs/how-it-works.md#operating-from-another-pane)
 

@@ -269,9 +269,10 @@ interactive instrument view in the owning AED is available with
 
 `aed control [HOST:ID]` selects a session the same way as `watch` and
 operates its instrument from another terminal. The owning AED keeps the
-only deck, instrument and host connection. Once the session has a native
-ID, it listens on a socket beside the record, readable and writable only
-by its user. A controller sends its terminal size and its instrument
+only deck, instrument and host connection. Once the session's first
+turn has started, it is recorded and listens on a socket beside the
+record, readable and writable only by its user. Before that the host has
+nothing to resume, so a new session cannot be selected yet. A controller sends its terminal size and its instrument
 input. The owner applies that input to the same instrument at the
 controller's own input spacing and renders the focused view at the
 controller's size. The controller draws those lines in its own palette.
