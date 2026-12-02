@@ -3,6 +3,7 @@
 
 import contextlib
 import errno
+import faulthandler
 import json
 import os
 from pathlib import Path
@@ -746,12 +747,25 @@ class Terminal:
         if self.pid:
             os.kill(self.pid, signal.SIGKILL)
             os.waitpid(self.pid, 0)
+        # macOS can block closing a terminal while its output is unread.
+        os.set_blocking(self.fd, False)
+        with contextlib.suppress(OSError):
+            while os.read(self.fd, 65536):
+                pass
         os.close(self.fd)
 
 
 class SessionTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = self.enterContext(tempfile.TemporaryDirectory())
+        # A stalled test reports where it stalled instead of holding CI.
+        # A signal cannot do this: macOS blocked uninterruptibly closing a
+        # pseudo-terminal.
+        faulthandler.dump_traceback_later(120, exit=True)
+        self.addCleanup(faulthandler.cancel_dump_traceback_later)
+        # macOS's per-user temporary directory is too long for the socket
+        # paths these tests expect beside the session records.
+        base = "/tmp" if sys.platform == "darwin" else None
+        self.tmp = self.enterContext(tempfile.TemporaryDirectory(dir=base))
         for host in ("codex", "claude", "pi"):
             Path(self.tmp, host).symlink_to(Path(__file__).resolve())
         env_path = str(Path(self.tmp)) + ":" + os.environ["PATH"]
