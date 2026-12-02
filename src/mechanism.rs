@@ -559,7 +559,7 @@ fn accumulator(
     } else if stored_percent > 0.05 {
         Line::new(
             Tone::Quiet,
-            format!("shut · leaks {:.1}/s", stored_percent / leak_seconds),
+            format!("leaks {:.1}/s", stored_percent / leak_seconds),
         )
     } else {
         Line::new(Tone::Quiet, "shut")
