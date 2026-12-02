@@ -153,6 +153,14 @@ def summarise(header, rows):
     strokes = rows[-1]["state"].get("strokes", 0) - rows[0]["state"].get("strokes", 0)
     # Actions from a paired controller pane are part of strokes as well.
     remote = rows[-1]["state"].get("remote_strokes", 0) - rows[0]["state"].get("remote_strokes", 0)
+    # Each kind of operator action per pane; logs older than this field omit it.
+    operations = {}
+    for pane in ("local", "remote"):
+        last = (rows[-1]["state"].get("operations") or {}).get(pane) or {}
+        first = (rows[0]["state"].get("operations") or {}).get(pane) or {}
+        counts = {kind: n - first.get(kind, 0) for kind, n in last.items() if n - first.get(kind, 0)}
+        if counts:
+            operations[pane] = counts
     actions_by_activity = defaultdict(int)
     for before, after in zip(rows, rows[1:]):
         count = after["state"].get("strokes", 0) - before["state"].get("strokes", 0)
@@ -174,6 +182,7 @@ def summarise(header, rows):
         "duration_s": round(duration, 2),
         "operator_actions": strokes,
         "operator_actions_from_controller": remote,
+        "operations": operations,
         "operator_actions_by_activity": dict(actions_by_activity),
         "operator_actions_per_minute": round(strokes / (duration / 60), 2),
         "residency_share": {view: share(table) for view, table in residency.items() if table},
@@ -310,6 +319,8 @@ def main(argv):
     print(f'{summary["duration_s"]} s · {summary["operator_actions"]} operator actions '
           f'({summary["operator_actions_per_minute"]}/min)'
           + (f', {remote} from a controller pane' if remote else ''))
+    for pane, counts in summary["operations"].items():
+        print(f"  {pane}: " + ", ".join(f"{kind} {n}" for kind, n in sorted(counts.items())))
     if summary["operator_actions_by_activity"]:
         print("  actions: " + ", ".join(f"{activity} {n}" for activity, n in summary["operator_actions_by_activity"].items()))
     for view, table in summary["residency_share"].items():

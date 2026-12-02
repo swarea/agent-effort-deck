@@ -449,9 +449,14 @@ fn run() -> Result<i32> {
             let machine = matches!(&args[1..], [arg] if arg == "--json");
             ensure!(args.len() == 1 || machine, "usage: aed sessions [--json]");
             let records = store::list()?;
+            let unstarted = if machine {
+                Vec::new()
+            } else {
+                control::unstarted()
+            };
             if machine {
                 println!("{}", serde_json::to_string_pretty(&records)?);
-            } else if records.is_empty() {
+            } else if records.is_empty() && unstarted.is_empty() {
                 println!("No managed sessions. Start one with aed run claude or aed run codex.");
             } else {
                 for record in records {
@@ -476,6 +481,11 @@ fn run() -> Result<i32> {
                             |environment| format!("  [{}]", environment.home.display()),
                         ),
                     );
+                }
+                // Open instances that cannot be resumed yet still accept a
+                // controller.
+                for instance in unstarted {
+                    println!("{instance}  open in AED; aed control can pair with it");
                 }
             }
             return Ok(0);

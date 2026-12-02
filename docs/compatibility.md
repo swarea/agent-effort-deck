@@ -50,6 +50,7 @@ confirmation is missing.
 | Static Linux archive (`x86_64-unknown-linux-musl`) | Tested by `scripts/package.sh`: runs outside the checkout with an empty environment |
 | Static Linux archive (`aarch64-unknown-linux-musl`) | Cross-built and packaged; not run |
 | macOS, native Windows | Not verified |
+| Operating from another pane (`aed control`) | Unix only; on Windows the build type-checks and the command reports that it needs a Unix platform |
 
 Whether a held key in a particular outer terminal arrives as repeat events
 through Herdr has not been checked by hand.

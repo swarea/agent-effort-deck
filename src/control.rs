@@ -73,14 +73,45 @@ pub fn socket_path(host: &str, native_id: &str) -> Result<PathBuf> {
 
 /// Sockets live in the user's runtime directory, which is private, short
 /// and cleared at logout, or beside the session records without one.
+/// When neither leaves room for a socket path, a private directory under
+/// the system's temporary directory takes them.
 fn socket_dir() -> Result<PathBuf> {
-    match std::env::var_os("XDG_RUNTIME_DIR")
+    // "claude-" or "codex-", a 36-character ID, ".control" and a separator.
+    let fits = |dir: &std::path::Path| dir.as_os_str().len() + 52 <= SOCKET_PATH_LIMIT;
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute() && dir.is_dir())
+        .map(|dir| dir.join("aed"))
+        .filter(|dir| fits(dir))
     {
-        Some(runtime) => Ok(runtime.join("aed")),
-        None => store::dir(),
+        return Ok(runtime);
     }
+    let state = store::dir()?;
+    if fits(&state) {
+        return Ok(state);
+    }
+    #[cfg(unix)]
+    // SAFETY: getuid has no preconditions.
+    let user = unsafe { libc::getuid() };
+    #[cfg(not(unix))]
+    let user = 0;
+    Ok(std::env::temp_dir().join(format!("aed-{user}")))
+}
+
+/// A socket directory must belong to this user and admit no one else, so
+/// another user cannot place or read a socket there.
+#[cfg(unix)]
+fn ensure_private(dir: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::symlink_metadata(dir).with_context(|| format!("read {}", dir.display()))?;
+    // SAFETY: getuid has no preconditions.
+    let user = unsafe { libc::getuid() };
+    ensure!(
+        metadata.is_dir() && metadata.uid() == user && metadata.mode() & 0o077 == 0,
+        "{} is not a private directory of this user; AED will not use it for sockets",
+        dir.display()
+    );
+    Ok(())
 }
 
 /// The longest socket path every supported platform accepts.
@@ -195,6 +226,9 @@ struct Peer {
     clock: Option<(u64, Instant)>,
     last_at: Option<Instant>,
     sent: Option<Vec<Line>>,
+    /// The layout of controls the owner now hit-tests this pane's clicks
+    /// against; the controller names the one it was looking at.
+    layout: u64,
 }
 
 #[cfg(unix)]
@@ -262,6 +296,7 @@ impl Server {
                 .mode(0o700)
                 .create(dir)
                 .with_context(|| format!("create {}", dir.display()))?;
+            ensure_private(dir)?;
         }
         match fs::remove_file(&path) {
             Ok(()) => {}
@@ -355,6 +390,7 @@ impl Server {
             clock: None,
             last_at: None,
             sent: None,
+            layout: 0,
         });
     }
 
@@ -394,6 +430,8 @@ impl Server {
                     {
                         peer.stage = Stage::Pairing(code);
                         peer.since = now;
+                        // The controller times its wait from this moment.
+                        peer.wire.send(&json!({"pair": "shown"}));
                     } else {
                         closing = true;
                     }
@@ -428,10 +466,12 @@ impl Server {
                 peer.preferences = serde_json::from_value(view.clone()).ok();
                 continue;
             }
-            // A click placed on a layout of another size would land on
+            // A click placed on a layout of another size, or on controls
+            // that have moved since the frame it was aimed at, would land on
             // whatever is now at that cell.
             if message.get("mouse").is_some()
-                && message["size"] != json!([peer.size.0, peer.size.1])
+                && (message["size"] != json!([peer.size.0, peer.size.1])
+                    || message["layout"].as_u64() != Some(peer.layout))
             {
                 continue;
             }
@@ -460,7 +500,7 @@ impl Server {
 
     /// Sends the controller its view when it has changed and the previous
     /// one has been written. A slow reader skips frames, never input.
-    pub fn send_frame(&mut self, lines: Vec<Line>) {
+    pub fn send_frame(&mut self, lines: Vec<Line>, layout: u64) {
         let Some(peer) = self
             .peer
             .as_mut()
@@ -468,6 +508,7 @@ impl Server {
         else {
             return;
         };
+        peer.layout = layout;
         if !peer.wire.outbox.is_empty() {
             let _ = peer.wire.flush();
             return;
@@ -475,7 +516,8 @@ impl Server {
         if peer.sent.as_ref() == Some(&lines) {
             return;
         }
-        peer.wire.send(&json!({ "frame": &lines }));
+        peer.wire
+            .send(&json!({ "frame": &lines, "layout": layout }));
         let _ = peer.wire.flush();
         peer.sent = Some(lines);
     }
@@ -535,7 +577,12 @@ fn remote_input(message: &Value) -> Option<Remote> {
 
 /// The controller's encoding of a terminal event, if the owner would use
 /// it. Mouse input carries the size of the layout it was aimed at.
-fn encode(input: &Event, sent_ms: u64, size: (u16, u16), keys: &Keymap) -> Option<Value> {
+fn encode(
+    input: &Event,
+    sent_ms: u64,
+    (size, layout): ((u16, u16), u64),
+    keys: &Keymap,
+) -> Option<Value> {
     match input {
         Event::FocusLost => Some(json!({"focus_lost": true, "t": sent_ms})),
         Event::Key(key) => {
@@ -558,7 +605,7 @@ fn encode(input: &Event, sent_ms: u64, size: (u16, u16), keys: &Keymap) -> Optio
             };
             Some(json!({
                 "mouse": kind, "column": mouse.column, "row": mouse.row, "t": sent_ms,
-                "size": [size.0, size.1],
+                "size": [size.0, size.1], "layout": layout,
             }))
         }
         _ => None,
@@ -613,24 +660,17 @@ fn probe(path: &std::path::Path) -> Option<Value> {
     message.get("hello").cloned()
 }
 
-/// Finds the session to operate. A session is open from launch, before its
-/// native conversation has anything to resume, so the open sessions are
-/// found through their sockets rather than their records.
+/// Every AED instance open now, as its control socket describes it.
 #[cfg(unix)]
-fn discover(selector: Option<&str>) -> Result<(String, String)> {
-    if let Some((host, id)) = selector.and_then(|selector| selector.split_once(':')) {
-        socket_path(host, id)?;
-        ensure!(
-            store::holder(host, id).is_some(),
-            "{host}:{id} is not open in AED; open it with `aed run {host} --resume {id}`"
-        );
-        return Ok((host.into(), id.into()));
-    }
-    let entries = match fs::read_dir(socket_dir()?) {
+fn open_instances() -> Result<Vec<Instance>> {
+    let dir = socket_dir()?;
+    let entries: Vec<fs::DirEntry> = match fs::read_dir(&dir) {
         Ok(entries) => entries.flatten().collect(),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error).context("read AED sessions"),
     };
+    // Only this user's own directory is trusted to describe sessions.
+    ensure_private(&dir)?;
     let mut open = Vec::new();
     for entry in entries {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -651,6 +691,40 @@ fn discover(selector: Option<&str>) -> Result<(String, String)> {
             });
         }
     }
+    Ok(open)
+}
+
+/// Open instances whose native session has not started a turn, and so has
+/// no record yet, as `HOST:ID (directory)` lines.
+#[cfg(unix)]
+pub fn unstarted() -> Vec<String> {
+    open_instances()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|instance| instance.hello["recorded"] != true)
+        .map(|instance| instance.label())
+        .collect()
+}
+
+#[cfg(not(unix))]
+pub fn unstarted() -> Vec<String> {
+    Vec::new()
+}
+
+/// Finds the session to operate. A session is open from launch, before its
+/// native conversation has anything to resume, so the open sessions are
+/// found through their sockets rather than their records.
+#[cfg(unix)]
+fn discover(selector: Option<&str>) -> Result<(String, String)> {
+    if let Some((host, id)) = selector.and_then(|selector| selector.split_once(':')) {
+        socket_path(host, id)?;
+        ensure!(
+            store::holder(host, id).is_some(),
+            "{host}:{id} is not open in AED; open it with `aed run {host} --resume {id}`"
+        );
+        return Ok((host.into(), id.into()));
+    }
+    let open = open_instances()?;
     let chosen: Vec<&Instance> = match selector {
         Some(id) => open.iter().filter(|open| open.native_id == id).collect(),
         None => open.iter().filter(|open| open.here()).collect(),
@@ -717,8 +791,10 @@ pub fn run(
         let mut sent_size = None;
         let mut ever_paired = false;
         // A code typed quickly waits until the owner will accept it.
-        let mut requested_at = Instant::now();
+        // When the owner showed the code; a code typed sooner waits.
+        let mut shown_at: Option<Instant> = None;
         let mut rejoin = crate::input::Rejoin::new();
+        let mut layout = 0;
         let mut typed: Option<String> = None;
         loop {
             if let Some(code) = signals.exit_code() {
@@ -746,9 +822,11 @@ pub fn run(
                         if hello["busy"] != true {
                             connection.send(&json!({"pair": "request"}));
                             link = Link::Pairing;
-                            requested_at = Instant::now();
+                            shown_at = None;
                             typed = None;
                         }
+                    } else if message["pair"] == "shown" {
+                        shown_at = Some(Instant::now());
                     } else if let Some(reason) = message["closed"].as_str() {
                         closed = Some(reason.replace(char::is_control, " "));
                     } else if message["paired"] == true {
@@ -759,13 +837,16 @@ pub fn run(
                     } else if let Ok(lines) =
                         serde_json::from_value::<Vec<Line>>(message["frame"].clone())
                     {
+                        layout = message["layout"].as_u64().unwrap_or(0);
                         // Only text reaches the terminal, whoever wrote the frame.
                         let lines = lines.into_iter().map(Line::sanitized).collect();
                         screen.draw(size, lines)?;
                     }
                 }
                 if link == Link::Pairing
-                    && requested_at.elapsed() >= SHORTEST_ENTRY + Duration::from_millis(100)
+                    && shown_at.is_some_and(|shown| {
+                        shown.elapsed() >= SHORTEST_ENTRY + Duration::from_millis(100)
+                    })
                     && let Some(code) = typed.take()
                 {
                     connection.send(&json!({ "pair": code }));
@@ -883,9 +964,12 @@ pub fn run(
                         }
                     }
                     Link::Paired => {
-                        if let Some(message) =
-                            encode(&input, start.elapsed().as_millis() as u64, size, &keys)
-                        {
+                        if let Some(message) = encode(
+                            &input,
+                            start.elapsed().as_millis() as u64,
+                            (size, layout),
+                            &keys,
+                        ) {
                             connection.send(&message);
                         }
                     }
@@ -928,7 +1012,7 @@ impl Server {
         match self.0 {}
     }
 
-    pub fn send_frame(&mut self, _lines: Vec<Line>) {
+    pub fn send_frame(&mut self, _lines: Vec<Line>, _layout: u64) {
         match self.0 {}
     }
 }
@@ -958,6 +1042,7 @@ mod tests {
             clock: None,
             last_at: None,
             sent: None,
+            layout: 0,
         }
     }
 
@@ -1006,10 +1091,10 @@ mod tests {
         // The controller sends its own keys as instrument actions only.
         let keys = Keymap::default();
         let quit = Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
-        assert!(encode(&quit, 0, (40, 16), &keys).is_none());
+        assert!(encode(&quit, 0, ((40, 16), 0), &keys).is_none());
         let space = Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
         assert_eq!(
-            encode(&space, 0, (40, 16), &keys).unwrap()["action"],
+            encode(&space, 0, ((40, 16), 0), &keys).unwrap()["action"],
             "operate"
         );
     }
@@ -1102,10 +1187,20 @@ mod tests {
         };
         let (owner_end, mut controller) = UnixStream::pair().unwrap();
         server.peer = Some(peer(owner_end));
-        let click = |size: [u16; 2]| {
-            json!({"mouse": "down", "column": 3, "row": 4, "t": 1, "size": size}).to_string()
+        let click = |size: [u16; 2], layout: u64| {
+            json!({"mouse": "down", "column": 3, "row": 4, "t": 1, "size": size, "layout": layout})
+                .to_string()
         };
-        writeln!(controller, "{}\n{}", click([80, 24]), click([40, 16])).unwrap();
+        // The owner's controls have moved to layout 7 at the same size.
+        server.peer.as_mut().unwrap().layout = 7;
+        writeln!(
+            controller,
+            "{}\n{}\n{}",
+            click([80, 24], 7),
+            click([40, 16], 3),
+            click([40, 16], 7)
+        )
+        .unwrap();
         let events = server.poll(Instant::now());
         assert_eq!(events.len(), 1);
         drop(server);

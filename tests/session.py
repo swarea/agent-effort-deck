@@ -1148,6 +1148,10 @@ class SessionTests(unittest.TestCase):
         self.assertIn("more than one AED session is open here", ambiguous.stderr)
         self.assertIn("codex:thread-1", ambiguous.stderr)
         self.assertIn("not started", ambiguous.stderr)
+        # Neither has a record yet, but both are listed as open.
+        listed = subprocess.check_output([BIN, "sessions"], env={**os.environ, **self.env},
+                                         text=True)
+        self.assertEqual(listed.count("aed control can pair with it"), 2, listed)
 
         controller = self.open("control", "codex:thread-1", env=self.env, rows=16, columns=44)
         controller.expect("Enter the code shown")

@@ -8,6 +8,10 @@ The first version, not yet released.
   after entering the code the session pane shows. Pair before the first
   prompt; the session pane then follows the conversation, and the
   controller waits for a closed session to reopen.
+- `aed sessions` lists open instances that have not started a turn, event
+  logs and trace summaries count each kind of operator action per pane,
+  and a controller click aimed at controls that have since moved is
+  ignored.
 - A stove log catches in one second on a burning fire and three in a cold
   firebox, so keeping the fire going pays.
 - Choose a named look for a session or controller pane with `--look`:

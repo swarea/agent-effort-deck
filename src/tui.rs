@@ -533,6 +533,14 @@ struct View {
     drive_moved: bool,
     model_change: Option<(Instant, String)>,
     strokes: u64,
+    /// Operator actions in this pane by kind, for the event log.
+    operations: std::collections::BTreeMap<&'static str, u64>,
+}
+
+impl View {
+    fn count(&mut self, operation: &'static str) {
+        *self.operations.entry(operation).or_default() += 1;
+    }
 }
 
 impl View {
@@ -659,6 +667,17 @@ struct Controls {
     /// The instrument's second control, such as the stove's damper.
     secondary: Option<(usize, usize, usize)>,
     approval: Option<(Value, bool)>,
+}
+
+impl Controls {
+    /// Identifies where the instrument's controls are drawn, so a click can
+    /// be matched to the layout it was aimed at.
+    fn layout(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (self.pump, self.secondary).hash(&mut hasher);
+        hasher.finish()
+    }
 }
 
 fn hit(region: Option<(usize, usize, usize)>, row: u16, column: u16) -> bool {
@@ -1713,12 +1732,16 @@ impl Recording {
     }
 
     /// `strokes` counts operator actions in this pane and in a paired one.
+    /// Strokes count accepted operator actions in this pane and a paired
+    /// one; operations name each kind of action per pane, since a stroke, a
+    /// swipe and a switch are not the same effort.
     fn sample(
         deck: &Deck,
         gauge: &Gauge,
         agent: Option<&Live>,
-        (local, remote): (u64, u64),
+        (here, paired): (&View, &View),
     ) -> (f64, Value) {
+        let (local, remote) = (here.strokes, paired.strokes);
         let snapshot = deck.snapshot();
         let phase = match snapshot.condition {
             Condition::Available => "available",
@@ -1729,6 +1752,7 @@ impl Recording {
             "mode": agent.map_or("simulation", |agent| agent.state(deck).host),
             "target":snapshot.target, "phase":phase, "strokes":local + remote,
             "remote_strokes":remote,
+            "operations":{"local":here.operations, "remote":paired.operations},
             "promotion":snapshot.promotion, "drain":gauge.drain,
             "instrument":gauge.instrument.name(), "instrument_load":gauge.instrument.load(),
             "agent":agent.map(|agent| json!({
@@ -2023,12 +2047,7 @@ pub fn run(
             };
             if let Some(recording) = &mut recording {
                 recording.write(
-                    Recording::sample(
-                        &deck,
-                        &gauge,
-                        agent.as_deref(),
-                        (view.strokes, remote.strokes),
-                    ),
+                    Recording::sample(&deck, &gauge, agent.as_deref(), (&view, &remote)),
                     recording.start.elapsed().as_millis(),
                     None,
                 )?;
@@ -2061,8 +2080,9 @@ pub fn run(
                     remote_size,
                     animate,
                 );
+                let layout = frame.controls.layout();
                 remote_controls = frame.controls;
-                server.send_frame(frame.lines);
+                server.send_frame(frame.lines, layout);
             }
             let moving = crate::mechanism::frame_interval(
                 &instrument,
@@ -2117,12 +2137,7 @@ pub fn run(
             last_stroke: None,
         };
         (
-            Recording::sample(
-                &deck,
-                &gauge,
-                agent.as_deref(),
-                (view.strokes, remote.strokes),
-            ),
+            Recording::sample(&deck, &gauge, agent.as_deref(), (&view, &remote)),
             recording.start.elapsed().as_millis(),
         )
     });
@@ -2286,6 +2301,7 @@ fn operate_mouse(
                 if instrument.drive(distance / span, hand) && !view.drive_moved {
                     view.strokes += 1;
                     view.drive_moved = true;
+                    view.count(if distance > 0.0 { "swipe" } else { "brake" });
                 }
                 view.crank = Some(mouse.column);
             } else if let Some(from) = view.crank
@@ -2538,7 +2554,12 @@ fn instrument_action(
 ) {
     let chosen = match action {
         Action::Operate => return key_stroke(deck, instrument, view, at),
-        Action::Secondary => return instrument.operate_secondary(),
+        Action::Secondary => {
+            if instrument.secondary().is_some() {
+                view.count("damper");
+            }
+            return instrument.operate_secondary();
+        }
         Action::GaugeFill => return view.gauge_fill = view.gauge_fill.other(),
         Action::NextInstrument => instrument.kind().next(),
         Action::Pump => Kind::Pump,
@@ -2649,6 +2670,7 @@ fn switch_instrument(
         return;
     }
     *instrument = Instrument::new(next, deck.tuning());
+    view.count("switch");
     view.switch_to = None;
     view.crank = None;
     view.trail.clear();
@@ -2661,8 +2683,17 @@ fn stroke(deck: &mut Deck, instrument: &mut Instrument, view: &mut View) {
         Response::Accepted => {
             view.last_stroke = Some(Instant::now());
             view.strokes += 1;
+            view.count(match instrument.kind() {
+                Kind::Pump => "stroke",
+                Kind::Stove => "log",
+                Kind::Clockwork => "wind",
+                Kind::Flywheel => "spin",
+            });
         }
-        Response::Full => view.full_at = Some(Instant::now()),
+        Response::Full => {
+            view.full_at = Some(Instant::now());
+            view.count("refused");
+        }
     }
 }
 

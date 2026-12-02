@@ -298,8 +298,12 @@ native session or thread it runs from launch: Claude Code's session ID is
 chosen by AED, and Codex starts its thread before the first prompt. From
 then on AED holds that session's lock and listens on a socket readable
 and writable only by its user. The socket is in `$XDG_RUNTIME_DIR/aed`,
-which is private and short enough for Unix socket paths, or beside the
-lock when there is no runtime directory. The session record, which
+which is private and short enough for Unix socket paths, otherwise beside
+the lock, and when that path is too long for a socket, in a directory
+named for the user under the system's temporary directory. Owner and
+controller both refuse a socket directory that another user owns or can
+enter. `aed sessions` lists open instances that have not started a turn
+alongside the recorded sessions. The session record, which
 `aed sessions`, `watch` and `--resume` use, is written only once a turn
 has started and the host has something to resume. An instance that
 closes without a turn removes its lock and socket and leaves no record.
@@ -317,10 +321,15 @@ preferences (gauge orientation, fill and motion) and its instrument
 input. The owner applies that input to the same instrument at the
 controller's own input spacing and renders the focused view at the
 controller's size; the controller draws those lines in its own palette.
-A click carries the size of the layout it was aimed at, and the owner
-ignores one aimed at a layout it has since replaced. Frames are skipped,
+A click carries the size and the control layout of the frame it was
+aimed at, and the owner ignores one aimed at a layout it has since
+replaced, such as after the instrument changes at the same size. Frames are skipped,
 never input, when the controller reads slowly. The event log counts
-remote actions in `strokes` and again in `remote_strokes`.
+remote actions in `strokes` and again in `remote_strokes`, and names
+each kind of action per pane in `operations`: strokes, logs, winds,
+spins, swipes, brakes, damper moves, switches and refused actions.
+`scripts/trace.py` reports them separately, because a stroke, a swipe
+and a switch are not the same effort.
 
 While a controller is attached, the owning pane shows the conversation
 under a one-line deck status; **Tab** brings the instrument back. If the
