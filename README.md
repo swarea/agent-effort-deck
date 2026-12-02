@@ -10,8 +10,8 @@ reasoning effort.**
 </div>
 
 A coding agent works on a real task while you keep its deck charged:
-stroke a pump, feed a stove, wind a clockwork, spin up a flywheel or
-charge an accumulator. While the charge holds, the agent stays on the
+stroke a pump, feed a stove, wind a clockwork, spin up a flywheel,
+charge an accumulator or time pushes to a pendulum. While the charge holds, the agent stays on the
 first model of the deck you chose, at its highest effort. As the charge
 runs down, the deck lowers the effort and then moves the agent to the
 next model on your list. AED sets these through the agent's own

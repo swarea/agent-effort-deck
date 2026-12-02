@@ -586,7 +586,9 @@ Haiku deck, 10% initial charge, a 30-second cycle and a 3-second grace.
   title request. The ACP stream contained text and usage without either
   call's model and effort. [OpenCode ACP](https://opencode.ai/docs/cli/acp/)
 
-OpenCode remains an investigation. A managed launch needs to preserve
-native authentication while constraining plugins, auxiliary calls
-and delegation. All model requests in these experiments went to a
-fixed-response local provider.
+This investigation left open how a managed launch could preserve native
+authentication while constraining plugins, auxiliary calls and
+delegation. All model requests in these experiments went to a
+fixed-response local provider. The experimental adapter that followed
+and its own evidence are recorded in the OpenCode table and in
+"OpenCode 2.4.1 · managed sessions without a model" above.
