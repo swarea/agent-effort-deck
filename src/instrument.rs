@@ -439,7 +439,7 @@ impl Instrument {
                 .then_some(LOG_PERCENT),
             Self::Clockwork { stored_percent, .. } => {
                 let slack = 1.0 - stored_percent / SPRING_PERCENT;
-                (slack >= 0.01).then(|| TURN_PERCENT * slack)
+                (slack >= 0.01).then_some(TURN_PERCENT * slack)
             }
             Self::Flywheel {
                 speed,
