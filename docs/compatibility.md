@@ -9,7 +9,7 @@ Each claim below carries the strongest evidence it has reached.
 | **Host-reported** | The host confirmed a configuration. That is not proof of what the provider executed. |
 | **Not observable** | The host gives AED no signal for it. |
 | **Not verified** | Neither tested nor observed. |
-| **Checked** | The real host binary did it under AED with a local stand-in in place of a provider, so no model ran. Used for Pi only. |
+| **Checked** | The real host binary did it under AED with a local stand-in in place of a provider, so no model ran. Used for Pi and OpenCode. |
 
 ## Hosts
 
@@ -65,6 +65,39 @@ with a local stand-in in place of the provider (see the dated entry).
 | Resume with the same deck | Tested, Checked |
 | Host usage kept under its native field names | Tested, Checked |
 | Provider problems shown with a host code | Not offered (Pi reports text only) |
+| Account and rate-limit details | Not offered |
+
+### OpenCode (experimental)
+
+OpenCode has not run under AED with a real model, so no OpenCode claim is
+**Observed**. **Checked** below means the real OpenCode server did it under
+AED with a local stand-in in place of the provider (see the dated entry).
+
+| Capability | OpenCode 2.4.1 |
+| --- | --- |
+| Catalog with per-model variants, read once plugins are active | Tested, Checked |
+| Model and variant set in one request, confirmed by a session read | Tested, Checked |
+| A read that differs from the request reported as applied, never as requested | Tested |
+| A rejected switch held as refused | Tested |
+| Target applied from the next model request, inside a turn | Tested, Checked |
+| Configuration confirmed by the host | Host-reported |
+| Model and variant OpenCode selected for each step | Tested, Checked |
+| Model name reported by the provider | Not observable |
+| Effort executed by the backend | Not observable |
+| Only OpenCode's built-in plugins loaded; startup refused otherwise | Tested, Checked |
+| A plugin loaded during the session closes it | Tested |
+| Subagents and questions denied by the session's own rules | Tested, Checked (not offered to the agent) |
+| Moving the session denied; a moved session closed | Tested |
+| Model selections AED did not make counted and undone, also when one races a confirming read | Tested |
+| Turns OpenCode starts by itself shown, approved and interrupted when exhausted | Tested |
+| A running turn interrupted before AED closes, so a later start does not resume it | Tested, Checked |
+| `aed_status` and `aed_request_resources` over client MCP | Tested, Checked (through Code Mode) |
+| Transition note to the agent | Not offered |
+| One-time tool approvals | Tested, Checked |
+| Interrupt | Tested, Checked |
+| Resume with the same deck | Tested, Checked |
+| Host usage kept under its native field names | Tested, Checked |
+| Provider problems shown with the host's error type | Tested |
 | Account and rate-limit details | Not offered |
 
 ## Terminals and platforms
@@ -411,6 +444,60 @@ model or real provider was contacted.
   A level Pi clamps was seen in Pi's RPC directly (`max` became `xhigh`)
   and under AED only in the fixture, because AED requests only levels Pi
   listed. Native Windows was not tried.
+
+### 2026-12-02 · OpenCode 2.4.1 · managed sessions without a model
+
+The installed OpenCode 2.4.1 Linux x86-64 binary, run by AED in a scratch
+directory with an empty home and scratch XDG directories. Its native
+configuration defined one local OpenAI-compatible stand-in provider with
+two models of three reasoning efforts each, a user plugin that writes a
+marker file when it loads, a command naming another model, and a rule
+that shell commands ask first. Model catalog fetches and updates were
+off. The stand-in answered from a fixed script (call `aed_status`, then
+`aed_request_resources`, then two shell commands, then reply) and
+recorded each request's model, reasoning effort and tools. No model or
+real provider was contacted.
+
+- **Checked.** `aed models opencode` listed both stand-in models with
+  their variants, beside the free models in OpenCode's bundled catalog.
+  The user plugin did not load. AED's tools reached the agent through
+  OpenCode's Code Mode `execute` tool and answered; the subagent and
+  question tools were absent from every request. The first shell command
+  waited for an approval and ran once approved. While the second waited,
+  the deck ran out and moved to the second tier, OpenCode confirmed it,
+  and the next provider request went out on that model at `high`.
+  Declined, the second command did not run, the agent received AED's
+  message and the turn completed. The steps reported the confirmed model
+  and variant, and usage arrived under OpenCode's names. A resumed
+  session kept its ID and deck, its request used the recorded tier, and
+  Esc during a slow request ended the turn as interrupted. With a user
+  policy allowing the plugin, the plugin loaded and AED refused to start,
+  naming it. The agent's Code Mode catalog listed OpenCode's session
+  rename tool but not the move tool AED denies.
+- **Checked, closing mid-turn.** OpenCode's background service resumes,
+  when it starts, a turn whose in-flight record a shutdown left. As a
+  control, AED was killed while a provider request was in flight; the
+  service, started next on the same data, sent the stand-in a new request
+  beginning "The server restarted while you were working". When AED was
+  closed with Ctrl+C at the same point instead, it interrupted the session
+  and exited in about half a second, and the service sent no request in
+  the 12 seconds it was watched.
+- **Found.** Before its plugins are active OpenCode lists a catalog
+  without the providers they contribute; an early read missed the
+  stand-in, so AED waits for activation as OpenCode's own CLI does. A
+  rejected permission without a message ended the turn (`aborted`), so
+  AED sends one. A client MCP server is absent from OpenCode's list of MCP
+  servers, so OpenCode's request for the tool list is AED's evidence that
+  the tools are attached.
+- **Not established.** Anything a real provider does: whether it honours
+  the variant, how it names the model it served, its errors, retries and
+  limits. A model selection from another source, a plugin loaded during a
+  session, and a switch the server refuses or applies differently were
+  exercised only in fixtures; the check made no selection from another
+  client, though another process of the same user could read the server's
+  password from its environment and make one. A
+  plugin that a user policy allows runs its setup before AED refuses.
+  Native Windows and macOS were not tried.
 
 ### 2026-12-02 · Pi 1.7.0 · a model request between two settings commands
 
