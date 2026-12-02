@@ -55,7 +55,8 @@ wide pane draws them at twice the size beside the gauge.
   operation.
 - **Stove.** A log holds 35 points, catches after three seconds in a cold
   firebox or one second on a fire that is still burning, and burns down,
-  strongest at first. The firebox holds three logs, and the line
+  strongest at first. A fire that has burned down shows as embers for a
+  while: a log laid on them still catches in a second. The firebox holds three logs, and the line
   under the gauge shows the fuel left in it. **D** opens the damper: the
   fire burns twice as hot for half as long, which helps out of a critical
   moment and wastes fuel otherwise. A log about every half minute keeps an

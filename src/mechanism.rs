@@ -7,7 +7,7 @@
 //! drawing shows its state without movement.
 
 use crate::{
-    instrument::{FIREBOX_PERCENT, Instrument, LOG_PERCENT},
+    instrument::{EMBER_PERCENT, EMBERS_BELOW, FIREBOX_PERCENT, Instrument, LOG_PERCENT},
     tui::{Line, Tone},
 };
 use std::f64::consts::TAU;
@@ -258,7 +258,12 @@ fn stove(
     scale: usize,
 ) -> Vec<Line> {
     let logs = fuel / LOG_PERCENT;
-    let burning = logs.ceil() as usize;
+    // Below the embers there is nothing left alight.
+    let burning = if fuel > EMBER_PERCENT {
+        logs.ceil() as usize
+    } else {
+        0
+    };
     // Flames over the logs that burn, as tall as the fire is hot. A whole
     // log burning with the damper shut is a steady, middling flame.
     let steady = LOG_PERCENT / burn_seconds;
@@ -284,7 +289,10 @@ fn stove(
     for slot in 0..3 {
         let share = (logs - slot as f64).clamp(0.0, 1.0);
         firebox.add(Tone::Quiet, "▐");
-        if slot < burning {
+        if slot < burning && fuel - slot as f64 * LOG_PERCENT <= EMBERS_BELOW {
+            // What is left of a log glows low in the grate.
+            firebox.add(Tone::Accent, "·".repeat(4 * scale - 2));
+        } else if slot < burning {
             let glyph = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
                 [((share * 8.0).ceil() as usize).clamp(1, 8) - 1];
             firebox.add(Tone::Accent, glyph.repeat(4 * scale - 2));
@@ -305,7 +313,10 @@ fn stove(
         },
     );
     let stored = fuel + kindling.len() as f64 * LOG_PERCENT;
-    let row0 = if output > 0.005 {
+    // A fire burned down to embers still lights a new log in a second.
+    let row0 = if fuel > EMBER_PERCENT && fuel <= EMBERS_BELOW {
+        Line::new(Tone::Accent, "embers")
+    } else if output > 0.005 {
         Line::new(Tone::Charge, format!("+{output:.1}%/s"))
     } else {
         Line::new(Tone::Quiet, "cold")

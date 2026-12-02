@@ -12,6 +12,11 @@ pub const FIREBOX_PERCENT: f64 = 3.0 * LOG_PERCENT;
 pub const IGNITION_SECONDS: f64 = 3.0;
 /// A log laid on a fire that is still burning catches from its embers.
 pub const EMBER_IGNITION_SECONDS: f64 = 1.0;
+/// Fuel above this is still alight, if only as embers: a new log catches
+/// from it.
+pub const EMBER_PERCENT: f64 = 0.05;
+/// A fire with less fuel than this has burned down to embers.
+pub const EMBERS_BELOW: f64 = 1.0;
 /// Burning fuel releases charge with this time constant, as a share of the cycle.
 const BURN_SHARE_OF_CYCLE: f64 = 25.0 / 90.0;
 /// Charge the clockwork's spring can store.
@@ -323,7 +328,7 @@ impl Instrument {
                 }
                 // Keeping a fire going pays: a log catches sooner on embers
                 // than in a cold firebox.
-                kindling.push(if *fuel_percent > 0.05 {
+                kindling.push(if *fuel_percent > EMBER_PERCENT {
                     EMBER_IGNITION_SECONDS
                 } else {
                     IGNITION_SECONDS

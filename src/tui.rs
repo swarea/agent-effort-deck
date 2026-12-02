@@ -769,6 +769,9 @@ fn firebox(instrument: &Instrument) -> Option<Line> {
     if *output_per_second > 0.005 {
         line.add(Tone::Accent, format!("  +{output_per_second:.1}%/s"));
     }
+    if (crate::instrument::EMBER_PERCENT..=crate::instrument::EMBERS_BELOW).contains(fuel_percent) {
+        line.add(Tone::Accent, "  embers");
+    }
     if let Some(wait) = kindling.iter().copied().reduce(f64::min) {
         line.add(Tone::Quiet, format!("  catching {:.0}s", wait.ceil()));
     }
@@ -932,15 +935,24 @@ fn instrument(
                 .round()
                 .clamp(0.0, 8.0) as usize;
             let mut line = Line::new(edge, "  │");
-            let bar = if view.gauge_fill == GaugeFill::Segments && units > 0 {
-                if units >= 4 { "━" } else { "╴" }
+            if view.gauge_fill == GaugeFill::Segments {
+                // A ladder of lit segments, each the lower half of its row
+                // and inset from the frame, so a dark gap parts each from
+                // the next; a segment lights once it is half full.
+                let lit = units >= 4;
+                line.add(Tone::Plain, " ");
+                line.add(
+                    if lit { tone } else { Tone::Quiet },
+                    if lit { "▄" } else { "·" }.repeat(gauge_width - 2),
+                );
+                line.add(Tone::Plain, " ");
             } else {
-                ["░", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"][units]
-            };
-            line.add(
-                if units == 0 { Tone::Quiet } else { tone },
-                bar.repeat(gauge_width),
-            );
+                let bar = ["░", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"][units];
+                line.add(
+                    if units == 0 { Tone::Quiet } else { tone },
+                    bar.repeat(gauge_width),
+                );
+            }
             line.add(edge, "│");
             if let Some(label) = label {
                 let selected = label == &state.target.effort;
