@@ -2973,7 +2973,8 @@ class SessionTests(unittest.TestCase):
             terminal.hang_up()
             if then:
                 os.kill(terminal.pid, then)
-            deadline = time.monotonic() + 5
+            # Sooner than the three-second backstop: the session itself ends.
+            deadline = time.monotonic() + 2.5
             while not (ended := os.waitpid(terminal.pid, os.WNOHANG))[0]:
                 self.assertLess(time.monotonic(), deadline,
                                 "AED kept running after its terminal went away")

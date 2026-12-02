@@ -81,7 +81,16 @@ fn hung_up(timeout: Duration) -> io::Result<bool> {
             }
             Err(error)
         }
-        _ => Ok(terminal.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0),
+        _ if terminal.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 => Ok(true),
+        // macOS reports a terminal whose other side has closed as readable,
+        // with nothing to read: in raw mode that is end of file.
+        _ if terminal.revents & libc::POLLIN != 0 => {
+            let mut waiting: libc::c_int = 0;
+            // SAFETY: FIONREAD writes the count of readable bytes to `waiting`.
+            let status = unsafe { libc::ioctl(libc::STDIN_FILENO, libc::FIONREAD, &mut waiting) };
+            Ok(status != 0 || waiting == 0)
+        }
+        _ => Ok(false),
     }
 }
 
