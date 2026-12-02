@@ -59,8 +59,12 @@ impl Look {
         base.mechanism = self.mechanism.unwrap_or(base.mechanism);
         base.view = self.view.unwrap_or(base.view);
         base.motion = self.motion.unwrap_or(base.motion);
+        // Each color role the look names replaces that role only.
         if let Some(colors) = &self.colors {
-            base.colors = colors.clone();
+            base.colors.quiet = colors.quiet.or(base.colors.quiet);
+            base.colors.charge = colors.charge.or(base.colors.charge);
+            base.colors.warning = colors.warning.or(base.colors.warning);
+            base.colors.accent = colors.accent.or(base.colors.accent);
         }
     }
 }
@@ -247,6 +251,18 @@ fn valid_name(name: &str) -> bool {
 }
 
 impl Config {
+    /// Every look by name, built-in ones first, a user's look replacing a
+    /// built-in one of the same name.
+    pub fn all_looks(&self) -> Vec<(String, Look)> {
+        let mut looks: Vec<(String, Look)> = builtin_looks()
+            .into_iter()
+            .filter(|(name, _)| !self.looks.contains_key(*name))
+            .map(|(name, look)| (name.to_owned(), look))
+            .collect();
+        looks.extend(self.looks.clone());
+        looks
+    }
+
     /// A look by name: the user's own first, then the built-in ones.
     pub fn look(&self, name: &str) -> Option<Look> {
         self.looks.get(name).cloned().or_else(|| {

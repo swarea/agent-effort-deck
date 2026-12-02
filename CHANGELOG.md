@@ -8,6 +8,9 @@ The first version, not yet released.
   after entering the code the session pane shows. Pair before the first
   prompt; the session pane then follows the conversation, and the
   controller waits for a closed session to reopen.
+- Press F7 to try each look in a pane, and list actions and their keys
+  with `aed keys`. The session record and event log are written in the
+  background, so a slow disk no longer freezes the instrument.
 - `aed sessions` lists open instances that have not started a turn, event
   logs and trace summaries count each kind of operator action per pane,
   and a controller click aimed at controls that have since moved is

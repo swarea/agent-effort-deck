@@ -173,17 +173,14 @@ impl Screen {
             mouse,
             exact_keys: terminal::supports_keyboard_enhancement().unwrap_or(false),
             pushed_keys: false,
-            color: !matches!(appearance.palette, Palette::Monochrome)
-                && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty()),
-            extended_color: matches!(appearance.palette, Palette::Auto)
-                && (std::env::var("TERM")
-                    .is_ok_and(|term| term.contains("256color") || term.contains("direct"))
-                    || std::env::var_os("COLORTERM").is_some()),
+            color: false,
+            extended_color: false,
             rgb_color,
             colors: appearance.colors.clone(),
             previous: Vec::new(),
             size: (0, 0),
         };
+        screen.set_appearance(appearance);
         execute!(
             screen.out,
             EnterAlternateScreen,
@@ -213,6 +210,20 @@ impl Screen {
             });
         }
         Ok(screen)
+    }
+
+    /// Takes a palette and colors, as when a pane tries another look; the
+    /// next draw repaints everything.
+    pub(crate) fn set_appearance(&mut self, appearance: &Appearance) {
+        self.color = !matches!(appearance.palette, Palette::Monochrome)
+            && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
+        self.extended_color = matches!(appearance.palette, Palette::Auto)
+            && (std::env::var("TERM")
+                .is_ok_and(|term| term.contains("256color") || term.contains("direct"))
+                || std::env::var_os("COLORTERM").is_some());
+        self.colors = appearance.colors.clone();
+        self.previous.clear();
+        self.size = (0, 0);
     }
 
     pub(crate) fn terminal_size(&self) -> io::Result<(u16, u16)> {
@@ -513,6 +524,13 @@ struct View {
     mechanism: MechanismStyle,
     /// The keys this pane's operator presses for each action.
     keys: Keymap,
+    motion: bool,
+    /// The appearance as launched, then each look, for the next-look key.
+    looks: Vec<(String, Appearance)>,
+    look: usize,
+    /// The look just chosen, named briefly where the status line is.
+    look_shown: Option<(Instant, String)>,
+    look_changed: bool,
     instrument_focus: bool,
     provider_view: bool,
     provider_scroll: usize,
@@ -1074,6 +1092,18 @@ fn instrument(
             *frame.lines.last_mut().expect("status line") = ask;
         } else {
             frame.lines.push(ask);
+        }
+    }
+    if let Some((_, name)) = view
+        .look_shown
+        .as_ref()
+        .filter(|(at, _)| at.elapsed() < Duration::from_secs(2))
+    {
+        let shown = Line::new(Tone::Accent, format!("LOOK  {name}"));
+        if state.condition == Condition::Available {
+            *frame.lines.last_mut().expect("status line") = shown;
+        } else {
+            frame.lines.push(shown);
         }
     }
     frame.lines.extend(mechanism);
@@ -1676,7 +1706,10 @@ fn layout(
                 )
             }
         } else {
-            hints(view, &[(&[Action::Quit], "Quit")])
+            hints(
+                view,
+                &[(&[Action::NextLook], "Look"), (&[Action::Quit], "Quit")],
+            )
         };
         frame.lines.push(match &view.control_pane {
             ControlPane::Pairing(code) => Line::new(
@@ -1699,7 +1732,7 @@ fn layout(
 }
 
 struct Recording {
-    file: File,
+    file: crate::writer::Log,
     start: Instant,
     last: Value,
 }
@@ -1734,7 +1767,7 @@ impl Recording {
             "label": options.label,
         }))?;
         line.push(b'\n');
-        self.file.write_all(&line)?;
+        self.file.write(line)?;
         Ok(())
     }
 
@@ -1791,7 +1824,7 @@ impl Recording {
             }
             let mut line = serde_json::to_vec(&row)?;
             line.push(b'\n');
-            self.file.write_all(&line)?;
+            self.file.write(line)?;
             self.last = state;
         }
         Ok(())
@@ -1837,6 +1870,10 @@ pub fn run(
         gauge_fill: options.appearance.gauge_fill,
         mechanism: options.appearance.mechanism,
         keys: Keymap::new(&options.keys)?,
+        motion: matches!(options.appearance.motion, Motion::Normal),
+        looks: std::iter::once(("as launched".to_owned(), options.appearance.clone()))
+            .chain(options.looks.iter().cloned())
+            .collect(),
         instrument_focus: options.appearance.view == crate::config::View::Instrument,
         ..View::default()
     };
@@ -1845,14 +1882,13 @@ pub fn run(
     let mut remote_controls = Controls::default();
     let mut control: Option<crate::control::Server> = None;
     let mut control_tried = false;
-    let gauge_motion = matches!(options.appearance.motion, Motion::Normal);
-    let mut remote_motion = gauge_motion;
+    let mut remote_motion = view.motion;
     let start = Instant::now();
     let mut clock = start;
     let mut recording = log
         .map(|file| {
             let mut recording = Recording {
-                file,
+                file: crate::writer::Log::new(file),
                 start,
                 last: Value::Null,
             };
@@ -1904,7 +1940,7 @@ pub fn run(
                         strokes: remote.strokes,
                         ..View::default()
                     };
-                    remote_motion = gauge_motion;
+                    remote_motion = view.motion;
                     remote_controls = Controls::default();
                     // The instrument now has a pane of its own; this one
                     // follows the conversation until Tab brings it back.
@@ -1923,6 +1959,9 @@ pub fn run(
                     remote.gauge_style = preferences.gauge.unwrap_or(remote.gauge_style);
                     remote.gauge_fill = preferences.fill.unwrap_or(remote.gauge_fill);
                     remote.mechanism = preferences.mechanism.unwrap_or(remote.mechanism);
+                    if let Some(name) = preferences.look {
+                        remote.look_shown = Some((now, name));
+                    }
                     // Only for hints: the controller maps its own keys.
                     if let Ok(keys) = Keymap::new(&preferences.keys) {
                         remote.keys = keys;
@@ -2048,7 +2087,7 @@ pub fn run(
             let gauge = Gauge {
                 instrument: &instrument,
                 drain: drain_for(agent.as_deref()),
-                motion: matches!(options.appearance.motion, Motion::Normal),
+                motion: view.motion,
                 clock: now.saturating_duration_since(start).as_secs_f64(),
                 last_stroke: view.last_stroke.max(remote.last_stroke),
             };
@@ -2059,7 +2098,11 @@ pub fn run(
                     None,
                 )?;
             }
-            let animate = matches!(options.appearance.motion, Motion::Normal)
+            if view.look_changed {
+                screen.set_appearance(&view.looks[view.look].1);
+                view.look_changed = false;
+            }
+            let animate = view.motion
                 && view
                     .last_stroke
                     .is_some_and(|stroke| stroke.elapsed() < Duration::from_millis(165));
@@ -2151,9 +2194,11 @@ pub fn run(
     drop(agent);
     if let Some((sample, elapsed)) = final_record {
         let code = result.as_ref().copied().unwrap_or(1);
-        let written = recording
-            .expect("final record")
-            .write(sample, elapsed, Some(code));
+        let mut recording = recording.expect("final record");
+        let written = recording.write(sample, elapsed, Some(code)).and_then(|()| {
+            // A disk that will not take the log must not keep the terminal.
+            recording.file.finish(Duration::from_secs(10))
+        });
         result.and_then(|code| written.map(|()| code))
     } else {
         result
@@ -2168,6 +2213,7 @@ struct Keeper {
     lock: Option<store::Lock>,
     /// The host and native session the lock belongs to.
     session: Option<(&'static str, String)>,
+    saver: Option<crate::writer::Saver>,
     environment: Option<store::NativeEnvironment>,
 }
 
@@ -2193,6 +2239,7 @@ impl Keeper {
             // A resumed session's lock arrives with its record.
             lock,
             session: None,
+            saver: None,
             environment,
         })
     }
@@ -2259,12 +2306,17 @@ impl Keeper {
             updated_unix: store::now_unix(),
             ..record
         };
-        match store::save(&record) {
-            Ok(()) => self.last = Some((Instant::now(), value)),
-            Err(error) => {
-                self.failed = true;
-                agent.ui_mut().notice = format!("Could not save the session deck. {error:#}");
-            }
+        // The write happens in the background; a failure surfaces on a later
+        // call, and the final one waits for the disk.
+        let saver = self.saver.get_or_insert_with(crate::writer::Saver::new);
+        saver.submit(record);
+        self.last = Some((Instant::now(), value));
+        if now {
+            saver.flush(Duration::from_secs(10));
+        }
+        if let Some(error) = saver.take_error() {
+            self.failed = true;
+            agent.ui_mut().notice = format!("Could not save the session deck. {error}");
         }
     }
 }
@@ -2420,6 +2472,10 @@ fn dispatch(
         instrument_action(action, at, deck, instrument, view);
         return Ok(None);
     }
+    if action == Some(Action::NextLook) {
+        next_look(view, at);
+        return Ok(None);
+    }
     if let Some(live) = agent.as_deref_mut().filter(|_| approving) {
         let visible = controls.approval.as_ref().filter(|(id, _)| {
             live.ui()
@@ -2549,6 +2605,23 @@ fn dispatch(
         _ => {}
     }
     Ok(None)
+}
+
+/// Moves this pane to its next look: presentation only, never the deck,
+/// the instrument or the session.
+fn next_look(view: &mut View, at: Instant) {
+    if view.looks.is_empty() {
+        return;
+    }
+    view.look = (view.look + 1) % view.looks.len();
+    let (name, appearance) = view.looks[view.look].clone();
+    view.gauge_style = appearance.gauge;
+    view.gauge_fill = appearance.gauge_fill;
+    view.mechanism = appearance.mechanism;
+    view.instrument_focus = appearance.view == crate::config::View::Instrument;
+    view.motion = matches!(appearance.motion, Motion::Normal);
+    view.look_shown = Some((at, name));
+    view.look_changed = true;
 }
 
 /// An instrument action from either pane.

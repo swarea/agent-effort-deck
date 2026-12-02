@@ -29,7 +29,10 @@ enum State {
     Sequence(String, Instant),
     /// The text of a paste whose start marker was split; it ends when the
     /// burst of keys does.
-    Paste(String, Instant),
+    /// The position of an Esc in the text marks a possible end marker
+    /// `ESC [201~` that crossterm, never having seen the start, passed on
+    /// as keys.
+    Paste(String, Instant, Option<usize>),
 }
 
 pub struct Rejoin {
@@ -57,7 +60,7 @@ impl Rejoin {
     pub fn deadline(&self) -> Option<Instant> {
         match &self.state {
             State::Idle => None,
-            State::Escape(at) | State::Sequence(_, at) | State::Paste(_, at) => Some(*at + JOIN),
+            State::Escape(at) | State::Sequence(_, at) | State::Paste(_, at, _) => Some(*at + JOIN),
         }
     }
 
@@ -68,7 +71,7 @@ impl Rejoin {
         }
         match std::mem::replace(&mut self.state, State::Idle) {
             State::Escape(at) => vec![(Event::Key(KeyCode::Esc.into()), at)],
-            State::Paste(text, at) => vec![(Event::Paste(text), at)],
+            State::Paste(text, at, _) => vec![(Event::Paste(text), at)],
             // An incomplete split sequence is not something to type.
             State::Sequence(..) | State::Idle => Vec::new(),
         }
@@ -119,7 +122,7 @@ impl Rejoin {
                     // A sequence ends with a letter or `~`.
                     if ch.is_ascii_alphabetic() || ch == '~' {
                         if sequence == "200~" {
-                            self.state = State::Paste(String::new(), at);
+                            self.state = State::Paste(String::new(), at, None);
                         }
                     } else if sequence.len() < SEQUENCE_LIMIT {
                         self.state = State::Sequence(sequence, at);
@@ -127,7 +130,13 @@ impl Rejoin {
                 }
                 None => out.push((event, at)),
             },
-            State::Paste(mut text, _) => match &event {
+            State::Paste(mut text, _, mut marker) => match &event {
+                Event::Key(KeyEvent {
+                    code: KeyCode::Esc, ..
+                }) => {
+                    let mark = text.len();
+                    self.state = State::Paste(text, at, Some(mark));
+                }
                 // Every key in the burst belongs to the paste, whatever it
                 // is, so none of it can act as a command.
                 Event::Key(KeyEvent {
@@ -153,7 +162,20 @@ impl Rejoin {
                     {
                         text.push(ch);
                     }
-                    self.state = State::Paste(text, at);
+                    // The end marker closes the paste where it stands; what
+                    // follows it is typed, as after any paste.
+                    if let Some(start) = marker {
+                        let tail = &text[start..];
+                        if tail == "[201~" {
+                            text.truncate(start);
+                            out.push((Event::Paste(text), at));
+                            return out;
+                        }
+                        if !"[201~".starts_with(tail) {
+                            marker = None;
+                        }
+                    }
+                    self.state = State::Paste(text, at, marker);
                 }
                 _ => {
                     out.push((Event::Paste(text), at));
@@ -213,6 +235,26 @@ mod tests {
     }
 
     #[test]
+    fn a_recovered_paste_ends_at_its_end_marker() {
+        let start = Instant::now();
+        let mut events = vec![key(KeyCode::Esc)];
+        events.extend("[200~go".chars().map(|ch| key(KeyCode::Char(ch))));
+        // The end marker, split after its escape, then a real Enter.
+        events.push(key(KeyCode::Esc));
+        events.extend("[201~".chars().map(|ch| key(KeyCode::Char(ch))));
+        events.push(key(KeyCode::Enter));
+        let out = feed(&mut Rejoin::new(), events, start);
+        assert_eq!(out, [Event::Paste("go".into()), key(KeyCode::Enter)]);
+        // An Esc inside the text that starts no end marker keeps the text.
+        let mut events = vec![key(KeyCode::Esc)];
+        events.extend("[200~a".chars().map(|ch| key(KeyCode::Char(ch))));
+        events.push(key(KeyCode::Esc));
+        events.extend("[2x".chars().map(|ch| key(KeyCode::Char(ch))));
+        let out = feed(&mut Rejoin::new(), events, start);
+        assert_eq!(out, [Event::Paste("a[2x".into())]);
+    }
+
+    #[test]
     fn a_real_escape_and_split_keys_keep_their_meaning() {
         let start = Instant::now();
         let mut rejoin = Rejoin::new();
@@ -265,6 +307,7 @@ pub enum Action {
     Clockwork,
     Flywheel,
     GaugeFill,
+    NextLook,
     Compose,
     Conversation,
     Details,
@@ -302,12 +345,42 @@ impl Action {
             .unwrap_or_default()
     }
 
+    /// What the action does, for `aed keys`.
+    pub fn about(self) -> &'static str {
+        match self {
+            Self::Operate => "stroke, add a log, wind or spin the instrument",
+            Self::Secondary => "open or shut the stove's damper",
+            Self::NextInstrument => "switch to the next instrument",
+            Self::Pump => "switch to the pump",
+            Self::Stove => "switch to the stove",
+            Self::Clockwork => "switch to the clockwork",
+            Self::Flywheel => "switch to the flywheel",
+            Self::GaugeFill => "switch between a solid and a segmented gauge",
+            Self::NextLook => "try the next look in this pane",
+            Self::Compose => "write a prompt",
+            Self::Conversation => "show the conversation or the instrument",
+            Self::Details => "show provider and rate-limit details",
+            Self::Focus => "focus the instrument",
+            Self::ScrollUp => "scroll back",
+            Self::ScrollDown => "scroll forward",
+            Self::ScrollEnd => "return to the latest output",
+            Self::Approve => "approve a pending tool request once",
+            Self::Decline => "decline a pending tool request",
+            Self::Refresh => "refresh provider details",
+            Self::Interrupt => "interrupt the agent, or leave a view",
+            Self::Quit => "close the session (detach a controller pane)",
+        }
+    }
+
+    pub const ALL: [Self; 21] = Self::LIST;
+
     fn defaults(self) -> &'static [&'static str] {
         match self {
             Self::Operate => &["space", "f2"],
             Self::Secondary => &["d"],
             Self::NextInstrument => &["f5"],
             Self::GaugeFill => &["f6"],
+            Self::NextLook => &["f7"],
             Self::Compose => &["enter"],
             Self::Conversation => &["tab"],
             Self::Details => &["f3"],
@@ -324,7 +397,7 @@ impl Action {
         }
     }
 
-    const ALL: [Self; 20] = [
+    const LIST: [Self; 21] = [
         Self::Operate,
         Self::Secondary,
         Self::NextInstrument,
@@ -333,6 +406,7 @@ impl Action {
         Self::Clockwork,
         Self::Flywheel,
         Self::GaugeFill,
+        Self::NextLook,
         Self::Compose,
         Self::Conversation,
         Self::Details,
@@ -470,7 +544,7 @@ impl Keymap {
         overrides: &std::collections::BTreeMap<Action, Vec<String>>,
     ) -> anyhow::Result<Self> {
         let mut bindings: Vec<(Chord, Action)> = Vec::new();
-        for action in Action::ALL {
+        for action in Action::LIST {
             let keys: Vec<String> = match overrides.get(&action) {
                 Some(keys) => keys.clone(),
                 None => action
@@ -521,6 +595,15 @@ impl Keymap {
                 *bound == chord && !(composing && (bound.types() || !action.instrument()))
             })
             .map(|(_, action)| *action)
+    }
+
+    /// Every key bound to an action.
+    pub fn labels(&self, action: Action) -> Vec<String> {
+        self.bindings
+            .iter()
+            .filter(|(_, bound)| *bound == action)
+            .map(|(chord, _)| chord.label())
+            .collect()
     }
 
     /// The first key for an action, for hints; None when it has no key.

@@ -131,6 +131,22 @@ pub struct Preferences {
     /// The controller's own bindings, so its hints name its keys.
     #[serde(default)]
     pub keys: BTreeMap<Action, Vec<String>>,
+    /// The look the controller has just chosen, to name in its pane.
+    #[serde(default)]
+    pub look: Option<String>,
+}
+
+impl Preferences {
+    fn of(appearance: &Appearance, keys: &BTreeMap<Action, Vec<String>>) -> Self {
+        Self {
+            gauge: Some(appearance.gauge),
+            fill: Some(appearance.gauge_fill),
+            motion: Some(appearance.motion),
+            mechanism: Some(appearance.mechanism),
+            keys: keys.clone(),
+            look: None,
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -227,7 +243,8 @@ struct Peer {
     /// A controller timestamp and the owner's instant it corresponds to.
     clock: Option<(u64, Instant)>,
     last_at: Option<Instant>,
-    sent: Option<Vec<Line>>,
+    /// The last frame sent and the control layout it was drawn with.
+    sent: Option<(Vec<Line>, u64)>,
     /// The layout of controls the owner now hit-tests this pane's clicks
     /// against; the controller names the one it was looking at.
     layout: u64,
@@ -516,13 +533,19 @@ impl Server {
             let _ = peer.wire.flush();
             return;
         }
-        if peer.sent.as_ref() == Some(&lines) {
+        // Controls that move under unchanged text still need a new frame,
+        // or the controller would keep naming a layout the owner has left.
+        if peer
+            .sent
+            .as_ref()
+            .is_some_and(|(sent, sent_layout)| *sent == lines && *sent_layout == layout)
+        {
             return;
         }
         peer.wire
             .send(&json!({ "frame": &lines, "layout": layout }));
         let _ = peer.wire.flush();
-        peer.sent = Some(lines);
+        peer.sent = Some((lines, layout));
     }
 }
 
@@ -768,19 +791,20 @@ enum Link {
 pub fn run(
     selector: Option<&str>,
     appearance: &Appearance,
+    looks: &[(String, Appearance)],
     mouse: bool,
     bindings: &BTreeMap<Action, Vec<String>>,
 ) -> Result<i32> {
     let keys = Keymap::new(bindings)?;
     let (host, native_id) = discover(selector)?;
     let path = socket_path(&host, &native_id)?;
-    let preferences = Preferences {
-        gauge: Some(appearance.gauge),
-        fill: Some(appearance.gauge_fill),
-        motion: Some(appearance.motion),
-        mechanism: Some(appearance.mechanism),
-        keys: bindings.clone(),
-    };
+    let mut preferences = Preferences::of(appearance, bindings);
+    // The appearance as launched, then each look, for the next-look key.
+    let looks: Vec<(String, Appearance)> =
+        std::iter::once(("as launched".to_owned(), appearance.clone()))
+            .chain(looks.iter().cloned())
+            .collect();
+    let mut look = 0;
     let short: String = native_id.chars().take(8).collect();
     let signals = Signals::new()?;
     let mut screen = Screen::open(mouse, appearance)?;
@@ -936,6 +960,24 @@ pub fn run(
                     }
                     _ => false,
                 };
+                // Another look changes this pane's own palette and how the
+                // owner draws for it; the session is untouched.
+                if let Event::Key(key) = &input
+                    && key.kind == KeyEventKind::Press
+                    && keys.action(key, false) == Some(Action::NextLook)
+                {
+                    look = (look + 1) % looks.len();
+                    let (name, chosen) = &looks[look];
+                    screen.set_appearance(chosen);
+                    preferences = Preferences {
+                        look: Some(name.clone()),
+                        ..Preferences::of(chosen, bindings)
+                    };
+                    if let Some(connection) = wire.as_mut().filter(|_| link == Link::Paired) {
+                        connection.send(&json!({ "view": preferences }));
+                    }
+                    continue;
+                }
                 if leave {
                     if let Some(connection) = &mut wire {
                         connection.send(&json!({"detach": true}));
@@ -1029,6 +1071,7 @@ impl Server {
 pub fn run(
     _selector: Option<&str>,
     _appearance: &Appearance,
+    _looks: &[(String, Appearance)],
     _mouse: bool,
     _bindings: &BTreeMap<Action, Vec<String>>,
 ) -> Result<i32> {

@@ -225,7 +225,8 @@ motion = "reduced"
 ```
 
 A look changes presentation only, never tiers, instruments or the deck.
-Try one with `aed demo --look NAME`.
+Try one with `aed demo --look NAME`, or press **F7** in any pane to
+step through them; `aed keys` lists every action and its keys.
 
 The file is optional. Presentation flags such as `--gauge horizontal`,
 `--instrument-only`, and `--palette monochrome` override the file and

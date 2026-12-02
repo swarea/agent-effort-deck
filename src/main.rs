@@ -11,6 +11,7 @@ mod session;
 mod store;
 mod tui;
 mod watch;
+mod writer;
 
 use anyhow::{Context, Result, bail, ensure};
 use engine::{Deck, Tuning};
@@ -34,6 +35,7 @@ Usage
                                    Choose and order tiers from a native catalog
   aed presets [--json]             List named tier policies
   aed looks                        List appearance looks for --look
+  aed keys                         List actions and the keys bound to them
   aed sessions [--json]            List resumable managed sessions
   aed watch [HOST:ID] [--json] [--once]
                                    Follow a managed session read-only, from
@@ -128,6 +130,8 @@ struct Options {
     label: Option<String>,
     appearance: config::Appearance,
     mouse: bool,
+    /// Each look laid over the user's appearance, for F7 to cycle through.
+    looks: Vec<(String, config::Appearance)>,
     /// Key bindings from the user configuration.
     keys: std::collections::BTreeMap<input::Action, Vec<String>>,
     json: bool,
@@ -234,6 +238,15 @@ fn parse_options(args: &[String], host: Option<Host>) -> Result<Options> {
         lock: None,
         events: None,
         appearance: with_look(args, &config)?,
+        looks: config
+            .all_looks()
+            .into_iter()
+            .map(|(name, look)| {
+                let mut appearance = config.appearance.clone();
+                look.apply(&mut appearance);
+                (name, appearance)
+            })
+            .collect(),
         mouse: config.controls.mouse,
         keys: config.controls.keys.clone(),
         json: false,
@@ -400,7 +413,37 @@ fn run() -> Result<i32> {
                 );
                 selector = Some(arg.as_str());
             }
-            return control::run(selector, &appearance, mouse, &config.controls.keys);
+            let looks: Vec<(String, config::Appearance)> = config
+                .all_looks()
+                .into_iter()
+                .map(|(name, look)| {
+                    let mut over = config.appearance.clone();
+                    look.apply(&mut over);
+                    (name, over)
+                })
+                .collect();
+            return control::run(selector, &appearance, &looks, mouse, &config.controls.keys);
+        }
+        Some("keys") => {
+            ensure!(args.len() == 1, "usage: aed keys");
+            let config = config::Config::load()?;
+            let keys = input::Keymap::new(&config.controls.keys)?;
+            for action in input::Action::ALL {
+                let bound = keys.labels(action);
+                let bound = if bound.is_empty() {
+                    "—".to_owned()
+                } else {
+                    bound.join(", ")
+                };
+                let pane = if action.instrument() {
+                    "  ·  also in a controller"
+                } else {
+                    ""
+                };
+                println!("{:<16} {bound:<14} {}{pane}", action.name(), action.about());
+            }
+            println!("Ctrl+C always closes the session. Change keys in [controls.keys].");
+            return Ok(0);
         }
         Some("looks") => {
             ensure!(args.len() == 1, "usage: aed looks");
@@ -420,7 +463,7 @@ fn run() -> Result<i32> {
                     .replace(char::is_control, " ");
                 println!("{name:<12} {source:<9} {about}");
             }
-            println!("Preview one with aed demo --look NAME.");
+            println!("Preview one with aed demo --look NAME, or press F7 in any pane to try each.");
             return Ok(0);
         }
         Some("presets") => {

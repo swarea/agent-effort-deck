@@ -218,6 +218,12 @@ protocol I/O. The group leader stays unreaped through group cleanup so
 its PID cannot be reused during signalling. A tool that detaches into a
 different process group is outside that group cleanup.
 
+The session record and the event log are written by background threads,
+so a durable write that waits on the filesystem does not stop the
+instrument or its input. A newer record replaces one still waiting to be
+written; every event log line is kept in order. When the session closes,
+both are flushed, for at most ten seconds each.
+
 A current event log writes `session_end` and its exit code after terminal
 and host cleanup. Its elapsed timestamp is when deck advancement ended.
 A completed native turn leaves the session open for another prompt.

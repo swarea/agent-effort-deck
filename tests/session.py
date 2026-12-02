@@ -635,6 +635,18 @@ class SessionTests(unittest.TestCase):
                                  env={**os.environ, **self.env}, capture_output=True, text=True)
         self.assertIn('unknown look "noon"', unknown.stderr)
 
+    def test_f7_tries_each_look_in_turn(self):
+        terminal = self.open("demo", "--instrument", "stove", rows=22, columns=42, env=self.env)
+        terminal.expect("F7 Look")
+        terminal.send(b"\x1b[18~")
+        terminal.expect("LOOK  workshop")
+        terminal.send(b"\x1b[18~")
+        terminal.expect("LOOK  compact")
+        # The compact look draws a one-line gauge and describes the stove.
+        terminal.expect("FIREBOX [")
+        terminal.send(b"q")
+        terminal.finish(0)
+
     def test_key_bindings_follow_the_configuration(self):
         self.config_file.parent.mkdir(parents=True)
         self.config_file.write_text(
@@ -642,7 +654,7 @@ class SessionTests(unittest.TestCase):
         terminal = self.open("demo", "--initial", "50", "--cycle", "3600", "--events",
                              str(self.event_path), rows=22, columns=42, env=self.env)
         terminal.expect("[ J ↑ ]   PUMP")
-        terminal.expect("X Quit")
+        terminal.expect("F7 Look   X Quit")
         terminal.send(b" q")  # Unbound now: neither strokes nor quits.
         terminal.send(b"j")
         self.wait_for(lambda: self.read_events()[-1]["state"]["strokes"] == 1)
@@ -1205,6 +1217,23 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.read_events()[-1]["state"]["strokes"], 0)
         terminal.send(b"\r")
         terminal.expect("CODEX APPROVAL")
+        terminal.send(b"\x03")
+        terminal.finish(130)
+
+    def test_a_paste_split_at_both_markers_then_enter_submits(self):
+        terminal = self.open("run", "codex", "--events", str(self.event_path), env=self.env)
+        terminal.expect("LIVE")
+        terminal.send(b"\r")
+        terminal.expect("Enter Send")
+        # Both markers split just after their escape bytes; the Enter that
+        # follows the paste is a real key press.
+        terminal.send(b"\x1b")
+        time.sleep(0.01)
+        terminal.send(b"[200~first confidential prompt\x1b")
+        time.sleep(0.01)
+        terminal.send(b"[201~\r")
+        terminal.expect("CODEX APPROVAL")
+        self.assertEqual(self.read_events()[-1]["state"]["strokes"], 0)
         terminal.send(b"\x03")
         terminal.finish(130)
 
