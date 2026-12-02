@@ -8,6 +8,9 @@ The first version, not yet released.
   after entering the code the session pane shows. Pair before the first
   prompt; the session pane then follows the conversation, and the
   controller waits for a closed session to reopen.
+- Bind keys to actions in `[controls.keys]`, including a direct choice of
+  each instrument. Hints follow the bindings, and a controller sends
+  actions from its own bindings.
 - Switch instruments within a session with F5; the deck is unchanged and
   stored supply stays with the old mechanism. Presets can name the
   instrument a new session starts with.

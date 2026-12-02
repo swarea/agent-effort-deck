@@ -126,6 +126,8 @@ struct Options {
     label: Option<String>,
     appearance: config::Appearance,
     mouse: bool,
+    /// Key bindings from the user configuration.
+    keys: std::collections::BTreeMap<input::Action, Vec<String>>,
     json: bool,
 }
 
@@ -213,6 +215,7 @@ fn parse_options(args: &[String], host: Option<Host>) -> Result<Options> {
         events: None,
         appearance: config.appearance,
         mouse: config.controls.mouse,
+        keys: config.controls.keys.clone(),
         json: false,
     };
     let mut args = args.iter().peekable();
@@ -376,7 +379,7 @@ fn run() -> Result<i32> {
                 );
                 selector = Some(arg.as_str());
             }
-            return control::run(selector, &appearance, mouse);
+            return control::run(selector, &appearance, mouse, &config.controls.keys);
         }
         Some("presets") => {
             let machine = matches!(&args[1..], [arg] if arg == "--json");

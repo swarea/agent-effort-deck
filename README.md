@@ -177,7 +177,22 @@ warning = "#d99452"
 
 [controls]
 mouse = true
+
+[controls.keys]         # each named action gets exactly these keys
+operate = ["space", "f2"]
+pump = ["1"]            # pump, stove, clockwork and flywheel have no key by default
+stove = ["2"]
 ```
+
+The bindable actions are `operate`, `secondary`, `next-instrument`,
+`pump`, `stove`, `clockwork`, `flywheel`, `gauge-fill`, `compose`,
+`conversation`, `details`, `focus`, `scroll-up`, `scroll-down`,
+`scroll-end`, `approve`, `decline`, `refresh`, `interrupt` and `quit`.
+Keys are names such as `space`, `enter`, `f5`, `pageup`, a character, or
+`ctrl+` and `alt+` combinations. AED refuses a key bound to two actions,
+and Ctrl+C always closes the session. In the composer, keys that type or
+edit text stay text; an instrument key that types nothing, such as F2,
+still works the instrument. Hints on screen follow the bindings.
 
 `aed choose claude` or `aed choose codex` opens an optional numbered
 catalog. Enter model numbers in the order you want to govern them.

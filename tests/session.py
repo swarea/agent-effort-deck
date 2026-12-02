@@ -611,6 +611,29 @@ class SessionTests(unittest.TestCase):
         # The log never caught, so the charge only fell.
         self.assertLessEqual(self.read_events()[-1]["charge_percent"], 50.0)
 
+    def test_key_bindings_follow_the_configuration(self):
+        self.config_file.parent.mkdir(parents=True)
+        self.config_file.write_text(
+            '[controls.keys]\noperate = ["j", "f2"]\nstove = ["2"]\nquit = ["x"]\n')
+        terminal = self.open("demo", "--initial", "50", "--cycle", "3600", "--events",
+                             str(self.event_path), rows=22, columns=42, env=self.env)
+        terminal.expect("[ J ↑ ]   PUMP")
+        terminal.expect("X Quit")
+        terminal.send(b" q")  # Unbound now: neither strokes nor quits.
+        terminal.send(b"j")
+        self.wait_for(lambda: self.read_events()[-1]["state"]["strokes"] == 1)
+        terminal.send(b"2")  # A direct choice; the pump stores nothing to lose.
+        terminal.expect("[ J ] ADD LOG")
+        terminal.send(b"x")
+        terminal.finish(0)
+        self.assertEqual(self.read_events()[-1]["state"]["instrument"], "STOVE")
+
+        self.config_file.write_text('[controls.keys]\nsecondary = ["q"]\n')
+        clash = subprocess.run([BIN, "demo", "--json"], env={**os.environ, **self.env},
+                               capture_output=True, text=True)
+        self.assertIn("Q is bound to both secondary and quit", clash.stderr)
+        self.assertIn("[controls.keys]", clash.stderr)
+
     def test_mechanisms_are_drawn_where_there_is_room(self):
         for args, shown in (([], "empty"), (["--mechanism", "text"], "FIREBOX [")):
             terminal = self.open("demo", "--instrument", "stove", *args, rows=22, columns=42,

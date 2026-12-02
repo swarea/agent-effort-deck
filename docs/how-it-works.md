@@ -328,7 +328,10 @@ example with `aed run HOST --resume ID`, and pairs again.
 
 Remote input reaches the instrument only: strokes, logs, winding,
 dragging, the damper, the gauge fill and switching the instrument, which
-discards what the current one stores. Prompts, approvals,
+discards what the current one stores. A controller maps its own keys to
+actions with its own bindings and sends the action; the owner accepts
+only instrument actions, whatever key produced them, and draws that
+pane's hints in that pane's keys. Prompts, approvals,
 interruption and closing the session stay on the owning terminal. A
 pending approval is shown in the controller but decided in the owning
 pane. When the controller leaves or loses focus, a drag or held key ends.

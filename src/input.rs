@@ -225,3 +225,352 @@ mod tests {
         );
     }
 }
+
+/// What the operator asks for, whichever key asks for it.
+#[derive(
+    Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, serde::Deserialize, serde::Serialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum Action {
+    /// Stroke, add a log, wind or spin: the instrument's own action.
+    Operate,
+    /// The instrument's second control, such as the stove's damper.
+    Secondary,
+    NextInstrument,
+    Pump,
+    Stove,
+    Clockwork,
+    Flywheel,
+    GaugeFill,
+    Compose,
+    Conversation,
+    Details,
+    Focus,
+    ScrollUp,
+    ScrollDown,
+    ScrollEnd,
+    Approve,
+    Decline,
+    Refresh,
+    Interrupt,
+    Quit,
+}
+
+impl Action {
+    /// Actions a paired controller may send: the instrument and its gauge.
+    pub fn instrument(self) -> bool {
+        matches!(
+            self,
+            Self::Operate
+                | Self::Secondary
+                | Self::NextInstrument
+                | Self::Pump
+                | Self::Stove
+                | Self::Clockwork
+                | Self::Flywheel
+                | Self::GaugeFill
+        )
+    }
+
+    pub fn name(self) -> String {
+        serde_json::to_value(self)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .unwrap_or_default()
+    }
+
+    fn defaults(self) -> &'static [&'static str] {
+        match self {
+            Self::Operate => &["space", "f2"],
+            Self::Secondary => &["d"],
+            Self::NextInstrument => &["f5"],
+            Self::GaugeFill => &["f6"],
+            Self::Compose => &["enter"],
+            Self::Conversation => &["tab"],
+            Self::Details => &["f3"],
+            Self::Focus => &["f4"],
+            Self::ScrollUp => &["pageup"],
+            Self::ScrollDown => &["pagedown"],
+            Self::ScrollEnd => &["end"],
+            Self::Approve => &["y"],
+            Self::Decline => &["n"],
+            Self::Refresh => &["r"],
+            Self::Interrupt => &["esc"],
+            Self::Quit => &["q"],
+            Self::Pump | Self::Stove | Self::Clockwork | Self::Flywheel => &[],
+        }
+    }
+
+    const ALL: [Self; 20] = [
+        Self::Operate,
+        Self::Secondary,
+        Self::NextInstrument,
+        Self::Pump,
+        Self::Stove,
+        Self::Clockwork,
+        Self::Flywheel,
+        Self::GaugeFill,
+        Self::Compose,
+        Self::Conversation,
+        Self::Details,
+        Self::Focus,
+        Self::ScrollUp,
+        Self::ScrollDown,
+        Self::ScrollEnd,
+        Self::Approve,
+        Self::Decline,
+        Self::Refresh,
+        Self::Interrupt,
+        Self::Quit,
+    ];
+}
+
+/// A key and the modifiers that matter for it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Chord {
+    code: KeyCode,
+    modifiers: KeyModifiers,
+}
+
+impl Chord {
+    pub fn parse(text: &str) -> Option<Self> {
+        let text = text.trim().to_ascii_lowercase();
+        let mut modifiers = KeyModifiers::NONE;
+        let mut parts: Vec<&str> = text.split('+').collect();
+        let key = parts.pop()?;
+        for part in parts {
+            modifiers |= match part {
+                "ctrl" => KeyModifiers::CONTROL,
+                "alt" => KeyModifiers::ALT,
+                _ => return None,
+            };
+        }
+        let code = match key {
+            "space" => KeyCode::Char(' '),
+            "enter" => KeyCode::Enter,
+            "tab" => KeyCode::Tab,
+            "esc" => KeyCode::Esc,
+            "backspace" => KeyCode::Backspace,
+            "pageup" => KeyCode::PageUp,
+            "pagedown" => KeyCode::PageDown,
+            "home" => KeyCode::Home,
+            "end" => KeyCode::End,
+            "up" => KeyCode::Up,
+            "down" => KeyCode::Down,
+            "left" => KeyCode::Left,
+            "right" => KeyCode::Right,
+            "insert" => KeyCode::Insert,
+            "delete" => KeyCode::Delete,
+            key if key.starts_with('f') && key.len() > 1 => {
+                KeyCode::F(key[1..].parse().ok().filter(|n| (1..=12).contains(n))?)
+            }
+            key => {
+                let mut chars = key.chars();
+                let ch = chars.next()?;
+                if chars.next().is_some() || ch.is_control() {
+                    return None;
+                }
+                KeyCode::Char(ch)
+            }
+        };
+        Some(Self { code, modifiers })
+    }
+
+    fn of(key: &KeyEvent) -> Self {
+        // Letters match in either case; Shift is part of the character.
+        let code = match key.code {
+            KeyCode::Char(ch) => KeyCode::Char(ch.to_ascii_lowercase()),
+            code => code,
+        };
+        Self {
+            code,
+            modifiers: key.modifiers & (KeyModifiers::CONTROL | KeyModifiers::ALT),
+        }
+    }
+
+    /// Whether the chord would type a character into the composer.
+    fn types(self) -> bool {
+        matches!(self.code, KeyCode::Char(_)) && self.modifiers.is_empty()
+            || matches!(
+                self.code,
+                KeyCode::Enter | KeyCode::Tab | KeyCode::Esc | KeyCode::Backspace
+            )
+            || matches!(
+                self.code,
+                KeyCode::Up
+                    | KeyCode::Down
+                    | KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Home
+                    | KeyCode::End
+                    | KeyCode::Delete
+            )
+    }
+
+    pub fn label(self) -> String {
+        let key = match self.code {
+            KeyCode::Char(' ') => "Space".to_owned(),
+            KeyCode::Char(ch) => ch.to_ascii_uppercase().to_string(),
+            KeyCode::F(n) => format!("F{n}"),
+            KeyCode::PageUp => "PgUp".into(),
+            KeyCode::PageDown => "PgDn".into(),
+            code => format!("{code:?}"),
+        };
+        let mut label = String::new();
+        if self.modifiers.contains(KeyModifiers::CONTROL) {
+            label.push_str("Ctrl+");
+        }
+        if self.modifiers.contains(KeyModifiers::ALT) {
+            label.push_str("Alt+");
+        }
+        label + &key
+    }
+}
+
+/// Which action each key performs. Ctrl+C always closes the session and
+/// cannot be bound. Text editing in the composer is not rebindable.
+#[derive(Clone, Debug)]
+pub struct Keymap {
+    bindings: Vec<(Chord, Action)>,
+}
+
+impl Default for Keymap {
+    fn default() -> Self {
+        Self::new(&std::collections::BTreeMap::new()).expect("default bindings")
+    }
+}
+
+impl Keymap {
+    /// The default bindings with each action named in `overrides` given
+    /// exactly the keys listed for it.
+    pub fn new(
+        overrides: &std::collections::BTreeMap<Action, Vec<String>>,
+    ) -> anyhow::Result<Self> {
+        let mut bindings: Vec<(Chord, Action)> = Vec::new();
+        for action in Action::ALL {
+            let keys: Vec<String> = match overrides.get(&action) {
+                Some(keys) => keys.clone(),
+                None => action
+                    .defaults()
+                    .iter()
+                    .map(|key| (*key).to_owned())
+                    .collect(),
+            };
+            for key in keys {
+                let chord = Chord::parse(&key)
+                    .ok_or_else(|| anyhow::anyhow!("unknown key {key:?} for {}", action.name()))?;
+                anyhow::ensure!(
+                    chord != Chord::parse("ctrl+c").expect("ctrl+c"),
+                    "Ctrl+C always closes the session and cannot be bound to {}",
+                    action.name()
+                );
+                if let Some((_, other)) = bindings.iter().find(|(bound, _)| *bound == chord) {
+                    anyhow::bail!(
+                        "{} is bound to both {} and {}",
+                        chord.label(),
+                        other.name(),
+                        action.name()
+                    );
+                }
+                bindings.push((chord, action));
+            }
+        }
+        Ok(Self { bindings })
+    }
+
+    /// The action a key performs. In the composer, keys that type or edit
+    /// text are text, and only instrument actions on other keys apply.
+    pub fn action(&self, key: &KeyEvent, composing: bool) -> Option<Action> {
+        let chord = Chord::of(key);
+        self.bindings
+            .iter()
+            .find(|(bound, action)| {
+                *bound == chord && !(composing && (bound.types() || !action.instrument()))
+            })
+            .map(|(_, action)| *action)
+    }
+
+    /// The first key for an action, for hints; None when it has no key.
+    pub fn label(&self, action: Action) -> Option<String> {
+        self.bindings
+            .iter()
+            .find(|(_, bound)| *bound == action)
+            .map(|(chord, _)| chord.label())
+    }
+
+    /// The label of an instrument key usable while composing, if any.
+    pub fn composing_label(&self, action: Action) -> Option<String> {
+        self.bindings
+            .iter()
+            .find(|(chord, bound)| *bound == action && !chord.types())
+            .map(|(chord, _)| chord.label())
+    }
+}
+
+#[cfg(test)]
+mod keymap_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn press(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn defaults_and_overrides_map_keys_to_actions() {
+        let keys = Keymap::default();
+        assert_eq!(
+            keys.action(&press(KeyCode::Char(' ')), false),
+            Some(Action::Operate)
+        );
+        assert_eq!(
+            keys.action(&press(KeyCode::Char('D')), false),
+            Some(Action::Secondary)
+        );
+        // In the composer a space is text; F2 still works the instrument and
+        // Tab, which is not an instrument action, does nothing.
+        assert_eq!(keys.action(&press(KeyCode::Char(' ')), true), None);
+        assert_eq!(
+            keys.action(&press(KeyCode::F(2)), true),
+            Some(Action::Operate)
+        );
+        assert_eq!(keys.action(&press(KeyCode::F(3)), true), None);
+
+        let overrides = BTreeMap::from([
+            (Action::Operate, vec!["j".to_owned(), "ctrl+p".to_owned()]),
+            (Action::Stove, vec!["2".to_owned()]),
+        ]);
+        let keys = Keymap::new(&overrides).unwrap();
+        assert_eq!(keys.action(&press(KeyCode::Char(' ')), false), None);
+        assert_eq!(
+            keys.action(&press(KeyCode::Char('j')), false),
+            Some(Action::Operate)
+        );
+        let ctrl_p = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL);
+        assert_eq!(keys.action(&ctrl_p, true), Some(Action::Operate));
+        assert_eq!(
+            keys.action(&press(KeyCode::Char('2')), false),
+            Some(Action::Stove)
+        );
+        assert_eq!(keys.label(Action::Operate).as_deref(), Some("J"));
+        assert_eq!(
+            keys.composing_label(Action::Operate).as_deref(),
+            Some("Ctrl+P")
+        );
+    }
+
+    #[test]
+    fn conflicting_and_reserved_keys_are_refused() {
+        let taken = BTreeMap::from([(Action::Secondary, vec!["q".to_owned()])]);
+        assert!(
+            Keymap::new(&taken)
+                .unwrap_err()
+                .to_string()
+                .contains("both")
+        );
+        let reserved = BTreeMap::from([(Action::Quit, vec!["ctrl+c".to_owned()])]);
+        assert!(Keymap::new(&reserved).is_err());
+        let unknown = BTreeMap::from([(Action::Quit, vec!["hyper+q".to_owned()])]);
+        assert!(Keymap::new(&unknown).is_err());
+    }
+}

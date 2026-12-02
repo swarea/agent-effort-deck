@@ -137,11 +137,16 @@ impl TryFrom<String> for Rgb {
 #[serde(default, deny_unknown_fields)]
 pub struct Controls {
     pub mouse: bool,
+    /// Keys for actions, replacing each named action's default keys.
+    pub keys: std::collections::BTreeMap<crate::input::Action, Vec<String>>,
 }
 
 impl Default for Controls {
     fn default() -> Self {
-        Self { mouse: true }
+        Self {
+            mouse: true,
+            keys: Default::default(),
+        }
     }
 }
 
@@ -183,6 +188,8 @@ impl Config {
         };
         let config: Self =
             toml::from_str(&text).with_context(|| format!("read {}", path.display()))?;
+        crate::input::Keymap::new(&config.controls.keys)
+            .with_context(|| format!("read [controls.keys] in {}", path.display()))?;
         for (name, preset) in &config.presets {
             ensure!(
                 valid_name(name),

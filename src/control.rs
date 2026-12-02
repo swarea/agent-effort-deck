@@ -14,6 +14,7 @@
 
 use crate::{
     config::{Appearance, GaugeFill, GaugeStyle, MechanismStyle, Motion},
+    input::{Action, Keymap},
     store,
     tui::{Line, Screen, Signals},
 };
@@ -24,15 +25,16 @@ use crossterm::event::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 #[cfg(unix)]
 use std::{
     fs,
     io::{self, BufRead, Read, Write},
     os::unix::net::{UnixListener, UnixStream},
-};
-use std::{
-    path::PathBuf,
-    time::{Duration, Instant},
 };
 
 /// A controller sends small messages; the owner sends whole frames.
@@ -86,13 +88,16 @@ const SOCKET_PATH_LIMIT: usize = 100;
 
 /// How the controller's own pane wants the instrument drawn. These change
 /// presentation only.
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Preferences {
     pub gauge: Option<GaugeStyle>,
     pub fill: Option<GaugeFill>,
     pub motion: Option<Motion>,
     #[serde(default)]
     pub mechanism: Option<MechanismStyle>,
+    /// The controller's own bindings, so its hints name its keys.
+    #[serde(default)]
+    pub keys: BTreeMap<Action, Vec<String>>,
 }
 
 #[cfg(unix)]
@@ -309,7 +314,7 @@ impl Server {
         self.peer.as_mut()?.preferences.take()
     }
 
-    fn admit(&mut self, stream: UnixStream, now: Instant, events: &mut Vec<(Event, Instant)>) {
+    fn admit(&mut self, stream: UnixStream, now: Instant, events: &mut Vec<(Remote, Instant)>) {
         let Ok(mut wire) = Wire::new(stream, CONTROLLER_LIMIT) else {
             return;
         };
@@ -356,7 +361,7 @@ impl Server {
     /// Reads the current controller, then accepts a few waiting
     /// connections. Returns the paired controller's instrument input,
     /// stamped on the owner's clock.
-    pub fn poll(&mut self, now: Instant) -> Vec<(Event, Instant)> {
+    pub fn poll(&mut self, now: Instant) -> Vec<(Remote, Instant)> {
         let mut events = Vec::new();
         // Settle the current controller first: one that has just left must
         // not turn away the pane that replaces it.
@@ -370,7 +375,7 @@ impl Server {
         events
     }
 
-    fn read_peer(&mut self, now: Instant, events: &mut Vec<(Event, Instant)>) {
+    fn read_peer(&mut self, now: Instant, events: &mut Vec<(Remote, Instant)>) {
         let Some(peer) = &mut self.peer else {
             return;
         };
@@ -446,7 +451,7 @@ impl Server {
         if peer.wire.flush().is_err() || !open || closing || expired {
             if peer.stage == Stage::Paired {
                 // A drag or held key in the controller ends with it.
-                events.push((Event::FocusLost, now));
+                events.push((Remote::FocusLost, now));
             }
             let _ = peer.wire.flush();
             self.peer = None;
@@ -487,30 +492,31 @@ impl Drop for Server {
     }
 }
 
-/// The controller input the owner accepts: instrument operation only.
-fn remote_input(message: &Value) -> Option<Event> {
+/// Input from a paired controller, already reduced to what the owner may
+/// act on.
+pub enum Remote {
+    Action(Action, KeyEventKind),
+    Mouse(MouseEvent),
+    FocusLost,
+}
+
+/// The controller input the owner accepts: instrument actions, pointer
+/// input on the instrument, and focus loss.
+fn remote_input(message: &Value) -> Option<Remote> {
     if message["focus_lost"] == true {
-        return Some(Event::FocusLost);
+        return Some(Remote::FocusLost);
     }
-    if let Some(key) = message["key"].as_str() {
-        let code = match key {
-            "space" => KeyCode::Char(' '),
-            "d" => KeyCode::Char('d'),
-            "f2" => KeyCode::F(2),
-            "f5" => KeyCode::F(5),
-            "f6" => KeyCode::F(6),
-            _ => return None,
-        };
+    if let Some(action) = message.get("action") {
+        let action: Action = serde_json::from_value(action.clone()).ok()?;
+        if !action.instrument() {
+            return None;
+        }
         let kind = match message["kind"].as_str() {
             Some("repeat") => KeyEventKind::Repeat,
             Some("release") => KeyEventKind::Release,
             _ => KeyEventKind::Press,
         };
-        return Some(Event::Key(KeyEvent::new_with_kind(
-            code,
-            KeyModifiers::NONE,
-            kind,
-        )));
+        return Some(Remote::Action(action, kind));
     }
     let kind = match message["mouse"].as_str()? {
         "down" => MouseEventKind::Down(MouseButton::Left),
@@ -519,7 +525,7 @@ fn remote_input(message: &Value) -> Option<Event> {
         _ => return None,
     };
     let at = |key: &str| message[key].as_u64().map(|n| n.min(1000) as u16);
-    Some(Event::Mouse(MouseEvent {
+    Some(Remote::Mouse(MouseEvent {
         kind,
         column: at("column")?,
         row: at("row")?,
@@ -529,24 +535,19 @@ fn remote_input(message: &Value) -> Option<Event> {
 
 /// The controller's encoding of a terminal event, if the owner would use
 /// it. Mouse input carries the size of the layout it was aimed at.
-fn encode(input: &Event, sent_ms: u64, size: (u16, u16)) -> Option<Value> {
+fn encode(input: &Event, sent_ms: u64, size: (u16, u16), keys: &Keymap) -> Option<Value> {
     match input {
         Event::FocusLost => Some(json!({"focus_lost": true, "t": sent_ms})),
         Event::Key(key) => {
-            let name = match key.code {
-                KeyCode::Char(' ') => "space",
-                KeyCode::Char('d' | 'D') => "d",
-                KeyCode::F(2) => "f2",
-                KeyCode::F(5) => "f5",
-                KeyCode::F(6) => "f6",
-                _ => return None,
-            };
+            let action = keys
+                .action(key, false)
+                .filter(|action| action.instrument())?;
             let kind = match key.kind {
                 KeyEventKind::Press => "press",
                 KeyEventKind::Repeat => "repeat",
                 KeyEventKind::Release => "release",
             };
-            Some(json!({"key": name, "kind": kind, "t": sent_ms}))
+            Some(json!({"action": action, "kind": kind, "t": sent_ms}))
         }
         Event::Mouse(mouse) => {
             let kind = match mouse.kind {
@@ -687,7 +688,13 @@ enum Link {
 
 #[cfg(unix)]
 /// `aed control`: operate a session's instrument from this terminal.
-pub fn run(selector: Option<&str>, appearance: &Appearance, mouse: bool) -> Result<i32> {
+pub fn run(
+    selector: Option<&str>,
+    appearance: &Appearance,
+    mouse: bool,
+    bindings: &BTreeMap<Action, Vec<String>>,
+) -> Result<i32> {
+    let keys = Keymap::new(bindings)?;
     let (host, native_id) = discover(selector)?;
     let path = socket_path(&host, &native_id)?;
     let preferences = Preferences {
@@ -695,6 +702,7 @@ pub fn run(selector: Option<&str>, appearance: &Appearance, mouse: bool) -> Resu
         fill: Some(appearance.gauge_fill),
         motion: Some(appearance.motion),
         mechanism: Some(appearance.mechanism),
+        keys: bindings.clone(),
     };
     let short: String = native_id.chars().take(8).collect();
     let signals = Signals::new()?;
@@ -876,7 +884,7 @@ pub fn run(selector: Option<&str>, appearance: &Appearance, mouse: bool) -> Resu
                     }
                     Link::Paired => {
                         if let Some(message) =
-                            encode(&input, start.elapsed().as_millis() as u64, size)
+                            encode(&input, start.elapsed().as_millis() as u64, size, &keys)
                         {
                             connection.send(&message);
                         }
@@ -916,7 +924,7 @@ impl Server {
         match self.0 {}
     }
 
-    pub fn poll(&mut self, _now: Instant) -> Vec<(Event, Instant)> {
+    pub fn poll(&mut self, _now: Instant) -> Vec<(Remote, Instant)> {
         match self.0 {}
     }
 
@@ -926,7 +934,12 @@ impl Server {
 }
 
 #[cfg(not(unix))]
-pub fn run(_selector: Option<&str>, _appearance: &Appearance, _mouse: bool) -> Result<i32> {
+pub fn run(
+    _selector: Option<&str>,
+    _appearance: &Appearance,
+    _mouse: bool,
+    _bindings: &BTreeMap<Action, Vec<String>>,
+) -> Result<i32> {
     bail!("operating from another pane needs a Unix platform")
 }
 
@@ -965,20 +978,40 @@ mod tests {
 
     #[test]
     fn only_instrument_input_crosses_the_socket() {
-        for key in ["q", "enter", "esc", "y", "n", "tab", "f3", "f4"] {
-            assert!(remote_input(&json!({"key": key})).is_none(), "{key}");
+        // Session actions never cross, whatever the controller binds them to.
+        for action in [
+            "quit",
+            "interrupt",
+            "compose",
+            "approve",
+            "decline",
+            "conversation",
+            "details",
+            "focus",
+            "scroll-up",
+            "refresh",
+            "no-such-action",
+        ] {
+            assert!(
+                remote_input(&json!({"action": action})).is_none(),
+                "{action}"
+            );
         }
+        assert!(remote_input(&json!({"key": "space"})).is_none());
         assert!(remote_input(&json!({"mouse": "right", "column": 1, "row": 1})).is_none());
         assert!(matches!(
-            remote_input(&json!({"key": "space", "kind": "repeat"})),
-            Some(Event::Key(KeyEvent {
-                code: KeyCode::Char(' '),
-                kind: KeyEventKind::Repeat,
-                ..
-            }))
+            remote_input(&json!({"action": "operate", "kind": "repeat"})),
+            Some(Remote::Action(Action::Operate, KeyEventKind::Repeat))
         ));
+        // The controller sends its own keys as instrument actions only.
+        let keys = Keymap::default();
         let quit = Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
-        assert!(encode(&quit, 0, (40, 16)).is_none());
+        assert!(encode(&quit, 0, (40, 16), &keys).is_none());
+        let space = Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert_eq!(
+            encode(&space, 0, (40, 16), &keys).unwrap()["action"],
+            "operate"
+        );
     }
 
     fn server(name: &str) -> (Server, PathBuf) {
@@ -1035,13 +1068,16 @@ mod tests {
         let (mut server, dir) = server("leave");
         let (owner_end, mut controller) = UnixStream::pair().unwrap();
         server.peer = Some(peer(owner_end));
-        writeln!(controller, "{}", json!({"key": "space", "t": 1})).unwrap();
+        writeln!(controller, "{}", json!({"action": "operate", "t": 1})).unwrap();
         writeln!(controller, "{}", json!({"detach": true})).unwrap();
         drop(controller);
         let events = server.poll(Instant::now());
         assert!(matches!(
             events.as_slice(),
-            [(Event::Key(_), _), (Event::FocusLost, _)]
+            [
+                (Remote::Action(Action::Operate, _), _),
+                (Remote::FocusLost, _)
+            ]
         ));
         assert!(server.peer.is_none());
         drop(server);

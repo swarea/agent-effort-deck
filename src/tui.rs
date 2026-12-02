@@ -1,3 +1,5 @@
+use crate::control::Remote;
+use crate::input::{Action, Keymap};
 use crate::mechanism;
 use crate::session::{Agent, Boundary};
 use crate::{
@@ -459,6 +461,30 @@ pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
     rows
 }
 
+const SCROLL: &[Action] = &[Action::ScrollUp, Action::ScrollDown];
+
+/// Key hints such as "Tab Response   F3 Details" in this pane's bindings.
+/// An action without a key is left out.
+fn hints(view: &View, items: &[(&[Action], &str)]) -> String {
+    items
+        .iter()
+        .filter_map(|(actions, text)| {
+            let keys: Option<Vec<String>> = actions
+                .iter()
+                .map(|action| view.keys.label(*action))
+                .collect();
+            keys.map(|keys| format!("{} {text}", keys.join("/")))
+        })
+        .collect::<Vec<_>>()
+        .join("   ")
+}
+
+/// Where an input came from: this pane's terminal or a paired controller.
+enum Source {
+    Local(Event),
+    Remote(Remote),
+}
+
 /// A controller pane connected to this session's control socket.
 #[derive(Clone, Default, PartialEq, Eq)]
 enum ControlPane {
@@ -485,6 +511,8 @@ struct View {
     gauge_style: GaugeStyle,
     gauge_fill: GaugeFill,
     mechanism: MechanismStyle,
+    /// The keys this pane's operator presses for each action.
+    keys: Keymap,
     instrument_focus: bool,
     provider_view: bool,
     provider_scroll: usize,
@@ -984,7 +1012,11 @@ fn instrument(
         let ask = Line::new(
             Tone::Accent,
             format!(
-                "F5 AGAIN → {}  · {:.0} stored is lost",
+                "{} AGAIN → {}  · {:.0} stored is lost",
+                view.keys
+                    .label(Action::NextInstrument)
+                    .unwrap_or_else(|| "SWITCH".into())
+                    .to_uppercase(),
                 next.name().to_uppercase(),
                 gauge.instrument.stored_percent()
             ),
@@ -997,16 +1029,23 @@ fn instrument(
     }
     frame.lines.extend(mechanism);
     let action = gauge.instrument.action();
+    // The key the operator actually presses, which the pump's handle and
+    // the clockwork's key decorate.
+    let key = view
+        .keys
+        .label(Action::Operate)
+        .unwrap_or_else(|| "·".into())
+        .to_uppercase();
     let control = match (gauge.instrument.kind(), animate) {
-        (Kind::Pump, true) => format!(" [ SPACE ↓ ]   {action} "),
-        (Kind::Pump, false) => format!(" [ SPACE ↑ ]   {action} "),
-        (Kind::Stove, true) => format!(" [ SPACE ▼ ] {action} "),
-        (Kind::Stove, false) => format!(" [ SPACE ] {action} "),
+        (Kind::Pump, true) => format!(" [ {key} ↓ ]   {action} "),
+        (Kind::Pump, false) => format!(" [ {key} ↑ ]   {action} "),
+        (Kind::Stove, true) => format!(" [ {key} ▼ ] {action} "),
+        (Kind::Stove, false) => format!(" [ {key} ] {action} "),
         (Kind::Flywheel, _) => {
             if width >= 34 {
-                " [ SPACE ] SPIN   ← drag → ".into()
+                format!(" [ {key} ] SPIN   ← drag → ")
             } else {
-                " [ SPACE ] SPIN ".into()
+                format!(" [ {key} ] SPIN ")
             }
         }
         (Kind::Clockwork, _) => {
@@ -1015,8 +1054,8 @@ fn instrument(
                 Instrument::Clockwork { turns, .. } => *turns,
                 _ => 0,
             };
-            let key = ["◴", "◷", "◶", "◵"][(turns % 4) as usize];
-            format!(" [ SPACE {key} ]   {action} ")
+            let turn = ["◴", "◷", "◶", "◵"][(turns % 4) as usize];
+            format!(" [ {key} {turn} ]   {action} ")
         }
     };
     let row = frame.lines.len();
@@ -1024,7 +1063,13 @@ fn instrument(
     frame.controls.pump = Some((row, 0, start));
     let mut line = Line::new(Tone::Charge, control);
     if let Some(label) = gauge.instrument.secondary() {
-        let damper = format!("[ D ] {label}");
+        let damper = format!(
+            "[ {} ] {label}",
+            view.keys
+                .label(Action::Secondary)
+                .unwrap_or_else(|| "·".into())
+                .to_uppercase()
+        );
         if damper_below {
             frame.controls.secondary = Some((row + 1, 0, damper.width().min(width)));
             frame.lines.push(line);
@@ -1197,7 +1242,10 @@ fn response(
         );
         footer.push(Line::new(Tone::Quiet, "Enter Send   Alt+Enter Line break"));
     } else if agent.ready() {
-        footer.push(Line::new(Tone::Charge, "Enter Prompt   PgUp/PgDn Scroll"));
+        footer.push(Line::new(
+            Tone::Charge,
+            hints(view, &[(&[Action::Compose], "Prompt"), (SCROLL, "Scroll")]),
+        ));
     } else {
         footer.push(Line::new(Tone::Quiet, "Esc Interrupt   PgUp/PgDn Scroll"));
     }
@@ -1256,13 +1304,21 @@ fn approval(
         frame.lines.push(Line::new(Tone::Plain, row));
     }
     if can_accept {
-        frame
-            .lines
-            .push(Line::new(Tone::Accent, "Y Approve once   N Decline"));
+        frame.lines.push(Line::new(
+            Tone::Accent,
+            hints(
+                view,
+                &[
+                    (&[Action::Approve], "Approve once"),
+                    (&[Action::Decline], "Decline"),
+                ],
+            ),
+        ));
     } else {
-        frame
-            .lines
-            .push(Line::new(Tone::Quiet, "PgDn/PgUp Review   N Decline"));
+        frame.lines.push(Line::new(
+            Tone::Quiet,
+            hints(view, &[(SCROLL, "Review"), (&[Action::Decline], "Decline")]),
+        ));
     }
     if !agent.ui().notice.is_empty() {
         frame.lines.push(Line::new(
@@ -1304,12 +1360,18 @@ fn layout(
             Condition::Exhausted => (Tone::Warning, "EXHAUSTED".into()),
             Condition::Available => (
                 Tone::Charge,
-                match gauge.instrument.kind() {
-                    Kind::Pump => "Space Pump".into(),
-                    Kind::Stove => "Space Log".into(),
-                    Kind::Clockwork => "Space Wind".into(),
-                    Kind::Flywheel => "Space Spin".into(),
-                },
+                hints(
+                    view,
+                    &[(
+                        &[Action::Operate],
+                        match gauge.instrument.kind() {
+                            Kind::Pump => "Pump",
+                            Kind::Stove => "Log",
+                            Kind::Clockwork => "Wind",
+                            Kind::Flywheel => "Spin",
+                        },
+                    )],
+                ),
             ),
         };
         if let Some(agent) = agent {
@@ -1521,20 +1583,44 @@ fn layout(
                 frame.lines.push(Line::default());
             }
         }
+        // While typing, only an instrument key that types nothing supplies.
+        let supply = view
+            .keys
+            .composing_label(Action::Operate)
+            .map_or(String::new(), |key| format!("{key} Supply   "));
         let shortcuts = if view.remote {
-            "F5 Switch   Q Detach"
+            // Esc and Q are the controller's own way out.
+            let switch = hints(view, &[(&[Action::NextInstrument], "Switch")]);
+            format!("{switch}   Q Detach").trim_start().to_owned()
         } else if agent.is_some() {
             if view.provider_view && !view.composing {
-                "F3 Back   R Refresh   PgUp/PgDn Scroll"
+                hints(
+                    view,
+                    &[
+                        (&[Action::Details], "Back"),
+                        (&[Action::Refresh], "Refresh"),
+                        (SCROLL, "Scroll"),
+                    ],
+                )
             } else if view.composing {
-                "Esc Back   F2 Supply   Ctrl+C Quit"
+                format!("Esc Back   {supply}Ctrl+C Quit")
             } else if view.response_view {
-                "Tab Gauge   F2 Supply   Ctrl+C Quit"
+                let gauge = hints(view, &[(&[Action::Conversation], "Gauge")]);
+                format!("{gauge}   {supply}Ctrl+C Quit")
+                    .trim_start()
+                    .to_owned()
             } else {
-                "Tab Response   F3 Details   F4 View"
+                hints(
+                    view,
+                    &[
+                        (&[Action::Conversation], "Response"),
+                        (&[Action::Details], "Details"),
+                        (&[Action::Focus], "View"),
+                    ],
+                )
             }
         } else {
-            "Q Quit"
+            hints(view, &[(&[Action::Quit], "Quit")])
         };
         frame.lines.push(match &view.control_pane {
             ControlPane::Pairing(code) => Line::new(
@@ -1689,6 +1775,7 @@ pub fn run(
         gauge_style: options.appearance.gauge,
         gauge_fill: options.appearance.gauge_fill,
         mechanism: options.appearance.mechanism,
+        keys: Keymap::new(&options.keys)?,
         instrument_focus: options.appearance.view == crate::config::View::Instrument,
         ..View::default()
     };
@@ -1728,14 +1815,18 @@ pub fn run(
                 break code;
             }
             let now = Instant::now();
-            let mut inputs: Vec<(bool, Event, Instant)> = events
+            let mut inputs: Vec<(Source, Instant)> = events
                 .drain(..)
-                .map(|(input, at)| (false, input, at))
+                .map(|(input, at)| (Source::Local(input), at))
                 .collect();
             if let Some(server) = &mut control {
                 let paired = server.poll(now);
-                inputs.extend(paired.into_iter().map(|(input, at)| (true, input, at)));
-                inputs.sort_by_key(|(_, _, at)| *at);
+                inputs.extend(
+                    paired
+                        .into_iter()
+                        .map(|(input, at)| (Source::Remote(input), at)),
+                );
+                inputs.sort_by_key(|(_, at)| *at);
                 let pane = match server.status() {
                     crate::control::Status::Idle => ControlPane::None,
                     crate::control::Status::Pairing(code) => ControlPane::Pairing(code.into()),
@@ -1771,6 +1862,10 @@ pub fn run(
                     remote.gauge_style = preferences.gauge.unwrap_or(remote.gauge_style);
                     remote.gauge_fill = preferences.fill.unwrap_or(remote.gauge_fill);
                     remote.mechanism = preferences.mechanism.unwrap_or(remote.mechanism);
+                    // Only for hints: the controller maps its own keys.
+                    if let Ok(keys) = Keymap::new(&preferences.keys) {
+                        remote.keys = keys;
+                    }
                     if let Some(motion) = preferences.motion {
                         remote_motion = matches!(motion, Motion::Normal);
                     }
@@ -1779,7 +1874,7 @@ pub fn run(
             // Use the previous host activity for the elapsed interval.
             // The host's newly received state applies from this sample onward.
             let drain = drain_for(agent.as_deref());
-            let first = inputs.first().map_or(now, |(_, _, at)| (*at).max(clock));
+            let first = inputs.first().map_or(now, |(_, at)| (*at).max(clock));
             crate::instrument::advance(
                 &mut deck,
                 &mut instrument,
@@ -1832,7 +1927,7 @@ pub fn run(
                 controls = Controls::default();
             }
             let mut quit = None;
-            for (from_remote, input, at) in inputs {
+            for (input, at) in inputs {
                 // A controller's input can be stamped before the last sample.
                 let at = at.max(clock);
                 crate::instrument::advance(
@@ -1843,18 +1938,21 @@ pub fn run(
                 );
                 clock = at;
                 let kind = instrument.kind();
-                if from_remote {
-                    dispatch_remote(
-                        input,
-                        at,
-                        &mut deck,
-                        &mut instrument,
-                        &mut remote,
-                        &remote_controls,
-                    );
-                    release_on_switch(kind, &instrument, &mut view, &mut remote);
-                    continue;
-                }
+                let input = match input {
+                    Source::Local(input) => input,
+                    Source::Remote(input) => {
+                        dispatch_remote(
+                            input,
+                            at,
+                            &mut deck,
+                            &mut instrument,
+                            &mut remote,
+                            &remote_controls,
+                        );
+                        release_on_switch(kind, &instrument, &mut view, &mut remote);
+                        continue;
+                    }
+                };
                 if let Some(code) = dispatch(
                     input,
                     at,
@@ -2175,7 +2273,7 @@ fn operate_mouse(
 /// Input from a paired controller pane. It reaches the instrument and the
 /// gauge fill only; prompts, approvals and quitting stay with the owner.
 fn dispatch_remote(
-    input: Event,
+    input: Remote,
     at: Instant,
     deck: &mut Deck,
     instrument: &mut Instrument,
@@ -2183,22 +2281,16 @@ fn dispatch_remote(
     controls: &Controls,
 ) {
     match input {
-        Event::FocusLost | Event::Resize(..) => view.crank = None,
-        Event::Mouse(mouse) => operate_mouse(mouse, at, deck, instrument, view, controls),
-        Event::Key(key) => {
-            let repeat = match key.kind {
+        Remote::FocusLost => view.crank = None,
+        Remote::Mouse(mouse) => operate_mouse(mouse, at, deck, instrument, view, controls),
+        Remote::Action(action, kind) if action.instrument() => {
+            let repeat = match kind {
                 KeyEventKind::Press => false,
                 KeyEventKind::Repeat => true,
                 KeyEventKind::Release => return,
             };
-            match key.code {
-                KeyCode::Char(' ') | KeyCode::F(2) if !repeat || instrument.winds_while_held() => {
-                    key_stroke(deck, instrument, view, at)
-                }
-                KeyCode::Char('d') if !repeat => instrument.operate_secondary(),
-                KeyCode::F(6) if !repeat => view.gauge_fill = view.gauge_fill.other(),
-                KeyCode::F(5) if !repeat => switch_instrument(deck, instrument, view, at),
-                _ => {}
+            if !repeat || (action == Action::Operate && instrument.winds_while_held()) {
+                instrument_action(action, at, deck, instrument, view);
             }
         }
         _ => {}
@@ -2246,8 +2338,17 @@ fn dispatch(
         KeyEventKind::Repeat => true,
         KeyEventKind::Release => return Ok(None),
     };
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        return Ok(Some(130));
+    }
+    let approving = agent
+        .as_deref()
+        .is_some_and(|live| !live.ui().approvals.is_empty());
+    // An approval takes its keys even while a draft is open.
+    let action = view.keys.action(&key, view.composing && !approving);
     // Held keys repeat while typing and scrolling; nothing else acts twice.
     let editing = view.composing
+        && action.is_none()
         && matches!(
             key.code,
             KeyCode::Char(_)
@@ -2256,46 +2357,33 @@ fn dispatch(
                 | KeyCode::Left
                 | KeyCode::Right
         );
-    let winding = instrument.winds_while_held()
-        && (key.code == KeyCode::F(2) || (!view.composing && key.code == KeyCode::Char(' ')));
-    if repeat && !(editing || winding || matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)) {
+    let winding = action == Some(Action::Operate) && instrument.winds_while_held();
+    let scrolling = matches!(action, Some(Action::ScrollUp | Action::ScrollDown));
+    if repeat && !(editing || winding || scrolling) {
         return Ok(None);
     }
-    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-        return Ok(Some(130));
-    }
-    if !view.composing && key.code == KeyCode::F(5) {
-        switch_instrument(deck, instrument, view, at);
+    // The instrument answers its own actions in every view.
+    if let Some(action) = action.filter(|action| action.instrument()) {
+        instrument_action(action, at, deck, instrument, view);
         return Ok(None);
     }
-    if !view.composing && key.code == KeyCode::F(6) {
-        view.gauge_fill = view.gauge_fill.other();
-        return Ok(None);
-    }
-    if key.code == KeyCode::F(2) {
-        key_stroke(deck, instrument, view, at);
-        return Ok(None);
-    }
-    if let Some(live) = agent
-        .as_deref_mut()
-        .filter(|live| !live.ui().approvals.is_empty())
-    {
+    if let Some(live) = agent.as_deref_mut().filter(|_| approving) {
         let visible = controls.approval.as_ref().filter(|(id, _)| {
             live.ui()
                 .approvals
                 .front()
                 .is_some_and(|approval| approval.id == *id)
         });
-        match key.code {
-            KeyCode::Char('y') if visible.is_some_and(|(_, can_accept)| *can_accept) => {
+        match action {
+            Some(Action::Approve) if visible.is_some_and(|(_, can_accept)| *can_accept) => {
                 live.decide(true)?
             }
-            KeyCode::Char('n') if visible.is_some() => live.decide(false)?,
-            KeyCode::Esc => live.interrupt()?,
-            KeyCode::PageUp => view.approval_scroll = view.approval_scroll.saturating_sub(1),
-            KeyCode::PageDown => view.approval_scroll = view.approval_scroll.saturating_add(1),
-            KeyCode::Char(' ') => key_stroke(deck, instrument, view, at),
-            KeyCode::Char('d') | KeyCode::Char('D') => instrument.operate_secondary(),
+            Some(Action::Decline) if visible.is_some() => live.decide(false)?,
+            Some(Action::Interrupt) => live.interrupt()?,
+            Some(Action::ScrollUp) => view.approval_scroll = view.approval_scroll.saturating_sub(1),
+            Some(Action::ScrollDown) => {
+                view.approval_scroll = view.approval_scroll.saturating_add(1)
+            }
             _ => {}
         }
         return Ok(None);
@@ -2303,7 +2391,7 @@ fn dispatch(
     if !view.composing
         && let Some(live) = agent.as_deref_mut()
     {
-        if key.code == KeyCode::F(3) {
+        if action == Some(Action::Details) {
             view.provider_view = !view.provider_view;
             if view.provider_view {
                 view.provider_scroll = 0;
@@ -2312,18 +2400,21 @@ fn dispatch(
             return Ok(None);
         }
         if view.provider_view {
-            match key.code {
-                KeyCode::Esc | KeyCode::Tab => view.provider_view = false,
-                KeyCode::Char('r') => live.refresh_provider_details()?,
-                KeyCode::PageUp => view.provider_scroll = view.provider_scroll.saturating_sub(4),
-                KeyCode::PageDown => view.provider_scroll = view.provider_scroll.saturating_add(4),
-                KeyCode::Char(' ') => key_stroke(deck, instrument, view, at),
-                KeyCode::Char('q') => return Ok(Some(0)),
+            match action {
+                Some(Action::Interrupt | Action::Conversation) => view.provider_view = false,
+                Some(Action::Refresh) => live.refresh_provider_details()?,
+                Some(Action::ScrollUp) => {
+                    view.provider_scroll = view.provider_scroll.saturating_sub(4)
+                }
+                Some(Action::ScrollDown) => {
+                    view.provider_scroll = view.provider_scroll.saturating_add(4)
+                }
+                Some(Action::Quit) => return Ok(Some(0)),
                 _ => {}
             }
             return Ok(None);
         }
-        if key.code == KeyCode::F(4) {
+        if action == Some(Action::Focus) {
             view.instrument_focus = !view.instrument_focus;
             view.response_view = false;
             view.conversation_for_remote = false;
@@ -2388,25 +2479,47 @@ fn dispatch(
         }
         return Ok(None);
     }
-    match key.code {
-        KeyCode::Char(' ') => key_stroke(deck, instrument, view, at),
-        KeyCode::Char('d') | KeyCode::Char('D') => instrument.operate_secondary(),
-        KeyCode::Char('q') => return Ok(Some(0)),
-        KeyCode::Esc if agent.is_none() => return Ok(Some(0)),
-        KeyCode::Esc => agent.as_deref_mut().expect("live session").interrupt()?,
-        KeyCode::Tab if agent.is_some() => {
+    match action {
+        Some(Action::Quit) => return Ok(Some(0)),
+        Some(Action::Interrupt) if agent.is_none() => return Ok(Some(0)),
+        Some(Action::Interrupt) => agent.as_deref_mut().expect("live session").interrupt()?,
+        Some(Action::Conversation) if agent.is_some() => {
             view.response_view = !view.response_view;
             view.conversation_for_remote = false;
         }
-        KeyCode::Enter if agent.as_deref().is_some_and(|live| live.ready()) => {
+        Some(Action::Compose) if agent.as_deref().is_some_and(|live| live.ready()) => {
             view.composing = true
         }
-        KeyCode::PageUp => view.scroll = view.scroll.saturating_add(5),
-        KeyCode::PageDown => view.scroll = view.scroll.saturating_sub(5),
-        KeyCode::End => view.scroll = 0,
+        Some(Action::ScrollUp) => view.scroll = view.scroll.saturating_add(5),
+        Some(Action::ScrollDown) => view.scroll = view.scroll.saturating_sub(5),
+        Some(Action::ScrollEnd) => view.scroll = 0,
         _ => {}
     }
     Ok(None)
+}
+
+/// An instrument action from either pane.
+fn instrument_action(
+    action: Action,
+    at: Instant,
+    deck: &mut Deck,
+    instrument: &mut Instrument,
+    view: &mut View,
+) {
+    let chosen = match action {
+        Action::Operate => return key_stroke(deck, instrument, view, at),
+        Action::Secondary => return instrument.operate_secondary(),
+        Action::GaugeFill => return view.gauge_fill = view.gauge_fill.other(),
+        Action::NextInstrument => instrument.kind().next(),
+        Action::Pump => Kind::Pump,
+        Action::Stove => Kind::Stove,
+        Action::Clockwork => Kind::Clockwork,
+        Action::Flywheel => Kind::Flywheel,
+        _ => return,
+    };
+    if chosen != instrument.kind() {
+        switch_instrument(deck, instrument, view, at, chosen);
+    }
 }
 
 /// Terminal autorepeat sends presses about 25–50 ms apart, faster than a
@@ -2491,8 +2604,13 @@ const SWITCH_WINDOW: Duration = Duration::from_secs(3);
 /// change stay as they are; what the old mechanism stored belongs to it
 /// and is lost, and the new one starts empty, so switching never adds
 /// charge. With supply stored, the first press only asks.
-fn switch_instrument(deck: &Deck, instrument: &mut Instrument, view: &mut View, now: Instant) {
-    let next = instrument.kind().next();
+fn switch_instrument(
+    deck: &Deck,
+    instrument: &mut Instrument,
+    view: &mut View,
+    now: Instant,
+    next: Kind,
+) {
     let confirmed = view.switch_to.is_some_and(|(at, kind)| {
         kind == next && now.saturating_duration_since(at) < SWITCH_WINDOW
     });
