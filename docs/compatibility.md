@@ -449,6 +449,19 @@ with Codex installed by npm and its existing sign-in.
   real model, or a controller on a live Windows session. The account's
   limit ended the turn before a reply.
 
+### 2026-12-02 · Claude Code 2.1.331 · a downgrade within one response
+
+Recorded for `docs/live.gif` on Linux x86_64 under WSL2, with a Sonnet →
+Haiku deck, 10% initial charge, a 30-second cycle and a 3-second grace.
+
+- **Observed.** The deck reached zero 2.3 s into the turn, and the target
+  moved to `claude-haiku-5-5 / max` when grace ended. Claude Code confirmed
+  Haiku 0.17 s later. The response already in progress reported
+  `claude-sonnet-5-5`; it had started before the change.
+- **Observed.** Claude Code answered `initialize` only after the user's
+  `SessionStart` hooks ran, about 6 s on this machine, and once took longer
+  than AED's former 15 s limit. AED now waits up to 75 s for it.
+
 ## Native host investigations
 
 ### 2026-12-02 · OpenCode 2.4.1 · local provider stand-in

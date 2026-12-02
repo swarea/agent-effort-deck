@@ -131,7 +131,7 @@ asks it for the model and effort the deck targets, and shows what the host
 confirmed. Within that session, model switches AED did not make are
 refused or reported.
 
-![A real Claude Code session under AED: the deck idles while the prompt is written, turns critical during the turn and downgrades Sonnet to Haiku. The host confirms Haiku while the response already in progress is still served by Sonnet.](docs/live.gif)
+![A real Claude Code session under AED: the deck runs out during the turn, and after its grace period the target moves from Sonnet to Haiku. Claude Code confirms Haiku a fifth of a second later, while the response already in progress is still reported as served by Sonnet.](docs/live.gif)
 
 ```sh
 aed run claude                         # use the current native model
