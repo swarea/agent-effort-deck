@@ -49,6 +49,19 @@ pub fn read_events(timeout: Duration, limit: usize) -> io::Result<Result<Vec<Eve
     Ok(Ok(events))
 }
 
+/// The session's result, or the hangup status when it ended in an error
+/// because its terminal had gone: drawing to or sizing a hung-up terminal
+/// fails before AED reads it on some systems, such as macOS.
+pub fn or_hangup<T: From<i32>>(result: anyhow::Result<T>) -> anyhow::Result<T> {
+    result.or_else(|error| {
+        if hung_up(Duration::ZERO).unwrap_or(true) {
+            Ok(T::from(HANGUP))
+        } else {
+            Err(error)
+        }
+    })
+}
+
 /// Waits up to `timeout` for the terminal to have input, and says whether
 /// it hung up instead.
 #[cfg(unix)]

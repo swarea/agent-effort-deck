@@ -2573,6 +2573,7 @@ pub fn run(
         };
         Ok(code)
     })();
+    let result = crate::input::or_hangup(result);
     signals.settle();
     drop(screen);
     if agent.is_none() {

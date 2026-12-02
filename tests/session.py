@@ -1724,16 +1724,34 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(list(sockets.iterdir()), [])
         self.assertEqual(oct(sockets.stat().st_mode & 0o777), "0o700")
 
+    def split_paste(self, parts):
+        """Opens a Codex composer and sends `parts` as separate reads.
+
+        A terminal delivers such a split within microseconds. A busy
+        machine can stretch the pause past AED's 50 ms window, which is a
+        different input, so try again, and skip if it always does."""
+        for _ in range(3):
+            self.event_path.unlink(missing_ok=True)
+            terminal = self.open("run", "codex", "--events", str(self.event_path), env=self.env)
+            terminal.expect("LIVE")
+            terminal.send(b"\r")
+            terminal.expect("Enter Send")
+            sent = []
+            for part in parts:
+                # A short spin: macOS stretches even a 10 ms sleep.
+                while sent and time.monotonic() - sent[-1] < 0.005:
+                    pass
+                sent.append(time.monotonic())
+                terminal.send(part)
+            widest = max(b - a for a, b in zip(sent, sent[1:]))
+            if widest < 0.04:
+                return terminal
+            terminal.close()
+        self.skipTest(f"the runner stretched a 5 ms pause to {widest:.3f} s")
+
     def test_a_paste_split_after_its_escape_is_still_a_paste(self):
-        terminal = self.open("run", "codex", "--events", str(self.event_path), env=self.env)
-        terminal.expect("LIVE")
-        terminal.send(b"\r")
-        terminal.expect("Enter Send")
-        # The kernel can deliver one write in two reads; here the first ends
-        # just after the escape that starts the paste.
-        terminal.send(b"\x1b")
-        time.sleep(0.01)
-        terminal.send(b"[200~first confidential prompt\x1b[201~")
+        # The first read ends just after the escape that starts the paste.
+        terminal = self.split_paste([b"\x1b", b"[200~first confidential prompt\x1b[201~"])
         terminal.expect("first confidential prompt")
         # Its text was not typed as commands: no stroke, still composing.
         self.assertEqual(self.read_events()[-1]["state"]["strokes"], 0)
@@ -1744,30 +1762,11 @@ class SessionTests(unittest.TestCase):
 
     def test_a_paste_split_at_both_markers_then_enter_submits(self):
         # Both markers split just after their escape bytes; the Enter that
-        # follows the paste is a real key press. A terminal delivers such a
-        # split within microseconds. A busy machine can stretch the pause
-        # past AED's 50 ms window, which is a different input, so try again.
-        for attempt in range(3):
-            self.event_path.unlink(missing_ok=True)
-            terminal = self.open("run", "codex", "--events", str(self.event_path), env=self.env)
-            terminal.expect("LIVE")
-            terminal.send(b"\r")
-            terminal.expect("Enter Send")
-            gaps = []
-            for part in (b"\x1b", b"[200~first confidential prompt\x1b", b"[201~\r"):
-                # A short spin: macOS stretches a 10 ms sleep past the window.
-                while gaps and time.monotonic() - gaps[-1] < 0.005:
-                    pass
-                gaps.append(time.monotonic())
-                terminal.send(part)
-            widest = max(b - a for a, b in zip(gaps, gaps[1:]))
-            if widest < 0.04 or attempt == 2:
-                break
-            terminal.close()
-        if widest >= 0.04:
-            self.skipTest(f"the runner stretched a 5 ms pause to {widest:.3f} s")
+        # follows the paste is a real key press.
+        terminal = self.split_paste(
+            [b"\x1b", b"[200~first confidential prompt\x1b", b"[201~\r"])
         terminal.expect("CODEX APPROVAL")
-        self.assertEqual(self.read_events()[-1]["state"]["strokes"], 0, f"widest gap {widest:.3f} s")
+        self.assertEqual(self.read_events()[-1]["state"]["strokes"], 0)
         terminal.send(b"\x03")
         terminal.finish(130)
 
