@@ -8,6 +8,9 @@ The first version, not yet released.
   after entering the code the session pane shows. Pair before the first
   prompt; the session pane then follows the conversation, and the
   controller waits for a closed session to reopen.
+- Switch instruments within a session with F5; the deck is unchanged and
+  stored supply stays with the old mechanism. Presets can name the
+  instrument a new session starts with.
 - Draw each instrument's working parts from its state where there is room:
   the pump's piston and pace, the stove's logs and flames, the clockwork's
   mainspring and balance, and the turning flywheel.

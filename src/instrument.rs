@@ -36,7 +36,8 @@ const GRIP: f64 = 3.0;
 /// Terminals report drags per cell; shorter gaps are delivery, not motion.
 const SHORTEST_DRAG_GAP: f64 = 0.016;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Kind {
     Pump,
     Stove,
@@ -45,6 +46,25 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// The instrument F5 switches to.
+    pub fn next(self) -> Self {
+        match self {
+            Self::Pump => Self::Stove,
+            Self::Stove => Self::Clockwork,
+            Self::Clockwork => Self::Flywheel,
+            Self::Flywheel => Self::Pump,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Pump => "pump",
+            Self::Stove => "stove",
+            Self::Clockwork => "clockwork",
+            Self::Flywheel => "flywheel",
+        }
+    }
+
     pub fn parse(name: &str) -> Option<Self> {
         match name {
             "pump" => Some(Self::Pump),

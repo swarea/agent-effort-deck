@@ -29,7 +29,8 @@ Usage
   aed models [claude|codex] [--json]  List a host's advertised catalog (default: codex)
   aed run claude [OPTIONS]         Open a managed Claude Code session
   aed run codex [OPTIONS]          Open a managed Codex thread
-  aed choose HOST [--save NAME]    Choose and order tiers from a native catalog
+  aed choose HOST [--save NAME] [--instrument KIND]
+                                   Choose and order tiers from a native catalog
   aed presets [--json]             List named tier policies
   aed sessions [--json]            List resumable managed sessions
   aed watch [HOST:ID] [--json] [--once]
@@ -76,6 +77,7 @@ Options
 
 Space works the instrument. Enter opens the agent prompt. Tab switches views.
 F3 opens provider details. F4 toggles the focused instrument view.
+F5 switches to the next instrument; whatever the current one stores is lost.
 ";
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -299,6 +301,10 @@ fn parse_options(args: &[String], host: Option<Host>) -> Result<Options> {
             preset.host.name()
         );
         options.tiers.clone_from(&preset.tiers);
+        // A resumed session keeps its own instrument and stored supply.
+        if options.instrument.is_none() && options.resume.is_none() {
+            options.instrument = preset.instrument;
+        }
     }
     options.tuning.validate()?;
     ensure!(
@@ -381,8 +387,11 @@ fn run() -> Result<i32> {
                 println!("No presets. Add one to aed/config.toml in your user config directory.");
             } else {
                 for (name, preset) in presets {
+                    let instrument = preset
+                        .instrument
+                        .map_or(String::new(), |kind| format!("  · {}", kind.name()));
                     println!(
-                        "{name}  {}  {}",
+                        "{name}  {}  {}{instrument}",
                         preset.host.name(),
                         preset.tiers.join(" → ")
                     );
@@ -604,6 +613,7 @@ fn catalog_command(args: &[String]) -> Result<i32> {
     let mut machine = false;
     let mut home = None;
     let mut save = None;
+    let mut instrument = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--json" if !choose => machine = true,
@@ -613,6 +623,13 @@ fn catalog_command(args: &[String]) -> Result<i32> {
                 ))
             }
             "--save" if choose => save = Some(args.next().context("missing name for --save")?),
+            "--instrument" if choose => {
+                instrument = Some(
+                    args.next()
+                        .and_then(|name| instrument::Kind::parse(name))
+                        .context("--instrument must be pump, stove, clockwork or flywheel")?,
+                )
+            }
             _ => bail!("unknown option {arg}; see aed --help"),
         }
     }
@@ -726,10 +743,20 @@ fn catalog_command(args: &[String]) -> Result<i32> {
     };
     let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
     let selection = if let Some(name) = save {
-        config::save_preset(name, &config::Preset { host, tiers })?;
+        config::save_preset(
+            name,
+            &config::Preset {
+                host,
+                tiers,
+                instrument,
+            },
+        )?;
         format!("--preset {name}")
     } else {
-        format!("--tiers {}", quote(&tiers.join(",")))
+        let instrument = instrument.map_or(String::new(), |kind| {
+            format!(" --instrument {}", kind.name())
+        });
+        format!("--tiers {}{instrument}", quote(&tiers.join(",")))
     };
     let home = home.map_or_else(String::new, |path| {
         format!(

@@ -405,6 +405,19 @@ class Terminal:
             return False
         return True
 
+    def threads(self):
+        """What each thread of the AED process is doing, for a failure report."""
+        threads = []
+        for thread in Path(f"/proc/{self.pid}/task").glob("*"):
+            try:
+                name = (thread / "comm").read_text().strip()
+                wait = (thread / "wchan").read_text().strip()
+                state = (thread / "stat").read_text().rsplit(")", 1)[1].split()[0]
+            except FileNotFoundError:
+                continue
+            threads.append(f"{name} {state} {wait}")
+        return threads
+
     def expect(self, needle):
         needle = needle.encode()
         deadline = time.monotonic() + 6
@@ -414,7 +427,11 @@ class Terminal:
                 return
             if self._read(0.05) is False:
                 break
-        raise AssertionError(f"Missing {needle!r} in {ANSI.sub(b'', self.raw[-1200:])!r}")
+        # Unread output and blocked threads tell a stall from a lost input.
+        pending = select.select([self.fd], [], [], 0)[0] != []
+        raise AssertionError(f"Missing {needle!r} after {len(self.raw) - self.checked} new bytes "
+                             f"(more pending: {pending}); threads {self.threads()!r}; "
+                             f"tail {ANSI.sub(b'', self.raw[-1200:])!r}")
 
     def prompt(self, text):
         self.checked = len(self.raw)
@@ -440,16 +457,7 @@ class Terminal:
                     flags = termios.tcgetattr(self.fd)[3]
                     assert flags & termios.ICANON and flags & termios.ECHO
                 return
-        threads = []
-        for thread in Path(f"/proc/{self.pid}/task").glob("*"):
-            try:
-                name = (thread / "comm").read_text().strip()
-                wait = (thread / "wchan").read_text().strip()
-                state = (thread / "stat").read_text().rsplit(")", 1)[1].split()[0]
-            except FileNotFoundError:
-                continue
-            threads.append(f"{name} {state} {wait}")
-        raise AssertionError(f"AED did not exit. Threads: {threads!r}")
+        raise AssertionError(f"AED did not exit. Threads: {self.threads()!r}")
 
     def close(self):
         if self.pid:
@@ -576,6 +584,27 @@ class SessionTests(unittest.TestCase):
         terminal.send(b"q")
         terminal.finish(0)
         self.assertEqual(self.read_events()[-1]["state"]["strokes"], 1)
+
+    def test_f5_switches_instruments_without_creating_charge(self):
+        terminal = self.open("demo", "--initial", "50", "--cycle", "3600", "--events",
+                             str(self.event_path), rows=22, columns=42)
+        terminal.expect("PUMP")
+        terminal.send(b"\x1b[15~")  # A pump stores nothing, so it switches at once.
+        terminal.expect("ADD LOG")
+        terminal.send(b" ")
+        self.wait_for(lambda: self.read_events()[-1]["state"]["instrument_load"] > 0)
+        terminal.send(b"\x1b[15~")
+        terminal.expect("F5 AGAIN → CLOCKWORK")
+        self.assertEqual(self.read_events()[-1]["state"]["instrument"], "STOVE")
+        terminal.send(b"\x1b[15~")
+        terminal.expect("WIND")
+        terminal.send(b"q")
+        terminal.finish(0)
+        final = self.read_events()[-1]["state"]
+        self.assertEqual((final["instrument"], final["instrument_load"], final["strokes"]),
+                         ("CLOCKWORK", 0.0, 1))
+        # The log never caught, so the charge only fell.
+        self.assertLessEqual(self.read_events()[-1]["charge_percent"], 50.0)
 
     def test_mechanisms_are_drawn_where_there_is_room(self):
         for args, shown in (([], "empty"), (["--mechanism", "text"], "FIREBOX [")):
@@ -831,7 +860,8 @@ class SessionTests(unittest.TestCase):
     def test_choose_saves_the_explicit_tier_order(self):
         self.config_file.parent.mkdir(parents=True)
         self.config_file.write_text("# my preferences\n[appearance]\nview = 'instrument'\n")
-        terminal = self.open("choose", "claude", "--save", "evening", env=self.env)
+        terminal = self.open("choose", "claude", "--save", "evening", "--instrument", "stove",
+                             env=self.env)
         terminal.expect("Tier numbers in order")
         terminal.send(b"3 1\r")
         terminal.expect("Choose distinct numbered models")
@@ -840,7 +870,15 @@ class SessionTests(unittest.TestCase):
         terminal.finish(0, restored=False)
         self.assertTrue(self.config_file.read_text().startswith("# my preferences"))
         presets = subprocess.check_output([BIN, "presets", "--json"], env={**os.environ, **self.env})
-        self.assertEqual(json.loads(presets)["evening"]["tiers"], ["small", "big"])
+        self.assertEqual(json.loads(presets)["evening"],
+                         {"host": "claude", "tiers": ["small", "big"], "instrument": "stove"})
+        # A new session starts on a preset's instrument.
+        with self.config_file.open("a") as config:
+            config.write('[presets.fire]\nhost = "claude"\ntiers = ["big"]\ninstrument = "stove"\n')
+        terminal = self.open("run", "claude", "--preset", "fire", env=self.env)
+        terminal.expect("ADD LOG")
+        terminal.send(b"\x03")
+        terminal.finish(130)
 
     def test_preferences_and_preset_listing(self):
         self.config_file.parent.mkdir(parents=True)

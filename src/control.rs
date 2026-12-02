@@ -483,6 +483,7 @@ fn remote_input(message: &Value) -> Option<Event> {
             "space" => KeyCode::Char(' '),
             "d" => KeyCode::Char('d'),
             "f2" => KeyCode::F(2),
+            "f5" => KeyCode::F(5),
             "f6" => KeyCode::F(6),
             _ => return None,
         };
@@ -522,6 +523,7 @@ fn encode(input: &Event, sent_ms: u64, size: (u16, u16)) -> Option<Value> {
                 KeyCode::Char(' ') => "space",
                 KeyCode::Char('d' | 'D') => "d",
                 KeyCode::F(2) => "f2",
+                KeyCode::F(5) => "f5",
                 KeyCode::F(6) => "f6",
                 _ => return None,
             };

@@ -497,6 +497,9 @@ struct View {
     full_at: Option<Instant>,
     /// The column where a drag across the clockwork's control last turned it.
     crank: Option<u16>,
+    /// F5 was pressed once to switch to this instrument, which would lose
+    /// what the current one stores.
+    switch_to: Option<(Instant, Kind)>,
     /// When the pointer last moved along the flywheel's drive.
     crank_at: Option<Instant>,
     drive_moved: bool,
@@ -970,6 +973,26 @@ fn instrument(
                 },
                 status,
             ));
+        }
+    }
+    // A pending switch asks in place of the status line, and never hides a
+    // critical or exhausted deck.
+    if let Some((_, next)) = view
+        .switch_to
+        .filter(|(at, _)| at.elapsed() < SWITCH_WINDOW)
+    {
+        let ask = Line::new(
+            Tone::Accent,
+            format!(
+                "F5 AGAIN → {}  · {:.0} stored is lost",
+                next.name().to_uppercase(),
+                gauge.instrument.stored_percent()
+            ),
+        );
+        if state.condition == Condition::Available {
+            *frame.lines.last_mut().expect("status line") = ask;
+        } else {
+            frame.lines.push(ask);
         }
     }
     frame.lines.extend(mechanism);
@@ -1499,7 +1522,7 @@ fn layout(
             }
         }
         let shortcuts = if view.remote {
-            "Q Detach"
+            "F5 Switch   Q Detach"
         } else if agent.is_some() {
             if view.provider_view && !view.composing {
                 "F3 Back   R Refresh   PgUp/PgDn Scroll"
@@ -2163,6 +2186,7 @@ fn dispatch_remote(
                 }
                 KeyCode::Char('d') if !repeat => instrument.operate_secondary(),
                 KeyCode::F(6) if !repeat => view.gauge_fill = view.gauge_fill.other(),
+                KeyCode::F(5) if !repeat => switch_instrument(deck, instrument, view, at),
                 _ => {}
             }
         }
@@ -2228,6 +2252,10 @@ fn dispatch(
     }
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         return Ok(Some(130));
+    }
+    if !view.composing && key.code == KeyCode::F(5) {
+        switch_instrument(deck, instrument, view, at);
+        return Ok(None);
     }
     if !view.composing && key.code == KeyCode::F(6) {
         view.gauge_fill = view.gauge_fill.other();
@@ -2396,6 +2424,30 @@ fn key_stroke(deck: &mut Deck, instrument: &mut Instrument, view: &mut View, now
     if !repeat {
         stroke(deck, instrument, view);
     }
+}
+
+/// How long a first F5 waits for the second when stored supply would be lost.
+const SWITCH_WINDOW: Duration = Duration::from_secs(3);
+
+/// Changes to the next instrument. The deck, its tier and any pending host
+/// change stay as they are; what the old mechanism stored belongs to it
+/// and is lost, and the new one starts empty, so switching never adds
+/// charge. With supply stored, the first press only asks.
+fn switch_instrument(deck: &Deck, instrument: &mut Instrument, view: &mut View, now: Instant) {
+    let next = instrument.kind().next();
+    let confirmed = view.switch_to.is_some_and(|(at, kind)| {
+        kind == next && now.saturating_duration_since(at) < SWITCH_WINDOW
+    });
+    if instrument.stored_percent() >= 0.5 && !confirmed {
+        view.switch_to = Some((now, next));
+        return;
+    }
+    *instrument = Instrument::new(next, deck.tuning());
+    view.switch_to = None;
+    view.crank = None;
+    view.crank_at = None;
+    view.last_key = None;
+    view.full_at = None;
 }
 
 fn stroke(deck: &mut Deck, instrument: &mut Instrument, view: &mut View) {

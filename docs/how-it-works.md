@@ -236,11 +236,21 @@ either. Deck and instrument time do not pass while AED is closed, and a
 critical state resumes with the seconds it had left. Explicitly choosing a
 different instrument on resume clears the previous instrument's stored
 supply. Timing stays as recorded. So do the tiers, unless you pass
-`--tiers` or `--preset` to choose a replacement. The deck keeps its charge and stays on
+`--tiers` or `--preset` to choose a replacement; a preset's instrument
+applies only to a new session. The deck keeps its charge and stays on
 the current model if it appears in the replacement. Otherwise it uses the
 same tier position, or the last tier if the policy is shorter. AED
 recomputes effort for the selected tier. Use this to recover when a
 recorded model disappears or the provider refuses an advertised model.
+
+**F5** switches the instrument within a session, in the order pump,
+stove, clockwork, flywheel. The deck, its charge, tier, effort, grace
+countdown and any pending host change are unaffected. Stored supply
+belongs to its mechanism: unlit and burning logs, a wound spring or a
+spinning rotor is lost, and the next instrument starts empty, so
+switching never adds charge. When something is stored, the first press
+names what would be lost and a second press within three seconds
+switches. A controller pane can switch too.
 
 Resume uses the original working directory and native configuration
 location. `--host-home` sets `CLAUDE_CONFIG_DIR` or `CODEX_HOME` in the

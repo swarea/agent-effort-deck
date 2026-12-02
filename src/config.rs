@@ -150,6 +150,10 @@ impl Default for Controls {
 pub struct Preset {
     pub host: Host,
     pub tiers: Vec<String>,
+    /// The instrument a new session starts with. A resumed session keeps
+    /// its own unless --instrument says otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instrument: Option<crate::instrument::Kind>,
 }
 
 fn path() -> Option<PathBuf> {
@@ -235,11 +239,14 @@ pub fn save_preset(name: &str, preset: &Preset) -> Result<()> {
         "preset {name} already exists in {}",
         path.display()
     );
-    let addition = format!(
+    let mut addition = format!(
         "\n[presets.{name}]\nhost = \"{}\"\ntiers = {}\n",
         preset.host.name(),
         serde_json::to_string(&preset.tiers)?
     );
+    if let Some(kind) = preset.instrument {
+        addition.push_str(&format!("instrument = \"{}\"\n", kind.name()));
+    }
     text.push_str(&addition);
     toml::from_str::<Config>(&text).context("validate the new preset")?;
     file.write_all(addition.as_bytes())?;

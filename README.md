@@ -110,6 +110,9 @@ the session. **Alt+↑** and **Alt+↓** recall prompts within the current
 process. Outside the composer, **Esc** interrupts the agent.
 
 **F4** toggles an instrument-focused view with the current host status.
+**F5** switches to the next instrument, keeping the deck as it is; what
+the current instrument stores is lost, so it asks first when there is
+something to lose.
 To keep the conversation in one pane and the instrument in another, run
 `aed control` in the second pane once the first prompt is sent, and
 enter the code the session pane shows. The second pane works the same instrument and shows its gauge,
@@ -183,8 +186,9 @@ preferences. The selector shows what the host advertises; whether your
 account can run a model is known only once the host accepts it.
 
 `aed presets` lists the policies. Start one with
-`aed run claude --preset standard`. A preset controls tier order only,
-and you select the native environment separately with `--host-home`.
+`aed run claude --preset standard`. A preset sets the tier order and,
+with `instrument = "stove"`, the instrument a new session starts with.
+You select the native environment separately with `--host-home`.
 On resume, AED keeps the saved tiers unless you pass `--preset` or
 `--tiers`. An alias is resolved against the current catalog when you
 select a policy. Use a resolved ID when you want to pin a model.
