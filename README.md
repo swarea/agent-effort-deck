@@ -1,11 +1,13 @@
-<!-- The organization mark goes here once docs/assets/mark.png is added:
-<p align="center"><img src="docs/assets/mark.png" width="96" height="96" alt=""></p>
--->
+<div align="center">
+
+<img src="docs/assets/mark.png" alt="" width="96" height="96">
 
 # Agent Effort Deck
 
 **An interactive terminal instrument for governing AI agent models and
 reasoning effort.**
+
+</div>
 
 A coding agent works on a real task while you keep its deck charged:
 stroke a pump, feed a stove, wind a clockwork or spin up a flywheel. While

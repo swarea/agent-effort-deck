@@ -53,8 +53,9 @@ trap 'rm -rf "$stage"' EXIT
 mkdir "$stage/$name"
 cp "target/$target/release/$exe" README.md LICENSE CHANGELOG.md "$stage/$name/"
 # The README links to these documents and recordings.
-mkdir "$stage/$name/docs"
+mkdir -p "$stage/$name/docs/assets"
 cp docs/*.md docs/*.gif "$stage/$name/docs/"
+cp docs/assets/mark.png "$stage/$name/docs/assets/"
 python3 scripts/third-party-licenses.py "$target" > "$stage/$name/THIRD-PARTY-LICENSES.txt"
 
 mkdir -p "$out"
@@ -88,7 +89,8 @@ from pathlib import Path
 root = Path(sys.argv[1])
 broken = []
 for doc in [root / "README.md", root / "CHANGELOG.md", *root.glob("docs/*.md")]:
-    for target in re.findall(r"\]\(([^)\s]+)\)", doc.read_text()):
+    text = doc.read_text()
+    for target in re.findall(r"\]\(([^)\s]+)\)", text) + re.findall(r'src="([^"]+)"', text):
         path = target.split("#")[0]
         if path and "://" not in path and not (doc.parent / path).exists():
             broken.append(f"{doc.relative_to(root)} -> {target}")
