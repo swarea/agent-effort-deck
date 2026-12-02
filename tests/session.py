@@ -627,7 +627,7 @@ class SessionTests(unittest.TestCase):
         terminal.expect("SPIN")
         terminal.send(b"\x1b[<0;2;6M\x1b[<32;25;6M")
         terminal.expect("GENERATING")
-        self.wait_for(lambda: self.read_events()[-1]["state"]["instrument_load"] > 0.72)
+        self.wait_for(lambda: self.read_events()[-1]["state"]["instrument_load"] > 0.6)
         terminal.send(b"\x1b[<32;12;6M\x1b[O\x1b[<32;25;6M")
         self.wait_for(lambda: self.read_events()[-1]["state"]["instrument_load"] < 0.55)
         terminal.send(b"q")

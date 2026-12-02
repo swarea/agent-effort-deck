@@ -31,10 +31,10 @@ const FLYWHEEL_TURNS_PER_SECOND: f64 = 1.6;
 /// speed: a swipe across the drive in about a third of a second.
 const HAND_AT_FULL_SPEED: f64 = 3.0;
 /// How firmly the pointer holds the rim: the share of the difference in
-/// speed closed per drive width of contact is 1 - e^-GRIP.
-const GRIP: f64 = 3.0;
-/// Terminals report drags per cell; shorter gaps are delivery, not motion.
-const SHORTEST_DRAG_GAP: f64 = 0.016;
+/// speed closed per drive width of contact is 1 - e^-GRIP. A quick swipe
+/// across the drive from rest stores about what four taps do, so the
+/// mouse and the keyboard work the same rotor at a similar cost.
+const GRIP: f64 = 1.5;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -345,12 +345,13 @@ impl Instrument {
         }
     }
 
-    /// A pointer dragged along the drive for `fraction` of its width in
-    /// `seconds`. The drive turns the rotor through a freewheel: moving
-    /// forward faster than the rim pulls the rotor toward the pointer's
-    /// speed, and slower movement slips. Moving backward brakes. Longer
-    /// contact acts more strongly. A pointer held still does nothing.
-    pub fn drive(&mut self, fraction: f64, seconds: f64) -> bool {
+    /// A pointer dragged along the drive for `fraction` of its width while
+    /// moving at `hand` drive widths per second. The drive turns the rotor
+    /// through a freewheel: moving forward faster than the rim pulls the
+    /// rotor toward the pointer's speed, and slower movement slips. Moving
+    /// backward brakes. Longer contact acts more strongly. A pointer held
+    /// still does nothing.
+    pub fn drive(&mut self, fraction: f64, hand: f64) -> bool {
         let Self::Flywheel { speed, .. } = self else {
             return false;
         };
@@ -359,8 +360,8 @@ impl Instrument {
         }
         let grip = -(-fraction.abs() * GRIP).exp_m1();
         let next = if fraction > 0.0 {
-            let hand = fraction / seconds.max(SHORTEST_DRAG_GAP) / HAND_AT_FULL_SPEED;
-            *speed + (hand.min(1.0) - *speed).max(0.0) * grip
+            let hand = (hand / HAND_AT_FULL_SPEED).clamp(0.0, 1.0);
+            *speed + (hand - *speed).max(0.0) * grip
         } else {
             *speed * (1.0 - grip)
         }
@@ -737,9 +738,9 @@ mod tests {
     fn flywheel_output_falls_with_speed_and_conserves_available_supply() {
         let mut flywheel = Instrument::new(Kind::Flywheel, Tuning::default());
         // A quick swipe across most of the drive.
-        assert!(flywheel.drive(0.9, 0.2));
+        assert!(flywheel.drive(0.9, 4.5));
         let supply = flywheel.stored_percent();
-        assert!(supply > 20.0 && supply < 25.0, "{supply}");
+        assert!(supply > 12.0 && supply < 18.0, "{supply}");
         let mut split = flywheel.clone();
         let first = split.release(Duration::from_secs(1));
         let second = split.release(Duration::from_secs(1));
@@ -747,7 +748,7 @@ mod tests {
         assert!((first + second - flywheel.release(Duration::from_secs(2))).abs() < 1e-9);
         assert!((supply - first - second - split.stored_percent()).abs() < 1e-9);
         assert!((flywheel.load() - split.load()).abs() < 1e-9);
-        assert!(split.drive(-0.5, 0.2));
+        assert!(split.drive(-0.5, -2.5));
         assert!(split.stored_percent() < flywheel.stored_percent());
     }
 
@@ -756,28 +757,23 @@ mod tests {
         let speed = |instrument: &Instrument| instrument.load();
         let mut rotor = Instrument::new(Kind::Flywheel, Tuning::default());
         // A slow drag starts a resting rotor only up to the hand's speed.
-        rotor.drive(0.5, 1.0);
+        rotor.drive(0.5, 0.5);
         assert!(
             speed(&rotor) > 0.05 && speed(&rotor) <= 0.5 / 3.0,
             "{}",
             speed(&rotor)
         );
-        rotor.drive(0.9, 0.2);
+        rotor.drive(0.9, 4.5);
+        rotor.drive(0.9, 4.5);
         let fast = speed(&rotor);
         assert!(fast > 0.85, "{fast}");
         // The same slow drag now slips on the faster rim.
-        assert!(!rotor.drive(0.5, 1.0));
+        assert!(!rotor.drive(0.5, 0.5));
         assert_eq!(speed(&rotor), fast);
         // Dragging backward brakes, however slowly.
-        assert!(rotor.drive(-0.3, 1.0));
+        assert!(rotor.drive(-0.6, -0.2));
         assert!(speed(&rotor) < fast * 0.5);
-        // Bursts of reports a few microseconds apart are not a faster hand.
-        let mut burst = Instrument::new(Kind::Flywheel, Tuning::default());
-        for _ in 0..4 {
-            burst.drive(0.01, 0.000_001);
-        }
-        assert!(speed(&burst) < 0.1, "{}", speed(&burst));
-        assert!(!burst.drive(0.0, 0.1));
+        assert!(!rotor.drive(0.0, 3.0));
     }
 
     #[test]

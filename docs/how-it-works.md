@@ -65,6 +65,17 @@ stops subdividing once the rotor is at rest. At the default timing, a
 full-speed rotor initially supplies three times working drain and holds
 about 27 points of potential charge.
 
+At that timing a tap adds about 1 point from rest and 9 near full speed.
+Holding exactly the working drain takes a tap each time the rotor falls
+to about half speed, every 5.4 seconds for 6 points: the Pump's rhythm,
+as for any instrument that only matches the drain. The Flywheel differs
+at the edges. Four taps from rest reach the speed where output passes the
+drain, a spinning rotor carries the deck through a pause, and taps at
+high speed build a surplus that promotes. A quick swipe across the drive
+from rest stores about 16 points, close to four taps, and a second
+reaches near full speed. These figures follow from the model; how much
+attention each rhythm takes from a person has not been measured.
+
 While the deck is critical or exhausted, net charge accumulates when
 supply exceeds drain. The deck recovers at 5%. A pump stroke applies its
 charge immediately.

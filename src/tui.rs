@@ -500,8 +500,8 @@ struct View {
     /// F5 was pressed once to switch to this instrument, which would lose
     /// what the current one stores.
     switch_to: Option<(Instant, Kind)>,
-    /// When the pointer last moved along the flywheel's drive.
-    crank_at: Option<Instant>,
+    /// Recent pointer positions along the flywheel's drive.
+    trail: VecDeque<(Instant, u16)>,
     drive_moved: bool,
     model_change: Option<(Instant, String)>,
     strokes: u64,
@@ -2119,7 +2119,7 @@ fn operate_mouse(
         MouseEventKind::Down(MouseButton::Left) if hit(controls.pump, mouse.row, mouse.column) => {
             if instrument.kind() == Kind::Flywheel {
                 view.crank = Some(mouse.column);
-                view.crank_at = Some(at);
+                view.trail = VecDeque::from([(at, mouse.column)]);
                 view.drive_moved = false;
             } else {
                 stroke(deck, instrument, view);
@@ -2140,15 +2140,13 @@ fn operate_mouse(
             {
                 let distance = f64::from(mouse.column) - f64::from(from);
                 let span = right.saturating_sub(left + 1).max(1) as f64;
-                let seconds = view
-                    .crank_at
-                    .map_or(0.0, |last| at.saturating_duration_since(last).as_secs_f64());
-                if instrument.drive(distance / span, seconds) && !view.drive_moved {
+                view.trail.push_back((at, mouse.column));
+                let hand = hand_speed(&mut view.trail, span);
+                if instrument.drive(distance / span, hand) && !view.drive_moved {
                     view.strokes += 1;
                     view.drive_moved = true;
                 }
                 view.crank = Some(mouse.column);
-                view.crank_at = Some(at);
             } else if let Some(from) = view.crank
                 && mouse.column.abs_diff(from) >= 2
             {
@@ -2426,6 +2424,34 @@ fn key_stroke(deck: &mut Deck, instrument: &mut Instrument, view: &mut View, now
     }
 }
 
+/// How far back the pointer's speed is measured. Terminals report a drag
+/// cell by cell or in batches; over this window both give the same speed.
+const HAND_WINDOW: Duration = Duration::from_millis(100);
+/// Reports closer together than this are delivery, not motion.
+const SHORTEST_HAND_SPAN: Duration = Duration::from_millis(16);
+
+/// The pointer's speed along a drive of `span` cells, in drive widths per
+/// second, from the movement over the last part of the trail.
+fn hand_speed(trail: &mut VecDeque<(Instant, u16)>, span: f64) -> f64 {
+    let Some(&(now, column)) = trail.back() else {
+        return 0.0;
+    };
+    // Keep one position from before the window as the reference.
+    while trail.len() > 2
+        && trail
+            .get(1)
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= HAND_WINDOW)
+    {
+        trail.pop_front();
+    }
+    let (from, start) = trail[0];
+    let seconds = now
+        .saturating_duration_since(from)
+        .max(SHORTEST_HAND_SPAN)
+        .as_secs_f64();
+    (f64::from(column) - f64::from(start)) / span / seconds
+}
+
 /// How long a first F5 waits for the second when stored supply would be lost.
 const SWITCH_WINDOW: Duration = Duration::from_secs(3);
 
@@ -2445,7 +2471,7 @@ fn switch_instrument(deck: &Deck, instrument: &mut Instrument, view: &mut View, 
     *instrument = Instrument::new(next, deck.tuning());
     view.switch_to = None;
     view.crank = None;
-    view.crank_at = None;
+    view.trail.clear();
     view.last_key = None;
     view.full_at = None;
 }
@@ -2478,6 +2504,26 @@ mod tests {
         view.recall(false);
         assert_eq!(view.draft, "ab界\nxyz");
         assert_eq!(view.caret, 2);
+    }
+
+    #[test]
+    fn hand_speed_does_not_depend_on_how_a_drag_is_reported() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        // 24 cells in 240 ms, reported cell by cell or as two batches.
+        let mut cells = VecDeque::from([(at(0), 0u16)]);
+        let mut per_cell = 0.0;
+        for cell in 1..=24u16 {
+            cells.push_back((at(u64::from(cell) * 10), cell));
+            per_cell = hand_speed(&mut cells, 24.0);
+        }
+        let mut batches = VecDeque::from([(at(0), 0u16), (at(120), 12), (at(240), 24)]);
+        let batched = hand_speed(&mut batches, 24.0);
+        assert!((per_cell - 100.0 / 24.0).abs() < 0.01, "{per_cell}");
+        assert!((batched - per_cell).abs() < 0.5, "{batched} {per_cell}");
+        // A burst of reports microseconds apart is not a faster hand.
+        let mut burst = VecDeque::from([(at(0), 0u16), (at(0), 5)]);
+        assert!(hand_speed(&mut burst, 24.0) <= 5.0 / 24.0 / 0.016 + 1e-9);
     }
 
     #[test]
