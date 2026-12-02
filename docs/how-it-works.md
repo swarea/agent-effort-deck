@@ -99,18 +99,29 @@ from rest stores about 16 points, close to four taps, and a second
 reaches near full speed. These figures follow from the model; how much
 attention each rhythm takes from a person has not been measured.
 
-`scripts/rhythm.py` runs the demo with a scripted operator pressing on a
-fixed rhythm and compares what each rhythm achieves. In one run of each,
-over 240 seconds of default-cycle time at working drain from 60% charge:
-a pump stroke every 5.4 seconds averaged 71% charge and two every 10.8
-seconds 74%; single flywheel taps every 5.4 seconds averaged only 41%,
-while three taps every 12 seconds averaged 89%, since taps on a spinning
-rotor are worth more; a stove log every 30 seconds averaged 57%, while
-three every 90 seconds fell critical twice and found the firebox full
-twice; and winding the clockwork every 30 or 60 seconds still let the
-deck fall, to 35% and 47% on average. These are single scripted runs with
-perfect timing and no reaction to the display. They describe the
-mechanics under these rhythms, not a person's effort or attention.
+Run `python3 scripts/rhythm.py --budget pump flywheel` for a
+credential-free comparison. Each case starts at 60% charge and drains at
+the working rate for 129.6 seconds on the default 90-second cycle. The
+24 presses cover whole periods, and each burst is centred on the single
+presses it replaces. Presses within a burst are 0.45 seconds apart,
+enough for the Pump to refill. Every press was accepted.
+
+| Presses per period | Pump mean charge | Pump high effort | Flywheel mean charge | Flywheel high / medium / low effort |
+| --- | ---: | ---: | ---: | ---: |
+| 1 per 5.4 s | 60.5% | 100% | 36.4% | 8% / 92% / 0% |
+| 2 per 10.8 s | 60.6% | 100% | 38.2% | 8% / 92% / 0% |
+| 3 per 16.2 s | 60.4% | 100% | 41.2% | 9% / 91% / 0% |
+| 6 per 32.4 s | 60.5% | 80% | 40.6% | 7% / 91% / 2% |
+
+All eight runs stayed on the top demo tier. The Pump's mean held within
+the resolution of the charge samples, but the longest pauses cut time
+at high effort. The Flywheel averaged more charge with spaced groups
+of three than with single taps at this press budget. Groups of six still
+let the deck dip into low effort. These are one scripted run per pattern
+and instrument. Earlier comparisons used sparse charge samples and
+different press schedules or budgets, so their means cannot isolate
+grouping. The demo measures its own mechanics and target effort, with
+no provider execution or evidence about operator attention.
 
 While the deck is critical or exhausted, net charge accumulates when
 supply exceeds drain. The deck recovers at 5%. A pump stroke applies its
