@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise AED in a POSIX terminal against credential-free host fixtures."""
 
+import contextlib
 import errno
 import json
 import os
@@ -665,6 +666,8 @@ class Terminal:
             return
         try:
             data = os.read(self.fd, 65536)
+            if not data:
+                return False  # macOS reports a closed terminal as EOF, Linux as EIO.
             self.raw.extend(data)
             # Answer the keyboard protocol query as a terminal would.
             if b"\x1b[c" in data:
@@ -1477,18 +1480,23 @@ class SessionTests(unittest.TestCase):
 
     def test_detached_descriptor_holder_does_not_strand_aed(self):
         marker = Path(self.tmp, "detached")
+
+        def kill_holder():
+            # The test owns this deliberately detached child, even when an
+            # earlier step fails before reading its PID.
+            if marker.exists():
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(int(marker.read_text()), signal.SIGKILL)
+        self.addCleanup(kill_holder)
         terminal = self.open("run", "codex",
                              env={**self.env, "AED_TEST_PIPE": "detached",
                                   "AED_TEST_PIPE_MARKER": str(marker)})
         self.wait_for(marker.exists)
         pid = int(marker.read_text())
-        try:
-            terminal.expect("exited while its protocol stream was still open")
-            terminal.finish(1)
-            os.kill(pid, 0)
-            self.assertEqual(os.getpgid(pid), pid)
-        finally:
-            os.kill(pid, signal.SIGKILL)  # The test owns this deliberately detached child.
+        terminal.expect("exited while its protocol stream was still open")
+        terminal.finish(1)
+        os.kill(pid, 0)
+        self.assertEqual(os.getpgid(pid), pid)
 
     def test_shutdown_drains_final_host_protocol_burst(self):
         marker = Path(self.tmp, "flushed")
