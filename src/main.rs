@@ -4,6 +4,7 @@ mod config;
 mod control;
 mod engine;
 mod instrument;
+mod mechanism;
 mod process;
 mod session;
 mod store;
@@ -61,6 +62,8 @@ Options
   --gauge auto|vertical|horizontal
   --palette auto|terminal|monochrome
   --gauge-fill solid|segments     Preview the other fill in the instrument with F6
+  --mechanism drawn|text  Draw the instrument's working parts, or describe
+                          them in one line (default: drawn)
   --motion normal|reduced
   --instrument-only       Open the focused instrument view (F4 toggles it)
   --combined              Start with the instrument and conversation
@@ -151,6 +154,13 @@ fn appearance_option<'a>(
                 "vertical" => config::GaugeStyle::Vertical,
                 "horizontal" => config::GaugeStyle::Horizontal,
                 _ => bail!("--gauge must be auto, vertical or horizontal"),
+            };
+        }
+        "--mechanism" => {
+            appearance.mechanism = match value()?.as_str() {
+                "drawn" => config::MechanismStyle::Drawn,
+                "text" => config::MechanismStyle::Text,
+                _ => bail!("--mechanism must be drawn or text"),
             };
         }
         "--gauge-fill" => {

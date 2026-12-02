@@ -1,7 +1,8 @@
+use crate::mechanism;
 use crate::session::{Agent, Boundary};
 use crate::{
     Options,
-    config::{Appearance, Colors, GaugeFill, GaugeStyle, Motion, Palette},
+    config::{Appearance, Colors, GaugeFill, GaugeStyle, MechanismStyle, Motion, Palette},
     engine::{Condition, Deck, PROMOTION_FLOOR, effort_threshold},
     instrument::{Instrument, Kind, LOG_PERCENT, Response},
     session::Activity,
@@ -341,8 +342,12 @@ impl Tone {
 pub(crate) struct Line(Vec<(Tone, String)>);
 
 impl Line {
-    fn new(tone: Tone, text: impl Into<String>) -> Self {
+    pub(crate) fn new(tone: Tone, text: impl Into<String>) -> Self {
         Self(vec![(tone, text.into())])
+    }
+
+    pub(crate) fn append(&mut self, mut other: Self) {
+        self.0.append(&mut other.0);
     }
 
     pub(crate) fn plain(text: impl Into<String>) -> Self {
@@ -369,7 +374,7 @@ impl Line {
         self
     }
 
-    fn add(&mut self, tone: Tone, text: impl Into<String>) {
+    pub(crate) fn add(&mut self, tone: Tone, text: impl Into<String>) {
         self.0.push((tone, text.into()));
     }
 
@@ -381,7 +386,7 @@ impl Line {
         self
     }
 
-    fn width(&self) -> usize {
+    pub(crate) fn width(&self) -> usize {
         self.0.iter().map(|(_, text)| text.width()).sum()
     }
 
@@ -479,6 +484,7 @@ struct View {
     history_draft: Option<(String, usize)>,
     gauge_style: GaugeStyle,
     gauge_fill: GaugeFill,
+    mechanism: MechanismStyle,
     instrument_focus: bool,
     provider_view: bool,
     provider_scroll: usize,
@@ -598,6 +604,10 @@ struct Gauge<'a> {
     drain: f64,
     /// Motion is allowed; with reduced motion, effects show their end state.
     motion: bool,
+    /// Seconds since the session opened, for drawn movement.
+    clock: f64,
+    /// When a stroke was last accepted, from either pane.
+    last_stroke: Option<Instant>,
 }
 
 impl Gauge<'_> {
@@ -761,11 +771,41 @@ fn instrument(
         charge.add(Tone::Quiet, " · fixed");
     }
     frame.lines.push(charge);
-    let mechanism = firebox(gauge.instrument)
-        .or_else(|| spring(gauge.instrument))
-        .or_else(|| flywheel(gauge.instrument, gauge.motion));
     let damper_below = width < 36 && height >= 8 && gauge.instrument.secondary().is_some();
-    let extra = usize::from(mechanism.is_some()) + usize::from(damper_below);
+    // Draw the working parts when that leaves the gauge its rows; otherwise
+    // describe them in a line.
+    let needed = (efforts.len() + 1).max(5);
+    let left_with = |rows: usize| height.saturating_sub(7 + rows + usize::from(damper_below));
+    let short_rows = 9 + usize::from(damper_below);
+    let drawn = view.mechanism == MechanismStyle::Drawn
+        && width >= mechanism::MIN_WIDTH
+        && match view.gauge_style {
+            GaugeStyle::Horizontal => height >= short_rows,
+            GaugeStyle::Vertical => left_with(mechanism::ROWS) >= needed + 2,
+            GaugeStyle::Auto => {
+                left_with(mechanism::ROWS) >= needed + 2
+                    || (left_with(1) < needed && height >= short_rows)
+            }
+        };
+    let mechanism: Vec<Line> = if drawn {
+        let scene = mechanism::Scene {
+            clock: gauge.clock,
+            motion: gauge.motion,
+            since_stroke: gauge
+                .last_stroke
+                .map(|stroke| stroke.elapsed().as_secs_f64()),
+            drain_per_second: 100.0 / deck.tuning().cycle_seconds * gauge.drain,
+            contact: view.crank.is_some() && gauge.instrument.kind() == Kind::Flywheel,
+        };
+        mechanism::draw(gauge.instrument, &scene)
+    } else {
+        firebox(gauge.instrument)
+            .or_else(|| spring(gauge.instrument))
+            .or_else(|| flywheel(gauge.instrument, gauge.motion))
+            .into_iter()
+            .collect()
+    };
+    let extra = mechanism.len() + usize::from(damper_below);
     // The gauge needs a row per effort label and a little room to move.
     let gauge_rows = height.saturating_sub(7 + extra);
     let min_width = if view.gauge_style == GaugeStyle::Vertical {
@@ -932,9 +972,7 @@ fn instrument(
             ));
         }
     }
-    if let Some(line) = mechanism {
-        frame.lines.push(line);
-    }
+    frame.lines.extend(mechanism);
     let action = gauge.instrument.action();
     let control = match (gauge.instrument.kind(), animate) {
         (Kind::Pump, true) => format!(" [ SPACE ↓ ]   {action} "),
@@ -1627,6 +1665,7 @@ pub fn run(
         exact_keys: screen.exact_keys,
         gauge_style: options.appearance.gauge,
         gauge_fill: options.appearance.gauge_fill,
+        mechanism: options.appearance.mechanism,
         instrument_focus: options.appearance.view == crate::config::View::Instrument,
         ..View::default()
     };
@@ -1685,6 +1724,7 @@ pub fn run(
                         instrument_focus: true,
                         gauge_style: view.gauge_style,
                         gauge_fill: view.gauge_fill,
+                        mechanism: view.mechanism,
                         strokes: remote.strokes,
                         ..View::default()
                     };
@@ -1706,6 +1746,7 @@ pub fn run(
                 if let Some(preferences) = server.take_preferences() {
                     remote.gauge_style = preferences.gauge.unwrap_or(remote.gauge_style);
                     remote.gauge_fill = preferences.fill.unwrap_or(remote.gauge_fill);
+                    remote.mechanism = preferences.mechanism.unwrap_or(remote.mechanism);
                     if let Some(motion) = preferences.motion {
                         remote_motion = matches!(motion, Motion::Normal);
                     }
@@ -1822,6 +1863,8 @@ pub fn run(
                 instrument: &instrument,
                 drain: drain_for(agent.as_deref()),
                 motion: matches!(options.appearance.motion, Motion::Normal),
+                clock: now.saturating_duration_since(start).as_secs_f64(),
+                last_stroke: view.last_stroke.max(remote.last_stroke),
             };
             if let Some(recording) = &mut recording {
                 recording.write(
@@ -1866,11 +1909,21 @@ pub fn run(
                 remote_controls = frame.controls;
                 server.send_frame(frame.lines);
             }
-            let spinning =
-                gauge.motion && instrument.kind() == Kind::Flywheel && instrument.load() > 0.04;
+            let moving = crate::mechanism::frame_interval(
+                &instrument,
+                &crate::mechanism::Scene {
+                    clock: gauge.clock,
+                    motion: gauge.motion || remote_motion,
+                    since_stroke: gauge.last_stroke.map(|at| at.elapsed().as_secs_f64()),
+                    drain_per_second: 0.0,
+                    contact: false,
+                },
+            );
             // A connected controller expects prompt input and smooth frames.
-            let interval = if animate || spinning || view.control_pane != ControlPane::None {
+            let interval = if animate || view.control_pane != ControlPane::None {
                 40
+            } else if let Some(interval) = moving {
+                interval
             } else if agent.as_deref().is_some_and(|agent| !agent.ready()) {
                 55
             } else {
@@ -1896,6 +1949,8 @@ pub fn run(
             instrument: &instrument,
             drain: drain_for(agent.as_deref()),
             motion: false,
+            clock: 0.0,
+            last_stroke: None,
         };
         (
             Recording::sample(

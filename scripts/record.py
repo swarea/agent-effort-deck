@@ -67,6 +67,14 @@ def render(screen, font):
                 rows = round((BLOCKS.index(cell.data) + 1) * CELL_H / 8)
                 draw.rectangle([left, top + CELL_H - rows, left + CELL_W - 1,
                                 top + CELL_H - 1], fill=fill)
+            elif "\u2800" <= cell.data <= "\u28ff":
+                # The font has no Braille; draw each raised dot of the cell.
+                bits = ord(cell.data) - 0x2800
+                for bit, (dx, dy) in enumerate([(0, 0), (0, 1), (0, 2), (1, 0),
+                                                (1, 1), (1, 2), (0, 3), (1, 3)]):
+                    if bits >> bit & 1:
+                        cx, cy = left + 2 + dx * 5, top + 2 + dy * 4.5
+                        draw.ellipse([cx, cy, cx + 2, cy + 2], fill=fill)
             elif cell.data == "░":
                 for dx in (2, 7):
                     for dy in (3, 9, 15):

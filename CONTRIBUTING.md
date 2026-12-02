@@ -28,6 +28,7 @@ models and settings, and what the run does not establish.
 | --- | --- |
 | `src/engine.rs` | The deck: tiers, effort thresholds, grace, promotion. No host or terminal knowledge. |
 | `src/instrument.rs` | How operator actions become charge over time. |
+| `src/mechanism.rs` | Drawings of each instrument's working parts, read from its state. |
 | `src/session.rs` | Operator-facing session state, AED's agent tools, and the `Agent` trait. |
 | `src/process.rs` | Native child environment, protocol pipes, and process lifetime. |
 | `src/claude.rs`, `src/codex.rs` | Everything host-specific: launch, catalog, configuration and confirmation, protocol messages, usage, versions. |

@@ -1,0 +1,486 @@
+//! Drawn mechanisms: a small picture of each instrument's working parts.
+//!
+//! Every drawing reads the instrument's own state and changes nothing. The
+//! flywheel turns at its simulated angle, the clockwork's balance swings
+//! only while the governor releases, flames follow the stove's output and
+//! the pump's piston follows the last stroke. With reduced motion each
+//! drawing shows its state without movement.
+
+use crate::{
+    instrument::{FIREBOX_PERCENT, Instrument, LOG_PERCENT},
+    tui::{Line, Tone},
+};
+use std::f64::consts::TAU;
+
+/// Rows every drawing occupies.
+pub const ROWS: usize = 3;
+/// Columns a drawing needs, readouts included, to be worth showing.
+pub const MIN_WIDTH: usize = 30;
+
+/// What a drawing may know besides the instrument.
+pub struct Scene {
+    /// Seconds on a steady clock, for movement that has no state of its own.
+    pub clock: f64,
+    pub motion: bool,
+    /// Seconds since a stroke was accepted from any pane.
+    pub since_stroke: Option<f64>,
+    /// The deck's current drain, in points per second.
+    pub drain_per_second: f64,
+    /// A pointer is held on the instrument's drive.
+    pub contact: bool,
+}
+
+/// Unicode Braille cells as a grid of dots, two across and four down per
+/// cell. Terminal cells are about twice as tall as wide, so dots are close
+/// to square and circles stay round.
+struct Canvas {
+    columns: usize,
+    rows: usize,
+    cells: Vec<u8>,
+}
+
+impl Canvas {
+    fn new(columns: usize, rows: usize) -> Self {
+        Self {
+            columns,
+            rows,
+            cells: vec![0; columns * rows],
+        }
+    }
+
+    fn set(&mut self, x: f64, y: f64) {
+        let (x, y) = (x.round(), y.round());
+        if x < 0.0 || y < 0.0 {
+            return;
+        }
+        let (x, y) = (x as usize, y as usize);
+        if x >= self.columns * 2 || y >= self.rows * 4 {
+            return;
+        }
+        const BITS: [[u8; 4]; 2] = [[0x01, 0x02, 0x04, 0x40], [0x08, 0x10, 0x20, 0x80]];
+        self.cells[(y / 4) * self.columns + x / 2] |= BITS[x % 2][y % 4];
+    }
+
+    fn line(&mut self, (x0, y0): (f64, f64), (x1, y1): (f64, f64)) {
+        let steps = ((x1 - x0).abs().max((y1 - y0).abs()) * 2.0).ceil().max(1.0) as usize;
+        for step in 0..=steps {
+            let t = step as f64 / steps as f64;
+            self.set(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t);
+        }
+    }
+
+    fn circle(&mut self, (cx, cy): (f64, f64), radius: f64) {
+        let steps = (radius * 10.0).ceil() as usize;
+        for step in 0..steps {
+            let angle = TAU * step as f64 / steps as f64;
+            self.set(cx + radius * angle.cos(), cy + radius * angle.sin());
+        }
+    }
+
+    /// One row of cells; blank cells are spaces, so fonts that draw the
+    /// empty Braille pattern visibly still show nothing.
+    fn row(&self, row: usize) -> String {
+        self.cells[row * self.columns..(row + 1) * self.columns]
+            .iter()
+            .map(|&bits| {
+                if bits == 0 {
+                    ' '
+                } else {
+                    char::from_u32(0x2800 + u32::from(bits)).unwrap_or(' ')
+                }
+            })
+            .collect()
+    }
+}
+
+/// A repeatable flicker in [0, 1) for a column at a moment.
+fn flicker(column: usize, clock: f64) -> f64 {
+    let tick = (clock * 9.0).floor() as u64;
+    let mut hash = (column as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ tick;
+    hash ^= hash >> 29;
+    hash = hash.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    hash ^= hash >> 32;
+    (hash % 1000) as f64 / 1000.0
+}
+
+fn bar(share: f64, cells: usize) -> (String, String) {
+    let filled = (share.clamp(0.0, 1.0) * cells as f64).round() as usize;
+    ("▮".repeat(filled), "·".repeat(cells - filled))
+}
+
+/// The drawing beside its readouts, one line per row.
+fn compose(picture: [(Tone, String); ROWS], readouts: [Line; ROWS]) -> Vec<Line> {
+    picture
+        .into_iter()
+        .zip(readouts)
+        .map(|((tone, drawing), readout)| {
+            let mut line = Line::new(tone, drawing);
+            line.add(Tone::Plain, "  ");
+            line.append(readout);
+            line
+        })
+        .collect()
+}
+
+fn flywheel(speed: f64, turn: f64, output: f64, stored: f64, scene: &Scene) -> Vec<Line> {
+    let mut rotor = Canvas::new(6, 3);
+    let centre = (5.5, 5.5);
+    rotor.circle(centre, 5.3);
+    let angle = if scene.motion { turn * TAU } else { 0.0 };
+    for spoke in 0..3 {
+        let angle = angle + spoke as f64 * TAU / 3.0;
+        let (sin, cos) = angle.sin_cos();
+        rotor.line(
+            (centre.0 + cos * 1.2, centre.1 + sin * 1.2),
+            (centre.0 + cos * 4.6, centre.1 + sin * 4.6),
+        );
+    }
+    rotor.set(centre.0, centre.1);
+    // A hand on the drive takes the rim.
+    let tone = if scene.contact {
+        Tone::Accent
+    } else {
+        Tone::Bright
+    };
+    let (fast, slow) = bar(speed, 10);
+    let mut row0 = Line::new(Tone::Accent, fast);
+    row0.add(Tone::Quiet, slow);
+    row0.add(Tone::Quiet, format!(" {:>3.0}%", speed * 100.0));
+    let generating = output > scene.drain_per_second && output > 0.005;
+    let row1 = if output > 0.005 {
+        Line::new(
+            if generating {
+                Tone::Charge
+            } else {
+                Tone::Plain
+            },
+            format!("+{output:.1}%/s"),
+        )
+    } else {
+        Line::new(Tone::Quiet, "at rest")
+    };
+    let row2 = if stored > 0.5 {
+        Line::new(Tone::Quiet, format!("{stored:.0} in the rotor"))
+    } else {
+        Line::default()
+    };
+    compose(
+        [0, 1, 2].map(|row| (tone, rotor.row(row))),
+        [row0, row1, row2],
+    )
+}
+
+fn clockwork(stored: f64, load: f64, output: f64, scene: &Scene) -> Vec<Line> {
+    // The mainspring: more coils, packed tighter, the more it holds. It
+    // turns with what it stores, so it creeps round while it runs down.
+    let mut spring = Canvas::new(6, 3);
+    let centre = (5.5, 5.5);
+    let coils = 1.0 + 3.0 * load;
+    let offset = -stored * 0.08;
+    let steps = (coils * 60.0) as usize;
+    for step in 0..=steps {
+        let share = step as f64 / steps as f64;
+        let angle = offset + share * coils * TAU;
+        let radius = 0.8 + 4.6 * share;
+        spring.set(
+            centre.0 + radius * angle.cos(),
+            centre.1 + radius * angle.sin(),
+        );
+    }
+    // The balance swings while the governor lets the spring out.
+    let running = output > 0.005;
+    let mut balance = Canvas::new(2, 3);
+    let swing = if running && scene.motion {
+        (scene.clock * TAU / 0.8).sin() * 0.55
+    } else {
+        0.0
+    };
+    let pivot = (1.5, 0.0);
+    let bob = (pivot.0 + 9.0 * swing.sin(), pivot.1 + 9.0 * swing.cos());
+    balance.line(pivot, bob);
+    balance.circle(bob, 1.0);
+    let tone = if running { Tone::Bright } else { Tone::Quiet };
+    let picture = [0, 1, 2].map(|row| {
+        let mut drawing = spring.row(row);
+        drawing.push(' ');
+        drawing.push_str(&balance.row(row));
+        (tone, drawing)
+    });
+    let row0 = if stored > 0.05 {
+        let mut line = Line::new(Tone::Accent, format!("{stored:.0}"));
+        line.add(Tone::Quiet, " wound");
+        line
+    } else {
+        Line::new(Tone::Quiet, "unwound")
+    };
+    let row1 = if running {
+        Line::new(Tone::Charge, format!("+{output:.1}%/s governed"))
+    } else {
+        Line::default()
+    };
+    let row2 = if running && stored > 0.05 {
+        Line::new(Tone::Quiet, format!("runs {:.0}s", stored / output))
+    } else {
+        Line::default()
+    };
+    compose(picture, [row0, row1, row2])
+}
+
+fn stove(
+    fuel: f64,
+    kindling: &[f64],
+    burn_seconds: f64,
+    damper_open: bool,
+    output: f64,
+    scene: &Scene,
+) -> Vec<Line> {
+    let logs = fuel / LOG_PERCENT;
+    let burning = logs.ceil() as usize;
+    // Flames over the logs that burn, as tall as the fire is hot. A whole
+    // log burning with the damper shut is a steady, middling flame.
+    let steady = LOG_PERCENT / burn_seconds;
+    let heat = (output / (steady * 2.0)).clamp(0.0, 1.0);
+    // Each slot is four cells, the log in the middle two.
+    let mut flames = Canvas::new(12, 2);
+    for slot in 0..burning.min(3) {
+        for x in slot * 8 + 2..slot * 8 + 6 {
+            let mut height = heat * 8.0;
+            if scene.motion {
+                height *= 0.6 + 0.4 * flicker(x, scene.clock);
+            }
+            if height < 0.5 && heat > 0.0 {
+                height = 1.0;
+            }
+            for dot in 0..height.round() as usize {
+                flames.set(x as f64, 7.0 - dot as f64);
+            }
+        }
+    }
+    let mut firebox = Line::default();
+    for slot in 0..3 {
+        let share = (logs - slot as f64).clamp(0.0, 1.0);
+        firebox.add(Tone::Quiet, "▐");
+        if slot < burning {
+            let glyph = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+                [((share * 8.0).ceil() as usize).clamp(1, 8) - 1];
+            firebox.add(Tone::Accent, glyph.repeat(2));
+        } else if slot < burning + kindling.len() {
+            firebox.add(Tone::Quiet, "▒▒");
+        } else {
+            firebox.add(Tone::Quiet, "  ");
+        }
+        firebox.add(Tone::Quiet, "▌");
+    }
+    // Air drawn in under an open damper.
+    firebox.add(
+        Tone::Quiet,
+        if damper_open && burning > 0 {
+            "≋"
+        } else {
+            " "
+        },
+    );
+    let stored = fuel + kindling.len() as f64 * LOG_PERCENT;
+    let row0 = if output > 0.005 {
+        Line::new(Tone::Charge, format!("+{output:.1}%/s"))
+    } else {
+        Line::new(Tone::Quiet, "cold")
+    };
+    let row1 = if stored > 0.05 {
+        let mut line = Line::new(Tone::Accent, format!("{stored:.0}"));
+        line.add(
+            Tone::Quiet,
+            format!(" of {FIREBOX_PERCENT:.0} in the firebox"),
+        );
+        line
+    } else {
+        Line::new(Tone::Quiet, "empty")
+    };
+    let row2 = match kindling.iter().copied().reduce(f64::min) {
+        Some(wait) => Line::new(Tone::Quiet, format!("catching {:.0}s", wait.ceil())),
+        None => Line::default(),
+    };
+    let mut rows = compose(
+        [
+            (Tone::Accent, flames.row(0)),
+            (Tone::Accent, flames.row(1)),
+            (Tone::Plain, String::new()),
+        ],
+        [row0, row1, row2],
+    );
+    let mut bottom = firebox;
+    bottom.add(Tone::Plain, " ");
+    bottom.append(rows.pop().unwrap_or_default());
+    rows.push(bottom);
+    rows
+}
+
+fn pump(stroke_percent: f64, scene: &Scene) -> Vec<Line> {
+    // The piston is driven in by a stroke and springs back over a third
+    // of a second.
+    let pressed = match scene.since_stroke {
+        Some(since) if scene.motion => (1.0 - since / 0.35).max(0.0),
+        Some(since) if since < 0.165 => 1.0,
+        _ => 0.0,
+    };
+    let travel = (pressed * 6.0).round() as usize;
+    let piston = 4 + travel;
+    let mut middle = Line::default();
+    middle.add(Tone::Bright, format!("{}╋", " ".repeat(travel)));
+    middle.add(Tone::Bright, "━".repeat(piston - travel - 1));
+    middle.add(Tone::Bright, "█");
+    let air = 11usize.saturating_sub(piston);
+    middle.add(
+        Tone::Quiet,
+        if pressed > 0.5 { "▓" } else { "░" }.repeat(air),
+    );
+    middle.add(Tone::Quiet, "┣");
+    middle.add(
+        if pressed > 0.2 {
+            Tone::Charge
+        } else {
+            Tone::Quiet
+        },
+        "━▶",
+    );
+    let wall = format!("{}{}", " ".repeat(3), "─".repeat(10));
+    let row0 = Line::new(Tone::Quiet, format!("+{stroke_percent:.0} a stroke"));
+    // How long one stroke holds the deck, and how much of it has passed.
+    let (row1, row2) = match (scene.since_stroke, scene.drain_per_second) {
+        (since, drain) if drain > 0.0 => {
+            let holds = stroke_percent / drain;
+            let elapsed = since.map_or(1.0, |since| since / holds);
+            let (spent, left) = bar(elapsed, 5);
+            let mut line = Line::new(Tone::Quiet, "pace ");
+            line.add(
+                if elapsed >= 1.0 {
+                    Tone::Accent
+                } else {
+                    Tone::Plain
+                },
+                spent,
+            );
+            line.add(Tone::Quiet, left);
+            (
+                line,
+                Line::new(Tone::Quiet, format!("one holds {holds:.0}s")),
+            )
+        }
+        _ => (Line::default(), Line::default()),
+    };
+    let mut rows = vec![
+        Line::new(Tone::Quiet, wall.clone()),
+        middle,
+        Line::new(Tone::Quiet, wall),
+    ];
+    for (line, readout) in rows.iter_mut().zip([row0, row1, row2]) {
+        let pad = 16usize.saturating_sub(line.width());
+        line.add(Tone::Plain, " ".repeat(pad));
+        line.append(readout);
+    }
+    rows
+}
+
+/// The instrument's working parts in `ROWS` lines.
+pub fn draw(instrument: &Instrument, scene: &Scene) -> Vec<Line> {
+    match instrument {
+        Instrument::Pump { stroke_percent } => pump(*stroke_percent, scene),
+        Instrument::Stove {
+            fuel_percent,
+            kindling,
+            burn_seconds,
+            damper_open,
+            output_per_second,
+        } => stove(
+            *fuel_percent,
+            kindling,
+            *burn_seconds,
+            *damper_open,
+            *output_per_second,
+            scene,
+        ),
+        Instrument::Clockwork {
+            stored_percent,
+            output_per_second,
+            ..
+        } => clockwork(
+            *stored_percent,
+            instrument.load(),
+            *output_per_second,
+            scene,
+        ),
+        Instrument::Flywheel {
+            speed,
+            turn,
+            output_per_second,
+            ..
+        } => flywheel(
+            *speed,
+            *turn,
+            *output_per_second,
+            instrument.stored_percent(),
+            scene,
+        ),
+    }
+}
+
+/// How often a drawing in motion needs a new frame, in milliseconds.
+pub fn frame_interval(instrument: &Instrument, scene: &Scene) -> Option<u64> {
+    if !scene.motion {
+        return None;
+    }
+    match instrument {
+        Instrument::Pump { .. } => scene
+            .since_stroke
+            .is_some_and(|since| since < 0.4)
+            .then_some(40),
+        Instrument::Flywheel { speed, .. } => (*speed > 0.02).then_some(40),
+        Instrument::Stove {
+            output_per_second, ..
+        }
+        | Instrument::Clockwork {
+            output_per_second, ..
+        } => (*output_per_second > 0.005).then_some(100),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{engine::Tuning, instrument::Kind};
+
+    fn scene() -> Scene {
+        Scene {
+            clock: 3.2,
+            motion: true,
+            since_stroke: Some(0.1),
+            drain_per_second: 100.0 / 90.0,
+            contact: false,
+        }
+    }
+
+    #[test]
+    fn every_drawing_has_its_rows_and_stays_narrow() {
+        for kind in [Kind::Pump, Kind::Stove, Kind::Clockwork, Kind::Flywheel] {
+            let instrument = Instrument::new(kind, Tuning::default());
+            let lines = draw(&instrument, &scene());
+            assert_eq!(lines.len(), ROWS);
+            // Drawings stay within the narrowest width they are shown at;
+            // only readouts beyond that may be clipped.
+            for line in &lines {
+                assert!(line.width() <= 48, "{kind:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn braille_dots_land_in_their_cells() {
+        let mut canvas = Canvas::new(2, 1);
+        canvas.set(0.0, 0.0);
+        canvas.set(3.0, 3.0);
+        assert_eq!(canvas.row(0), "\u{2801}\u{2880}");
+        canvas.set(9.0, 9.0);
+        canvas.set(-1.0, 0.0);
+        assert_eq!(canvas.row(0), "\u{2801}\u{2880}");
+    }
+}

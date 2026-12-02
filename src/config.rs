@@ -26,6 +26,7 @@ pub struct Appearance {
     pub palette: Palette,
     pub gauge: GaugeStyle,
     pub gauge_fill: GaugeFill,
+    pub mechanism: MechanismStyle,
     pub view: View,
     pub motion: Motion,
     pub colors: Colors,
@@ -55,6 +56,17 @@ pub enum GaugeFill {
     #[default]
     Solid,
     Segments,
+}
+
+/// How an instrument's working parts are shown when there is room.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MechanismStyle {
+    /// A small drawing in Unicode Braille and block characters.
+    #[default]
+    Drawn,
+    /// One line of text.
+    Text,
 }
 
 impl GaugeFill {

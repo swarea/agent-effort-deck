@@ -548,18 +548,23 @@ class SessionTests(unittest.TestCase):
         terminal = self.open("demo", "--instrument", "clockwork", "--initial", "50",
                              "--cycle", "3600", "--events", str(self.event_path))
         terminal.expect("WIND")
+        started = time.monotonic()
         for _ in range(25):  # A held key repeating at about 25 Hz for a second.
             terminal.send(b" ")
             time.sleep(0.04)
+        held = time.monotonic() - started
         terminal.expect("runs")
         terminal.send(b"q")
         terminal.finish(0)
         turns = self.read_events()[-1]["state"]["strokes"]
-        # One ratchet turn per 90 ms at most, and the hold keeps winding.
-        self.assertTrue(3 <= turns <= 12, turns)
+        # One ratchet turn per 90 ms at most, over however long the hold
+        # actually took to send, and the hold keeps winding.
+        self.assertTrue(3 <= turns <= held / 0.09 + 1, (turns, held))
 
     def test_clockwork_drag_cancels_when_focus_leaves(self):
+        # The clicks below aim at the control row of the one-line mechanism.
         terminal = self.open("demo", "--instrument", "clockwork", "--gauge", "horizontal",
+                             "--mechanism", "text",
                              "--events", str(self.event_path), rows=12, columns=40, env=self.env)
         terminal.expect("WIND")
         terminal.send(b"\x1b[<0;4;6M")  # Wind on mouse down.
@@ -570,9 +575,23 @@ class SessionTests(unittest.TestCase):
         terminal.finish(0)
         self.assertEqual(self.read_events()[-1]["state"]["strokes"], 1)
 
+    def test_mechanisms_are_drawn_where_there_is_room(self):
+        for args, shown in (([], "empty"), (["--mechanism", "text"], "FIREBOX [")):
+            terminal = self.open("demo", "--instrument", "stove", *args, rows=22, columns=42,
+                                 env=self.env)
+            terminal.expect(shown)
+            terminal.send(b"q")
+            terminal.finish(0)
+        # A short pane keeps its vertical gauge and describes the stove in a line.
+        terminal = self.open("demo", "--instrument", "stove", rows=16, columns=40, env=self.env)
+        terminal.expect("FIREBOX [")
+        terminal.send(b"q")
+        terminal.finish(0)
+
     def test_flywheel_drag_has_direction_and_no_held_supply(self):
         terminal = self.open("demo", "--instrument", "flywheel", "--compact",
                              "--gauge-fill", "segments", "--cycle", "90", "--initial", "50",
+                             "--mechanism", "text",
                              "--events", str(self.event_path), rows=12, columns=40, env=self.env)
         terminal.expect("SPIN")
         terminal.send(b"\x1b[<0;2;6M\x1b[<32;25;6M")

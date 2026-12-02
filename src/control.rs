@@ -13,7 +13,7 @@
 #![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
 use crate::{
-    config::{Appearance, GaugeFill, GaugeStyle, Motion},
+    config::{Appearance, GaugeFill, GaugeStyle, MechanismStyle, Motion},
     store,
     tui::{Line, Screen, Signals},
 };
@@ -71,6 +71,8 @@ pub struct Preferences {
     pub gauge: Option<GaugeStyle>,
     pub fill: Option<GaugeFill>,
     pub motion: Option<Motion>,
+    #[serde(default)]
+    pub mechanism: Option<MechanismStyle>,
 }
 
 #[cfg(unix)]
@@ -647,6 +649,7 @@ pub fn run(selector: Option<&str>, appearance: &Appearance, mouse: bool) -> Resu
         gauge: Some(appearance.gauge),
         fill: Some(appearance.gauge_fill),
         motion: Some(appearance.motion),
+        mechanism: Some(appearance.mechanism),
     };
     let short: String = native_id.chars().take(8).collect();
     let signals = Signals::new()?;

@@ -44,7 +44,10 @@ quickly. `aed --help` lists every option. To remove AED, run
 ## Instruments
 
 The instruments differ in how you operate them, not only in how they
-look.
+look. Where the pane has room, each draws its working parts from its
+real state: the piston and the pace of strokes, logs and flames, the
+mainspring and its swinging balance, the rotor turning at its speed.
+`--mechanism text` describes them in one line instead.
 
 - **Pump.** Each stroke supplies six points at once. Keeping a working
   agent charged takes about a stroke every five seconds: short, attentive
@@ -160,6 +163,7 @@ tiers = ["sonnet", "haiku"]
 [appearance]
 gauge = "auto"          # auto, horizontal, vertical
 gauge_fill = "solid"    # solid, segments
+mechanism = "drawn"     # drawn, text
 palette = "auto"       # auto, terminal, monochrome
 view = "combined"      # combined, instrument
 motion = "normal"      # normal, reduced
