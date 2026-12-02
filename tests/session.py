@@ -777,8 +777,6 @@ def opencode_fixture():
         wait(lambda: state["interrupted"])
         with lock:
             state["running"] = False
-        if path := os.getenv("AED_TEST_OPENCODE_INTERRUPTED"):
-            Path(path).write_text("interrupted")
         emit("session.execution.interrupted", sessionID=state["session"]["id"], reason="user")
 
     def held_turn():
@@ -1046,6 +1044,9 @@ def opencode_fixture():
                         running = state["running"]
                         state["interrupted"] = True
                         lock.notify_all()
+                    # Recorded on arrival: AED ends this process as it exits.
+                    if running and (record := os.getenv("AED_TEST_OPENCODE_INTERRUPTED")):
+                        Path(record).write_text("interrupted")
                     return self.reply(200, {"interrupted": running})
                 if method == "POST" and route and path.startswith(f"{route}/permission/"):
                     request_id = path.split("/")[-2]

@@ -349,11 +349,19 @@ mod tests {
             .lines()
             .map(|line| line.split(' ').next().unwrap_or(line))
             .collect();
-        let gap = format!(r#"{{"event":"log_gap","dropped_lines":{dropped}}}"#);
+        // The writer may catch up between drops and mark more than one gap;
+        // together they account for every dropped line.
+        let gaps: Vec<u64> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix(r#"{"event":"log_gap","dropped_lines":"#))
+            .map(|count| count.trim_end_matches('}').parse().unwrap())
+            .collect();
+        assert!(!gaps.is_empty(), "gap line");
+        assert_eq!(gaps.iter().sum::<u64>(), dropped);
         // Kept lines in order, then the gap where the others were, then the end.
         let at = firsts
             .iter()
-            .position(|line| *line == gap)
+            .position(|line| line.starts_with("{"))
             .expect("gap line");
         assert_eq!(firsts.last(), Some(&"99"));
         assert!(firsts[..at].windows(2).all(|pair| pair[0] < pair[1]));
