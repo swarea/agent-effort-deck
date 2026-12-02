@@ -3,6 +3,7 @@ mod codex;
 mod config;
 mod engine;
 mod instrument;
+mod process;
 mod session;
 mod store;
 mod tui;
@@ -26,6 +27,7 @@ Usage
   aed models [claude|codex] [--json]  List a host's advertised catalog (default: codex)
   aed run claude [OPTIONS]         Open a managed Claude Code session
   aed run codex [OPTIONS]          Open a managed Codex thread
+  aed choose HOST [--save NAME]    Choose and order tiers from a native catalog
   aed presets [--json]             List named tier policies
   aed sessions [--json]            List resumable managed sessions
   aed watch [HOST:ID] [--json] [--once]
@@ -33,10 +35,10 @@ Usage
                                    another pane or a script
 
 Options
-  --instrument pump|stove|clockwork
+  --instrument pump|stove|clockwork|flywheel
                           Pump strokes charge at once, stove logs burn down
                           over time, a wound clockwork releases at a steady
-                          rate (default: pump)
+                          rate, a flywheel supplies from momentum (default: pump)
   --tiers MODEL,MODEL,...  Host model tiers, in descending order
                           (default: one model from the current native configuration)
   --preset NAME            Use an ordered tier policy from aed/config.toml
@@ -55,6 +57,7 @@ Options
   --label TEXT            Name the run in the event log's header
   --gauge auto|vertical|horizontal
   --palette auto|terminal|monochrome
+  --gauge-fill solid|segments     Preview the other fill in the instrument with F6
   --motion normal|reduced
   --instrument-only       Open the focused instrument view (F4 toggles it)
   --combined              Start with the instrument and conversation
@@ -180,6 +183,13 @@ fn parse_options(args: &[String], host: Option<Host>) -> Result<Options> {
                     _ => bail!("--gauge must be auto, vertical or horizontal"),
                 };
             }
+            "--gauge-fill" => {
+                options.appearance.gauge_fill = match value()?.as_str() {
+                    "solid" => config::GaugeFill::Solid,
+                    "segments" => config::GaugeFill::Segments,
+                    _ => bail!("--gauge-fill must be solid or segments"),
+                };
+            }
             "--palette" => {
                 options.appearance.palette = match value()?.as_str() {
                     "auto" => config::Palette::Auto,
@@ -211,7 +221,7 @@ fn parse_options(args: &[String], host: Option<Host>) -> Result<Options> {
             "--instrument" => {
                 options.instrument = Some(
                     instrument::Kind::parse(value()?)
-                        .context("--instrument must be pump, stove or clockwork")?,
+                        .context("--instrument must be pump, stove, clockwork or flywheel")?,
                 );
             }
             "--fork-native" if live => options.fork_native = Some(value()?.clone()),
@@ -293,86 +303,8 @@ fn run() -> Result<i32> {
             args.drain(..2);
             Some(host)
         }
-        Some("models") => {
-            args.remove(0);
-            let claude = args.first().is_some_and(|arg| arg == "claude");
-            if matches!(args.first().map(String::as_str), Some("claude" | "codex")) {
-                args.remove(0);
-            }
-            let mut machine = false;
-            let mut home = None;
-            let mut args = args.iter();
-            while let Some(arg) = args.next() {
-                match arg.as_str() {
-                    "--json" => machine = true,
-                    "--host-home" => {
-                        home = Some(PathBuf::from(
-                            args.next().context("missing value for --host-home")?,
-                        ))
-                    }
-                    _ => bail!("usage: aed models [claude|codex] [--json] [--host-home DIRECTORY]"),
-                }
-            }
-            let host = if claude { Host::Claude } else { Host::Codex };
-            let environment = host.environment(home.as_deref())?;
-            let rows: Vec<(String, Vec<String>, bool)> = if claude {
-                let models = claude::models(&environment)?;
-                if machine {
-                    println!("{}", serde_json::to_string_pretty(&models)?);
-                    return Ok(0);
-                }
-                models
-                    .into_iter()
-                    .map(|model| {
-                        let name = match &model.resolved_model {
-                            Some(id) if *id != model.value => format!("{} ({id})", model.value),
-                            _ => model.value,
-                        };
-                        (
-                            name,
-                            model.supported_effort_levels.unwrap_or_default(),
-                            false,
-                        )
-                    })
-                    .collect()
-            } else {
-                let models = codex::models(&environment)?;
-                if machine {
-                    println!("{}", serde_json::to_string_pretty(&models)?);
-                    return Ok(0);
-                }
-                models
-                    .into_iter()
-                    .map(|model| {
-                        let efforts = model.managed_efforts().map(str::to_owned).collect();
-                        let excludes_effort = model
-                            .supported_reasoning_efforts
-                            .iter()
-                            .any(|effort| effort.reasoning_effort == "ultra");
-                        let name = if model.is_default {
-                            format!("{} (catalog default)", model.model)
-                        } else {
-                            model.model
-                        };
-                        (name, efforts, excludes_effort)
-                    })
-                    .collect()
-            };
-            for (model, efforts, has_excluded) in rows {
-                let levels = match efforts.as_slice() {
-                    [] if has_excluded => "no governed effort".into(),
-                    [] => "effort unreported".into(),
-                    [fixed] => format!("{fixed} (fixed)"),
-                    _ => efforts.join("  "),
-                };
-                let note = if has_excluded {
-                    "  · ultra excluded"
-                } else {
-                    ""
-                };
-                println!("{model}  {levels}{note}");
-            }
-            return Ok(0);
+        Some("models" | "choose") => {
+            return catalog_command(&args);
         }
         Some("watch") => {
             let mut json = false;
@@ -569,6 +501,193 @@ fn run() -> Result<i32> {
         })
         .transpose()?;
     tui::run(deck, agent, options, log, &signals)
+}
+
+struct CatalogRow {
+    id: String,
+    label: String,
+    efforts: Vec<String>,
+    excludes_ultra: bool,
+}
+
+impl CatalogRow {
+    fn description(&self) -> String {
+        let efforts = match self.efforts.as_slice() {
+            [] if self.excludes_ultra => "no governed effort".into(),
+            [] => "effort unreported".into(),
+            [fixed] => format!("{fixed} (fixed)"),
+            _ => self.efforts.join("  "),
+        };
+        let note = if self.excludes_ultra {
+            "  · ultra excluded"
+        } else {
+            ""
+        };
+        format!("{}  {efforts}{note}", self.label).replace(char::is_control, " ")
+    }
+
+    fn selectable(&self) -> bool {
+        !self.efforts.is_empty()
+            && !self.id.is_empty()
+            && self.id.trim() == self.id
+            && !self.id.contains([',', '\0'])
+            && !self.id.chars().any(char::is_control)
+    }
+}
+
+fn catalog_command(args: &[String]) -> Result<i32> {
+    let choose = args[0] == "choose";
+    let mut args = args[1..].iter().peekable();
+    let host = match args.peek().map(|arg| arg.as_str()) {
+        Some("claude") => {
+            args.next();
+            Host::Claude
+        }
+        Some("codex") => {
+            args.next();
+            Host::Codex
+        }
+        _ if !choose => Host::Codex,
+        _ => bail!("usage: aed choose claude|codex [--save NAME] [--host-home DIRECTORY]"),
+    };
+    let mut machine = false;
+    let mut home = None;
+    let mut save = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--json" if !choose => machine = true,
+            "--host-home" => {
+                home = Some(PathBuf::from(
+                    args.next().context("missing directory for --host-home")?,
+                ))
+            }
+            "--save" if choose => save = Some(args.next().context("missing name for --save")?),
+            _ => bail!("unknown option {arg}; see aed --help"),
+        }
+    }
+    if choose {
+        ensure!(
+            io::stdin().is_terminal() && io::stdout().is_terminal(),
+            "aed choose needs an interactive terminal"
+        );
+    }
+    let environment = host.environment(home.as_deref())?;
+    let rows: Vec<CatalogRow> = match host {
+        Host::Claude => {
+            let models = claude::models(&environment)?;
+            if machine {
+                println!("{}", serde_json::to_string_pretty(&models)?);
+                return Ok(0);
+            }
+            models
+                .into_iter()
+                .map(|model| {
+                    // A preset keeps the host's alias so it follows the catalog.
+                    // Writing the resolved ID in the file pins a model instead.
+                    let label = match &model.resolved_model {
+                        Some(resolved) if *resolved != model.value => {
+                            format!("{} ({resolved})", model.value)
+                        }
+                        _ => model.value.clone(),
+                    };
+                    CatalogRow {
+                        id: model.value,
+                        label,
+                        efforts: model.supported_effort_levels.unwrap_or_default(),
+                        excludes_ultra: false,
+                    }
+                })
+                .collect()
+        }
+        Host::Codex => {
+            let models = codex::models(&environment)?;
+            if machine {
+                println!("{}", serde_json::to_string_pretty(&models)?);
+                return Ok(0);
+            }
+            models
+                .into_iter()
+                .map(|model| {
+                    let efforts = model.managed_efforts().map(str::to_owned).collect();
+                    let excludes_ultra = model
+                        .supported_reasoning_efforts
+                        .iter()
+                        .any(|effort| effort.reasoning_effort == "ultra");
+                    let label = if model.is_default {
+                        format!("{} (catalog default)", model.model)
+                    } else {
+                        model.model.clone()
+                    };
+                    CatalogRow {
+                        id: model.model,
+                        label,
+                        efforts,
+                        excludes_ultra,
+                    }
+                })
+                .collect()
+        }
+    };
+    if !choose {
+        for row in &rows {
+            println!("{}", row.description());
+        }
+        return Ok(0);
+    }
+
+    println!(
+        "Advertised by {}. Execution access is checked by the host.",
+        host.name()
+    );
+    for (index, row) in rows.iter().enumerate() {
+        if row.selectable() {
+            println!("{:>3}  {}", index + 1, row.description());
+        } else {
+            println!("  ·  {}", row.description());
+        }
+    }
+    ensure!(
+        rows.iter().any(CatalogRow::selectable),
+        "the catalog contains no governable models"
+    );
+    let tiers = loop {
+        print!("Tier numbers in order, or Enter to cancel > ");
+        io::stdout().flush()?;
+        let mut line = String::new();
+        io::stdin().read_line(&mut line)?;
+        if line.trim().is_empty() {
+            return Ok(0);
+        }
+        let mut seen = std::collections::HashSet::new();
+        let choices: Option<Vec<_>> = line
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|part| !part.is_empty())
+            .map(|part| {
+                let index = part.parse::<usize>().ok()?.checked_sub(1)?;
+                let row = rows.get(index).filter(|row| row.selectable())?;
+                seen.insert(&row.id).then(|| row.id.clone())
+            })
+            .collect();
+        if let Some(choices) = choices.filter(|choices| !choices.is_empty()) {
+            break choices;
+        }
+        println!("Choose distinct numbered models with reported effort.");
+    };
+    let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
+    let selection = if let Some(name) = save {
+        config::save_preset(name, &config::Preset { host, tiers })?;
+        format!("--preset {name}")
+    } else {
+        format!("--tiers {}", quote(&tiers.join(",")))
+    };
+    let home = home.map_or_else(String::new, |path| {
+        format!(
+            " --host-home {}",
+            quote(&path.to_string_lossy().replace(char::is_control, " "))
+        )
+    });
+    println!("aed run {} {selection}{home}", host.name());
+    Ok(0)
 }
 
 fn ago(seconds: u64) -> String {

@@ -49,6 +49,16 @@ monotonic clock and includes delays while the process is scheduled out.
 On Linux, kernel suspend time does not advance that clock. Rendering
 reads the resulting state.
 
+The flywheel stores angular speed. Each key tap increases speed by a
+fixed impulse. A drag contributes signed travel along the drive, with
+travel in the opposite direction braking the rotor. Speed decays
+exponentially and generator output is proportional to speed squared.
+AED integrates the supplied charge and rotor angle over elapsed time.
+It splits advancement near the point where output matches drain and
+stops subdividing once the rotor is at rest. At the default timing, a
+full-speed rotor initially supplies three times working drain and holds
+about 27 points of potential charge.
+
 While the deck is critical or exhausted, net charge accumulates when
 supply exceeds drain. The deck recovers at 5%. A pump stroke applies its
 charge immediately.
@@ -181,10 +191,29 @@ determine when work can proceed. Plan labels and quota windows stay in
 memory for the view. The session file retains only the native routing
 information needed for resume.
 
-On exit AED closes the host's input and waits for it to finish, then asks
-its process group to terminate, and kills it only if it is still running.
-Claude Code took about a second to exit after its input closed; ending it
-sooner could cut off its last writes.
+The host speaks over two stdio pipes. AED's outer terminal is a separate
+connection. AED checks the direct host process independently of protocol
+EOF, which a descendant may delay by retaining a descriptor. During
+shutdown AED closes the input stream and drains final output, then on
+Unix signals the process group it created and cancels any remaining
+protocol I/O. The group leader stays unreaped through group cleanup so
+its PID cannot be reused during signalling. A tool that detaches into a
+different process group is outside that group cleanup.
+
+A current event log writes `session_end` and its exit code after terminal
+and host cleanup. Its elapsed timestamp is when deck advancement ended.
+A completed native turn leaves the session open for another prompt.
+
+A managed host is a session of its own, even when AED is started from
+inside a terminal pane or another agent. AED removes identities it
+inherited from them: Herdr's pane, tab, workspace and socket identifiers,
+the Codex thread identifier, and the session lineage Claude Code gives
+the commands it runs. That lineage includes the parent session ID, its
+effort level, its trace context and the socket and token for messaging
+it; Claude Code clears the same set itself before starting an independent
+process. Terminal capabilities, native configuration, authentication,
+providers, proxies and general execution settings are inherited. Catalog
+discovery and Claude forks use the same launch boundary.
 
 ## Continuity
 

@@ -28,7 +28,8 @@ models and settings, and what the run does not establish.
 | --- | --- |
 | `src/engine.rs` | The deck: tiers, effort thresholds, grace, promotion. No host or terminal knowledge. |
 | `src/instrument.rs` | How operator actions become charge over time. |
-| `src/session.rs` | What every host adapter shares: the process pipe, operator-facing session state, AED's agent tools, the `Agent` trait. |
+| `src/session.rs` | Operator-facing session state, AED's agent tools, and the `Agent` trait. |
+| `src/process.rs` | Native child environment, protocol pipes, and process lifetime. |
 | `src/claude.rs`, `src/codex.rs` | Everything host-specific: launch, catalog, configuration and confirmation, protocol messages, usage, versions. |
 | `src/store.rs` | Session records for `--resume`. |
 | `src/tui.rs` | Rendering and input. It uses host state and adapter-provided readouts. |
@@ -74,6 +75,7 @@ scripts/record.py docs/pump.gif 42x26 "until:CRITICAL,wait:1.2,tap:3:0.22,until:
 scripts/record.py docs/stove.gif 42x26 "wait:1.5,tap:1:0.3,until:+,wait:2,tap:2:0.5,wait:0.4,key: ,wait:4,key:d,wait:6" -- target/release/aed demo --instrument stove --initial 35 --cycle 30
 HOLD=$(python3 -c "print(','.join(['key: ,wait:0.035'] * 45))")
 scripts/record.py docs/clockwork.gif 42x26 "wait:1.2,$HOLD,wait:5,$HOLD,wait:5" -- target/release/aed demo --instrument clockwork --initial 45 --cycle 30
+scripts/record.py docs/flywheel.gif 42x24 "tap:7:0.18,until:GENERATING,wait:6" -- target/release/aed demo --instrument flywheel --initial 26 --cycle 70
 scripts/record.py docs/compact.gif 40x16 "tap:2:0.25,wait:1.2,key:d,wait:4" -- target/release/aed demo --instrument stove --initial 47 --cycle 80 --grace 10 --compact --monochrome
 ```
 

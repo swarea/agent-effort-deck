@@ -7,12 +7,11 @@
 **An interactive terminal instrument for governing AI agent models and
 reasoning effort.**
 
-A coding agent works on a real task while you keep its deck charged with
-an instrument: a pump you stroke, a stove you feed, or a clockwork you
-wind. While the charge holds, the agent keeps its strongest model and
-effort. As it runs down, the deck lowers the effort and then moves the
-agent to a smaller model. Your interaction changes what the agent actually
-runs on.
+A coding agent works on a real task while you keep its deck charged:
+stroke a pump, feed a stove, wind a clockwork or spin up a flywheel. While
+the charge holds, the agent keeps its strongest model and effort. As it
+runs down, the deck lowers the effort and then moves the agent to a
+smaller model. Your interaction changes what the agent actually runs on.
 
 ![The pump in the credential-free demo: charge drains to critical, the operator recovers it once, then lets Opus downgrade to Sonnet and pumps it straight back up.](docs/pump.gif)
 
@@ -33,10 +32,11 @@ cargo install --locked --path .
 aed
 ```
 
-The demo needs no account or agent. Press **Space** or click the control to
-supply charge, and **Q** to quit. `aed demo --instrument stove` and
-`--instrument clockwork` open the other instruments. `aed demo --initial 10 --cycle 15 --grace 5` reaches the
-critical state quickly. `aed --help` lists every option. To remove AED, run
+The demo needs no account or agent. **Space** operates the instrument
+and **Q** quits. `aed demo --instrument stove`, `--instrument clockwork`
+and `--instrument flywheel` open the other mechanisms.
+`aed demo --initial 10 --cycle 15 --grace 5` reaches the critical state
+quickly. `aed --help` lists every option. To remove AED, run
 `cargo uninstall agent-effort-deck`.
 
 ## Instruments
@@ -65,6 +65,14 @@ look.
   winding while it runs.
 
 ![The clockwork in the demo: two held winds fill the spring with smaller gains each time, and the governor slows the deck's decline.](docs/clockwork.gif)
+
+- **Flywheel.** Tap **Space** to build speed. Drag right across the drive
+  to accelerate and left to brake. A slow rotor produces little charge.
+  Once it is spinning fast enough, output exceeds working drain. As it
+  coasts, the rotor keeps supplying charge while output falls. It rewards
+  short bursts of input timed around the speed and charge readouts.
+
+![Flywheel recorded in a terminal. Taps build speed, the generator runs above working drain, and the rotor coasts.](docs/flywheel.gif)
 
 ## Govern a real agent
 
@@ -137,6 +145,7 @@ tiers = ["sonnet", "haiku"]
 
 [appearance]
 gauge = "auto"          # auto, horizontal, vertical
+gauge_fill = "solid"    # solid, segments
 palette = "auto"       # auto, terminal, monochrome
 view = "combined"      # combined, instrument
 motion = "normal"      # normal, reduced
@@ -149,6 +158,12 @@ warning = "#d99452"
 mouse = true
 ```
 
+`aed choose claude` or `aed choose codex` opens an optional numbered
+catalog. Enter model numbers in the order you want to govern them.
+`--save NAME` appends a new preset while retaining your existing
+preferences. The selector shows what the host advertises; whether your
+account can run a model is known only once the host accepts it.
+
 `aed presets` lists the policies. Start one with
 `aed run claude --preset standard`. A preset controls tier order only,
 and you select the native environment separately with `--host-home`.
@@ -158,8 +173,9 @@ select a policy. Use a resolved ID when you want to pin a model.
 
 The file is optional. Presentation flags such as `--gauge horizontal`,
 `--instrument-only`, and `--palette monochrome` override the file for
-that invocation. The `auto` palette uses the terminal's available colors,
-including custom semantic colors on 256-color and truecolor terminals.
+that invocation, and **F6** switches the gauge fill during a run. The
+`auto` palette uses the terminal's available colors, including custom
+semantic colors on 256-color and truecolor terminals.
 The `terminal` palette uses the standard terminal colors. `NO_COLOR`
 takes precedence over both. Appearance and control settings leave the
 deck policy and native agent settings intact.

@@ -22,12 +22,18 @@ const GOVERNOR_SHARE: f64 = 0.9;
 const DAMPER_FACTOR: f64 = 2.0;
 /// The fastest a held key turns the clockwork's key.
 pub const RATCHET: Duration = Duration::from_millis(90);
+const FLYWHEEL_DRAG: f64 = 0.18;
+const FLYWHEEL_GENERATOR: f64 = 3.0;
+const FLYWHEEL_KICK: f64 = 0.19;
+const FLYWHEEL_STOP: f64 = 0.0001;
+const FLYWHEEL_TURNS_PER_SECOND: f64 = 1.6;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Pump,
     Stove,
     Clockwork,
+    Flywheel,
 }
 
 impl Kind {
@@ -36,6 +42,7 @@ impl Kind {
             "pump" => Some(Self::Pump),
             "stove" => Some(Self::Stove),
             "clockwork" => Some(Self::Clockwork),
+            "flywheel" => Some(Self::Flywheel),
             _ => None,
         }
     }
@@ -75,6 +82,15 @@ pub enum Instrument {
         #[serde(default)]
         turns: u64,
     },
+    /// Impulses add angular speed. Drag slows the rotor and generator output
+    /// falls with the square of speed.
+    Flywheel {
+        speed: f64,
+        turn: f64,
+        drag_seconds: f64,
+        full_output: f64,
+        output_per_second: f64,
+    },
 }
 
 /// Constant and zero output advance up to their next mechanical boundary.
@@ -109,6 +125,13 @@ impl Instrument {
                 release_per_second: 100.0 / tuning.cycle_seconds * GOVERNOR_SHARE,
                 output_per_second: 0.0,
                 turns: 0,
+            },
+            Kind::Flywheel => Self::Flywheel {
+                speed: 0.0,
+                turn: 0.0,
+                drag_seconds: tuning.cycle_seconds * FLYWHEEL_DRAG,
+                full_output: 100.0 / tuning.cycle_seconds * FLYWHEEL_GENERATOR,
+                output_per_second: 0.0,
             },
         }
     }
@@ -146,6 +169,27 @@ impl Instrument {
                         }
                     }
                     span
+                }
+            }
+            Self::Flywheel {
+                speed,
+                drag_seconds,
+                full_output,
+                ..
+            } if *speed > 0.0 => {
+                let until_rest = drag_seconds * (speed / FLYWHEEL_STOP).ln();
+                if drain_per_second == 0.0 {
+                    // Monotone supply with a frozen grace clock needs no subdivision.
+                    until_rest
+                } else {
+                    let output = full_output * speed * speed;
+                    let crossing = drag_seconds / 2.0 * (output / drain_per_second).ln();
+                    let span = (drag_seconds / 500.0).max(0.05).min(until_rest);
+                    if crossing > 1e-9 {
+                        span.min(crossing)
+                    } else {
+                        span
+                    }
                 }
             }
             _ => return remaining,
@@ -187,6 +231,20 @@ impl Instrument {
                     && positive(*release_per_second)
                     && output_per_second.is_finite()
             }
+            Self::Flywheel {
+                speed,
+                turn,
+                drag_seconds,
+                full_output,
+                output_per_second,
+            } => {
+                (0.0..=1.0).contains(speed)
+                    && (0.0..1.0).contains(turn)
+                    && (FLYWHEEL_DRAG..=86_400.0 * FLYWHEEL_DRAG).contains(drag_seconds)
+                    && (100.0 / 86_400.0 * FLYWHEEL_GENERATOR..=100.0 * FLYWHEEL_GENERATOR)
+                        .contains(full_output)
+                    && (0.0..=*full_output).contains(output_per_second)
+            }
         }
     }
 
@@ -195,6 +253,7 @@ impl Instrument {
             Self::Pump { .. } => Kind::Pump,
             Self::Stove { .. } => Kind::Stove,
             Self::Clockwork { .. } => Kind::Clockwork,
+            Self::Flywheel { .. } => Kind::Flywheel,
         }
     }
 
@@ -203,6 +262,7 @@ impl Instrument {
             Self::Pump { .. } => "PUMP",
             Self::Stove { .. } => "STOVE",
             Self::Clockwork { .. } => "CLOCKWORK",
+            Self::Flywheel { .. } => "FLYWHEEL",
         }
     }
 
@@ -212,6 +272,7 @@ impl Instrument {
             Self::Pump { .. } => "PUMP",
             Self::Stove { .. } => "ADD LOG",
             Self::Clockwork { .. } => "WIND",
+            Self::Flywheel { .. } => "SPIN",
         }
     }
 
@@ -246,6 +307,26 @@ impl Instrument {
                 *turns += 1;
                 Response::Accepted
             }
+            Self::Flywheel { speed, .. } => {
+                if *speed >= 1.0 {
+                    return Response::Full;
+                }
+                *speed = (*speed + FLYWHEEL_KICK).min(1.0);
+                Response::Accepted
+            }
+        }
+    }
+
+    /// A signed fraction of travel across the drive. Reversing the drag
+    /// brakes the rotor. A held pointer at rest supplies no impulse.
+    pub fn drive(&mut self, fraction: f64) -> bool {
+        if let Self::Flywheel { speed, .. } = self {
+            let next = (*speed + fraction).clamp(0.0, 1.0);
+            let moved = next != *speed;
+            *speed = next;
+            moved
+        } else {
+            false
         }
     }
 
@@ -282,6 +363,14 @@ impl Instrument {
                 ..
             } => fuel_percent + kindling.len() as f64 * LOG_PERCENT,
             Self::Clockwork { stored_percent, .. } => *stored_percent,
+            Self::Flywheel {
+                speed,
+                drag_seconds,
+                full_output,
+                ..
+            } => {
+                full_output * drag_seconds * (speed.powi(2) - FLYWHEEL_STOP.powi(2)).max(0.0) / 2.0
+            }
         }
     }
 
@@ -311,6 +400,33 @@ impl Instrument {
                 *output_per_second = released / seconds;
             }
             return released;
+        }
+        if let Self::Flywheel {
+            speed,
+            turn,
+            drag_seconds,
+            full_output,
+            output_per_second,
+        } = self
+        {
+            let seconds = elapsed.as_secs_f64();
+            let start = *speed;
+            let limit = (*drag_seconds * (start / FLYWHEEL_STOP).ln()).max(0.0);
+            let moving = seconds.min(limit);
+            let decay = -moving / *drag_seconds;
+            let charge =
+                *full_output * start.powi(2) * *drag_seconds * -(2.0 * decay).exp_m1() / 2.0;
+            *turn = (*turn - FLYWHEEL_TURNS_PER_SECOND * start * *drag_seconds * decay.exp_m1())
+                .rem_euclid(1.0);
+            *speed = if seconds + 1e-9 >= limit {
+                0.0
+            } else {
+                start * decay.exp()
+            };
+            if seconds > 0.0 {
+                *output_per_second = (charge / seconds).min(*full_output);
+            }
+            return charge;
         }
         let Self::Stove {
             fuel_percent,
@@ -368,12 +484,16 @@ impl Instrument {
                 ..
             } => (fuel_percent + kindling.len() as f64 * LOG_PERCENT) / FIREBOX_PERCENT,
             Self::Clockwork { stored_percent, .. } => stored_percent / SPRING_PERCENT,
+            Self::Flywheel { speed, .. } => *speed,
         }
     }
 
     /// Charge the instrument is releasing now, per second.
     pub fn output_per_second(&self) -> f64 {
         match self {
+            Self::Flywheel {
+                output_per_second, ..
+            } => *output_per_second,
             Self::Pump { .. } => 0.0,
             Self::Stove {
                 output_per_second, ..
@@ -574,8 +694,25 @@ mod tests {
     }
 
     #[test]
+    fn flywheel_output_falls_with_speed_and_conserves_available_supply() {
+        let mut flywheel = Instrument::new(Kind::Flywheel, Tuning::default());
+        assert!(flywheel.drive(0.9));
+        let supply = flywheel.stored_percent();
+        assert!(supply > 20.0 && supply < 23.0);
+        let mut split = flywheel.clone();
+        let first = split.release(Duration::from_secs(1));
+        let second = split.release(Duration::from_secs(1));
+        assert!(first > second);
+        assert!((first + second - flywheel.release(Duration::from_secs(2))).abs() < 1e-9);
+        assert!((supply - first - second - split.stored_percent()).abs() < 1e-9);
+        assert!((flywheel.load() - split.load()).abs() < 1e-9);
+        assert!(split.drive(-0.5));
+        assert!(split.stored_percent() < flywheel.stored_percent());
+    }
+
+    #[test]
     fn unattended_catch_up_consumes_finite_supply_then_advances_the_rest() {
-        for kind in [Kind::Pump, Kind::Stove, Kind::Clockwork] {
+        for kind in [Kind::Pump, Kind::Stove, Kind::Clockwork, Kind::Flywheel] {
             let tuning = Tuning {
                 cycle_seconds: 86_400.0,
                 ..Tuning::default()

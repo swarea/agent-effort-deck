@@ -213,3 +213,54 @@ cycle and no operator.
   and 125×26. The narrow Stove renders a separate damper control, and
   the short Clockwork keeps the spring and wind control in view. A
   fixture verified that focus loss cancels a Clockwork drag.
+
+
+### 2026-12-02 · Host cleanup and nested pane identity
+
+- **Recorded.** A December 1 incident recording used Pump with Sonnet and
+  Haiku, 8% initial charge, a 60-second cycle, a two-second grace period
+  and idle drain at the working rate. Its matching native transcript
+  reports Claude Code 2.1.330. It records completion at 28.038 seconds
+  and `session_end` at 28.590 seconds. The recording schema matches the
+  code around `17354f4`; the executable revision was not embedded. That
+  version wrote `session_end` before terminal restoration and process
+  cleanup. The trace contains no protocol-disconnect event or CPU sample.
+  The reported high-CPU process was not reproduced.
+- **Tested.** The previous AED build stayed open after a fixture host
+  exited while a descendant held its stdout. Quitting left that
+  descendant alive. A separate host fixture attempting to flush a final
+  event burst did not finish. The new build detects the former exit,
+  cleans the owned process group, and drains the latter burst. A
+  blocked protocol write also shuts down on SIGTERM in the fixture. An
+  intentionally detached descriptor holder does not strand AED or receive
+  a signal intended for the owned group.
+- **Observed.** With Herdr 0.9.5, a normal Claude Code 2.1.331 interactive
+  session reported its identity. Replaying a nested resume notification
+  through the installed Claude hook replaced that ID in a disposable
+  pane using the previous AED build. Fixture children launched by the
+  new build could not update the pane through the installed Claude and
+  Codex hooks. This is a launch-environment test in the running Herdr
+  application. The installed Codex catalog worked outside Herdr. The
+  ordinary Codex pane test did not establish a recorded native session
+  ID, and the separate Codex daemon scenario was not exercised.
+- **Read in the installed client.** Claude Code 2.1.331 gives the
+  commands a session runs its session ID, a child-session marker, its
+  effort level, its trace context and a socket and token for messaging
+  it. The same client lists those variables for removal before it starts
+  an independent process. A fixture verified that managed Claude and
+  Codex children receive none of them, and still receive proxy, provider
+  and native-home settings.
+
+### 2026-12-02 · Flywheel
+
+- **Tested.** The Flywheel's signed drag, focus cancellation, decaying
+  output and long-gap depletion were exercised with terminal and
+  deterministic fixtures. Recorded a 42×24 dark view and a 31×12
+  light-background, monochrome, reduced-motion view.
+- **Observed.** Keyboard taps brought the rotor through the generating
+  threshold in a Herdr pane. In a scratch development task, Claude
+  Code 2.1.331 changed a clamp function and passed its bounds test.
+  Seven scripted taps brought the Flywheel to full speed. The host
+  reported Haiku for the responses. This run establishes operation
+  during real work. It provides no comparison of operator attention
+  or task quality between instruments.

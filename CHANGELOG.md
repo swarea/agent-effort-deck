@@ -4,6 +4,10 @@
 
 The first version, not yet released.
 
+- Build momentum with a Flywheel and preview segmented gauges with F6.
+- Construct an ordered policy with the optional native catalog selector.
+- Isolate inherited pane identities and drain native output during shutdown.
+
 - Save named host-specific tier policies and presentation preferences.
 - Inspect native provider and rate-limit details on demand. Retain account
   sign-out across buffered turn output.
@@ -19,11 +23,12 @@ The first version, not yet released.
 - Open on the instrument, edit multiline prompts, and choose a horizontal
   gauge or monochrome palette.
 
-- Three instruments. The **pump** supplies charge with each stroke. The
+- Four instruments. The **pump** supplies charge with each stroke. The
   **stove** burns logs down over time from a three-log firebox, with a
   damper that trades burn time for heat. The **clockwork** winds while its
   key is held or its control is dragged, and releases its spring at a
-  steady rate.
+  steady rate. The **flywheel** builds speed and coasts while its
+  generator's output falls.
 - Each model tier has its own full range and its own effort levels. At
   zero charge a grace period gives the operator time to recover before the
   deck enters the next tier. Charge supplied beyond full promotes back up.

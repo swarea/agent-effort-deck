@@ -1,7 +1,7 @@
 use crate::session::{Agent, Boundary};
 use crate::{
     Options,
-    config::{Appearance, Colors, GaugeStyle, Motion, Palette},
+    config::{Appearance, Colors, GaugeFill, GaugeStyle, Motion, Palette},
     engine::{Condition, Deck, PROMOTION_FLOOR, effort_threshold},
     instrument::{Instrument, Kind, LOG_PERCENT, Response},
     session::Activity,
@@ -429,6 +429,7 @@ struct View {
     history_index: Option<usize>,
     history_draft: Option<(String, usize)>,
     gauge_style: GaugeStyle,
+    gauge_fill: GaugeFill,
     instrument_focus: bool,
     provider_view: bool,
     provider_scroll: usize,
@@ -441,6 +442,7 @@ struct View {
     full_at: Option<Instant>,
     /// The column where a drag across the clockwork's control last turned it.
     crank: Option<u16>,
+    drive_moved: bool,
     model_change: Option<(Instant, String)>,
     strokes: u64,
 }
@@ -638,8 +640,37 @@ fn firebox(instrument: &Instrument) -> Option<Line> {
     if *output_per_second > 0.005 {
         line.add(Tone::Accent, format!("  +{output_per_second:.1}%/s"));
     }
-    if !kindling.is_empty() {
-        line.add(Tone::Quiet, "  catching");
+    if let Some(wait) = kindling.iter().copied().reduce(f64::min) {
+        line.add(Tone::Quiet, format!("  catching {:.0}s", wait.ceil()));
+    }
+    Some(line)
+}
+
+fn flywheel(instrument: &Instrument, motion: bool) -> Option<Line> {
+    let Instrument::Flywheel {
+        speed,
+        turn,
+        output_per_second,
+        ..
+    } = instrument
+    else {
+        return None;
+    };
+    let spokes = ["━●━", "╱●╱", "╵●╷", "╲●╲"];
+    let spoke = if motion {
+        ((turn * 8.0).floor() as usize) % spokes.len()
+    } else {
+        0
+    };
+    let mut line = Line::new(Tone::Quiet, "(");
+    line.add(Tone::Bright, spokes[spoke]);
+    line.add(Tone::Quiet, ")  ");
+    let cells = 10;
+    let fill = (speed * cells as f64).round() as usize;
+    line.add(Tone::Accent, "▮".repeat(fill));
+    line.add(Tone::Quiet, "·".repeat(cells - fill));
+    if *output_per_second > 0.005 {
+        line.add(Tone::Charge, format!("   +{output_per_second:.1}%/s"));
     }
     Some(line)
 }
@@ -679,9 +710,11 @@ fn instrument(
         charge.add(Tone::Quiet, " · fixed");
     }
     frame.lines.push(charge);
-    let firebox = firebox(gauge.instrument).or_else(|| spring(gauge.instrument));
+    let mechanism = firebox(gauge.instrument)
+        .or_else(|| spring(gauge.instrument))
+        .or_else(|| flywheel(gauge.instrument, gauge.motion));
     let damper_below = width < 36 && height >= 8 && gauge.instrument.secondary().is_some();
-    let extra = usize::from(firebox.is_some()) + usize::from(damper_below);
+    let extra = usize::from(mechanism.is_some()) + usize::from(damper_below);
     // The gauge needs a row per effort label and a little room to move.
     let gauge_rows = height.saturating_sub(7 + extra);
     let min_width = if view.gauge_style == GaugeStyle::Vertical {
@@ -721,7 +754,11 @@ fn instrument(
                 .round()
                 .clamp(0.0, 8.0) as usize;
             let mut line = Line::new(edge, "  │");
-            let bar = ["░", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"][units];
+            let bar = if view.gauge_fill == GaugeFill::Segments && units > 0 {
+                if units >= 4 { "━" } else { "╴" }
+            } else {
+                ["░", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"][units]
+            };
             line.add(
                 if units == 0 { Tone::Quiet } else { tone },
                 bar.repeat(gauge_width),
@@ -746,8 +783,21 @@ fn instrument(
     } else {
         let cells = width.clamp(1, 48);
         let fill = (state.charge_percent * cells as f64 / 100.0).round() as usize;
-        let mut bar = Line::new(tone, "━".repeat(fill));
-        bar.add(Tone::Quiet, "─".repeat(cells - fill));
+        let mut bar = Line::default();
+        if view.gauge_fill == GaugeFill::Segments {
+            for i in 0..cells {
+                if i % 5 == 4 {
+                    bar.add(Tone::Quiet, " ");
+                } else if i < fill {
+                    bar.add(tone, "━");
+                } else {
+                    bar.add(Tone::Quiet, "─");
+                }
+            }
+        } else {
+            bar.add(tone, "━".repeat(fill));
+            bar.add(Tone::Quiet, "─".repeat(cells - fill));
+        }
         frame.lines.push(bar);
     }
     match state.condition {
@@ -775,6 +825,7 @@ fn instrument(
                 Kind::Pump => "EXHAUSTED   Pump to recover",
                 Kind::Stove => "EXHAUSTED   Add a log to recover",
                 Kind::Clockwork => "EXHAUSTED   Wind to recover",
+                Kind::Flywheel => "EXHAUSTED   Spin to recover",
             },
         )),
         Condition::Available => {
@@ -788,6 +839,7 @@ fn instrument(
             let status = if full {
                 match gauge.instrument.kind() {
                     Kind::Clockwork => "FULLY WOUND".into(),
+                    Kind::Flywheel => "FULL SPEED".into(),
                     _ => "FIREBOX FULL".into(),
                 }
             } else if animate {
@@ -795,6 +847,7 @@ fn instrument(
                     Kind::Pump => "CHARGING".into(),
                     Kind::Stove => "LOG IN".into(),
                     Kind::Clockwork => "WINDING".into(),
+                    Kind::Flywheel => "ACCELERATING".into(),
                 }
             } else if let Some((_, text)) = transition {
                 text.clone()
@@ -808,6 +861,7 @@ fn instrument(
             } else if gauge.net_gain(deck) {
                 match gauge.instrument.kind() {
                     Kind::Clockwork => "RUNNING".into(),
+                    Kind::Flywheel => "GENERATING".into(),
                     _ => "BURNING".into(),
                 }
             } else if gauge.drain == 0.0 {
@@ -827,7 +881,7 @@ fn instrument(
             ));
         }
     }
-    if let Some(line) = firebox {
+    if let Some(line) = mechanism {
         frame.lines.push(line);
     }
     let action = gauge.instrument.action();
@@ -836,6 +890,13 @@ fn instrument(
         (Kind::Pump, false) => format!(" [ SPACE ↑ ]   {action} "),
         (Kind::Stove, true) => format!(" [ SPACE ▼ ] {action} "),
         (Kind::Stove, false) => format!(" [ SPACE ] {action} "),
+        (Kind::Flywheel, _) => {
+            if width >= 34 {
+                " [ SPACE ] SPIN   ← drag → ".into()
+            } else {
+                " [ SPACE ] SPIN ".into()
+            }
+        }
         (Kind::Clockwork, _) => {
             // The key turns a quarter with each turn of winding.
             let turns = match gauge.instrument {
@@ -1135,9 +1196,36 @@ fn layout(
                     Kind::Pump => "Space Pump".into(),
                     Kind::Stove => "Space Log".into(),
                     Kind::Clockwork => "Space Wind".into(),
+                    Kind::Flywheel => "Space Spin".into(),
                 },
             ),
         };
+        if let Some(agent) = agent {
+            let host = agent.state(deck);
+            let mut flags = Vec::new();
+            if !agent.ui().approvals.is_empty() {
+                flags.push("Approval");
+            }
+            if host.activity == Activity::Blocked {
+                flags.push("Blocked");
+            }
+            if host.pending {
+                flags.push("Pending");
+            }
+            if agent
+                .ui()
+                .resource_request
+                .as_ref()
+                .is_some_and(|request| request.met_at.is_none())
+            {
+                flags.push("Request");
+            }
+            if !flags.is_empty() {
+                frame
+                    .lines
+                    .push(Line::new(Tone::Warning, flags.join(" · ")));
+            }
+        }
         frame.lines.push(Line::new(tone, status));
     } else {
         let room = height - 1;
@@ -1200,7 +1288,12 @@ fn layout(
             let instrument_width = if side_by_side { 37 } else { width };
             let reserve = if agent.is_some() && !side_by_side {
                 if view.instrument_focus {
-                    room.saturating_sub(10).min(4)
+                    let mechanism_rows = match gauge.instrument.kind() {
+                        Kind::Pump => 5,
+                        Kind::Stove if width < 36 => 7,
+                        _ => 6,
+                    };
+                    room.saturating_sub(mechanism_rows).min(4)
                 } else if room >= 21 {
                     7
                 } else if room >= 12 {
@@ -1214,7 +1307,9 @@ fn layout(
             let mut instrument =
                 instrument(deck, gauge, view, instrument_width, room - reserve, animate);
             if agent.is_some_and(|agent| agent.state(deck).pending) {
-                instrument.lines[0].add(Tone::Accent, "  → TARGET");
+                let mut target = Line::new(Tone::Accent, "→ ");
+                target.0.append(&mut instrument.lines[0].0);
+                instrument.lines[0] = target;
             }
             frame.controls.pump = instrument.controls.pump;
             frame.controls.secondary = instrument.controls.secondary;
@@ -1243,29 +1338,46 @@ fn layout(
                     let available = room.saturating_sub(rows);
                     if available > 0 && view.instrument_focus {
                         let host = agent.state(deck);
-                        let phase = if host.activity == Activity::Blocked {
-                            "Blocked"
+                        let blocked = host.activity == Activity::Blocked;
+                        let request = agent
+                            .ui()
+                            .resource_request
+                            .as_ref()
+                            .filter(|request| request.met_at.is_none());
+                        if available <= 2 && (blocked || host.pending || request.is_some()) {
+                            let mut flags = Line::default();
+                            if blocked {
+                                flags.add(Tone::Warning, "Blocked  ");
+                            }
+                            if host.pending {
+                                flags.add(Tone::Accent, "Pending  ");
+                            }
+                            if request.is_some() {
+                                flags.add(Tone::Accent, "Request");
+                            }
+                            frame.lines.push(flags);
                         } else {
-                            host.phase
-                        };
-                        frame.lines.push(Line::new(
-                            Tone::Quiet,
-                            format!("LIVE · {} · {phase}", agent.name()),
-                        ));
-                        if host.pending {
-                            frame.lines.push(host_label(agent, deck));
-                        }
-                        if let Some(issue) = host.host_issue {
-                            frame
-                                .lines
-                                .push(Line::new(Tone::Warning, issue.notice(agent.name())));
-                        } else if let Some(request) = &agent.ui().resource_request
-                            && request.met_at.is_none()
-                        {
+                            let phase = if blocked { "Blocked" } else { host.phase };
                             frame.lines.push(Line::new(
-                                Tone::Accent,
-                                format!("REQUEST  {}", clean(&request.request.capability)),
+                                Tone::Quiet,
+                                format!("LIVE · {} · {phase}", agent.name()),
                             ));
+                        }
+                        if available > 1 {
+                            if let Some(issue) = &host.host_issue {
+                                frame
+                                    .lines
+                                    .push(Line::new(Tone::Warning, issue.notice(agent.name())));
+                            }
+                            if host.pending {
+                                frame.lines.push(host_label(agent, deck));
+                            }
+                            if let Some(request) = request {
+                                frame.lines.push(Line::new(
+                                    Tone::Accent,
+                                    format!("REQUEST  {}", clean(&request.request.capability)),
+                                ));
+                            }
                         }
                     } else if available > 0 {
                         response(&mut frame, agent, deck, view, width, available);
@@ -1343,14 +1455,7 @@ impl Recording {
         Ok(())
     }
 
-    fn write(
-        &mut self,
-        deck: &Deck,
-        gauge: &Gauge,
-        agent: Option<&Live>,
-        view: &View,
-        end: bool,
-    ) -> Result<()> {
+    fn sample(deck: &Deck, gauge: &Gauge, agent: Option<&Live>, view: &View) -> (f64, Value) {
         let snapshot = deck.snapshot();
         let phase = match snapshot.condition {
             Condition::Available => "available",
@@ -1370,14 +1475,26 @@ impl Recording {
                 "status_read_count":agent.ui().status_reads,
             }))
         });
-        if end || state != self.last {
-            // One write per line, so a reader tailing the log never sees half a line.
-            let mut line = serde_json::to_vec(&json!({
-                "event":if end { "session_end" } else if self.last.is_null() { "session_start" } else { "state_changed" },
-                "elapsed_ms":self.start.elapsed().as_millis(),
-                "charge_percent":snapshot.charge_percent,
+        (snapshot.charge_percent, state)
+    }
+
+    fn write(
+        &mut self,
+        (charge, state): (f64, Value),
+        elapsed_ms: u128,
+        exit: Option<i32>,
+    ) -> Result<()> {
+        if exit.is_some() || state != self.last {
+            let mut row = json!({
+                "event":if exit.is_some() { "session_end" } else if self.last.is_null() { "session_start" } else { "state_changed" },
+                "elapsed_ms": elapsed_ms,
+                "charge_percent":charge,
                 "state":state
-            }))?;
+            });
+            if let Some(code) = exit {
+                row["exit_code"] = json!(code);
+            }
+            let mut line = serde_json::to_vec(&row)?;
             line.push(b'\n');
             self.file.write_all(&line)?;
             self.last = state;
@@ -1422,6 +1539,7 @@ pub fn run(
     let mut view = View {
         exact_keys: screen.exact_keys,
         gauge_style: options.appearance.gauge,
+        gauge_fill: options.appearance.gauge_fill,
         instrument_focus: options.appearance.view == crate::config::View::Instrument,
         ..View::default()
     };
@@ -1453,15 +1571,17 @@ pub fn run(
                 break code;
             }
             let now = Instant::now();
-            let elapsed = now.duration_since(clock);
-            // Deck time runs slower while the agent waits on the operator.
+            // Use the previous host activity for the elapsed interval.
+            // The host's newly received state applies from this sample onward.
+            let drain = drain_for(agent.as_deref());
+            let first = events.first().map_or(now, |(_, at)| *at);
             crate::instrument::advance(
                 &mut deck,
                 &mut instrument,
-                elapsed,
-                drain_for(agent.as_deref()),
+                first.saturating_duration_since(clock),
+                drain,
             );
-            clock = now;
+            clock = first;
             if let Some(agent) = &mut agent {
                 agent.poll(&deck)?;
                 agent.ui_mut().track_request(&deck);
@@ -1489,6 +1609,13 @@ pub fn run(
             }
             let mut quit = None;
             for (input, at) in events.drain(..) {
+                crate::instrument::advance(
+                    &mut deck,
+                    &mut instrument,
+                    at.saturating_duration_since(clock),
+                    drain,
+                );
+                clock = at;
                 if let Some(code) = dispatch(
                     input,
                     at,
@@ -1505,6 +1632,13 @@ pub fn run(
             if let Some(code) = quit {
                 break code;
             }
+            crate::instrument::advance(
+                &mut deck,
+                &mut instrument,
+                now.saturating_duration_since(clock),
+                drain,
+            );
+            clock = now;
             if last_model != deck.tier().model {
                 let next = &deck.tier().model;
                 let transition =
@@ -1518,7 +1652,11 @@ pub fn run(
                 motion: matches!(options.appearance.motion, Motion::Normal),
             };
             if let Some(recording) = &mut recording {
-                recording.write(&deck, &gauge, agent.as_deref(), &view, false)?;
+                recording.write(
+                    Recording::sample(&deck, &gauge, agent.as_deref(), &view),
+                    recording.start.elapsed().as_millis(),
+                    None,
+                )?;
             }
             let animate = matches!(options.appearance.motion, Motion::Normal)
                 && view
@@ -1527,7 +1665,9 @@ pub fn run(
             let frame = layout(&deck, &gauge, agent.as_deref(), &view, size, animate);
             screen.draw(size, frame.lines)?;
             controls = frame.controls;
-            let interval = if animate {
+            let spinning =
+                gauge.motion && instrument.kind() == Kind::Flywheel && instrument.load() > 0.04;
+            let interval = if animate || spinning {
                 40
             } else if agent.as_deref().is_some_and(|agent| !agent.ready()) {
                 55
@@ -1549,16 +1689,27 @@ pub fn run(
     if let Some(agent) = &mut agent {
         keeper.keep(&deck, &instrument, idle_drain, agent.as_mut(), true);
     }
-    let final_record = recording.as_mut().map_or(Ok(()), |recording| {
+    let final_record = recording.as_ref().map(|recording| {
         let gauge = Gauge {
             instrument: &instrument,
             drain: drain_for(agent.as_deref()),
             motion: false,
         };
-        recording.write(&deck, &gauge, agent.as_deref(), &view, true)
+        (
+            Recording::sample(&deck, &gauge, agent.as_deref(), &view),
+            recording.start.elapsed().as_millis(),
+        )
     });
     drop(agent);
-    result.and_then(|code| final_record.map(|()| code))
+    if let Some((sample, elapsed)) = final_record {
+        let code = result.as_ref().copied().unwrap_or(1);
+        let written = recording
+            .expect("final record")
+            .write(sample, elapsed, Some(code));
+        result.and_then(|code| written.map(|()| code))
+    } else {
+        result
+    }
 }
 
 /// Saves a resumable session's governing state as it changes.
@@ -1669,9 +1820,13 @@ fn dispatch(
             MouseEventKind::Down(MouseButton::Left)
                 if hit(controls.pump, mouse.row, mouse.column) =>
             {
-                stroke(deck, instrument, view);
-                // Dragging across the clockwork's control turns its key.
-                view.crank = instrument.winds_while_held().then_some(mouse.column);
+                if instrument.kind() == Kind::Flywheel {
+                    view.crank = Some(mouse.column);
+                    view.drive_moved = false;
+                } else {
+                    stroke(deck, instrument, view);
+                    view.crank = instrument.winds_while_held().then_some(mouse.column);
+                }
             }
             MouseEventKind::Down(MouseButton::Left)
                 if hit(controls.secondary, mouse.row, mouse.column) =>
@@ -1682,7 +1837,17 @@ fn dispatch(
                 if !hit(controls.pump, mouse.row, mouse.column) {
                     view.crank = None;
                 }
-                if let Some(from) = view.crank
+                if let (Some(from), Some((_, left, right))) = (view.crank, controls.pump)
+                    && instrument.kind() == Kind::Flywheel
+                {
+                    let distance = f64::from(mouse.column) - f64::from(from);
+                    let span = right.saturating_sub(left + 1).max(1) as f64;
+                    if instrument.drive(distance / span) && !view.drive_moved {
+                        view.strokes += 1;
+                        view.drive_moved = true;
+                    }
+                    view.crank = Some(mouse.column);
+                } else if let Some(from) = view.crank
                     && mouse.column.abs_diff(from) >= 2
                 {
                     view.crank = Some(mouse.column);
@@ -1735,6 +1900,14 @@ fn dispatch(
     }
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         return Ok(Some(130));
+    }
+    if !view.composing && key.code == KeyCode::F(6) {
+        view.gauge_fill = if view.gauge_fill == GaugeFill::Segments {
+            GaugeFill::Solid
+        } else {
+            GaugeFill::Segments
+        };
+        return Ok(None);
     }
     if key.code == KeyCode::F(2) {
         key_stroke(deck, instrument, view, at);

@@ -1,0 +1,390 @@
+//! Owned native child processes and their JSON-line pipes.
+
+use anyhow::{Context, Result, anyhow};
+use serde_json::Value;
+use std::{
+    io::{self, BufRead, BufReader, Read, Write},
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+const MESSAGE_LIMIT: u64 = 8 * 1024 * 1024;
+
+/// Identities AED inherits from the pane or agent that launched it. A managed
+/// host is a session of its own, so it must not report as that pane, join that
+/// agent's lineage, or hold credentials for messaging it. Terminal
+/// capabilities, native configuration, authentication, providers, proxies
+/// and the rest of the execution environment are inherited.
+const INHERITED_IDENTITY: [&str; 16] = [
+    // Herdr's pane integration reports through these.
+    "HERDR_PANE_ID",
+    "HERDR_TAB_ID",
+    "HERDR_WORKSPACE_ID",
+    "HERDR_SOCKET_PATH",
+    // Codex sets this for the commands a thread runs.
+    "CODEX_THREAD_ID",
+    // Claude Code sets these for the commands a session runs, and removes
+    // them itself before starting an independent process.
+    "CLAUDECODE",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_CHILD_NOTES_DIR",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_PID",
+    "CLAUDE_EFFORT",
+    "AI_AGENT",
+    "TRACEPARENT",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+];
+
+/// A child process that speaks newline-delimited JSON on stdio.
+pub struct Pipe {
+    name: &'static str,
+    child: Child,
+    input: Option<SyncSender<Value>>,
+    output: Option<Receiver<Result<Value>>>,
+    exited_since: Option<Instant>,
+    check_after: Instant,
+    cancel_io: Arc<AtomicBool>,
+    workers: Vec<thread::JoinHandle<()>>,
+    shutdown: Option<Arc<AtomicUsize>>,
+}
+
+impl Pipe {
+    pub fn spawn(
+        name: &'static str,
+        mut command: Command,
+        shutdown: Option<Arc<AtomicUsize>>,
+    ) -> Result<Self> {
+        for key in INHERITED_IDENTITY {
+            command.env_remove(key);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let program = command.get_program().to_string_lossy().into_owned();
+        let mut child = match command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(anyhow!(
+                    "{name} (`{program}`) is not on PATH; install it and sign in, then try again"
+                ));
+            }
+            Err(error) => return Err(error).with_context(|| format!("start {name} (`{program}`)")),
+        };
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let (input, writes) = mpsc::sync_channel::<Value>(64);
+        let (reads, output) = mpsc::sync_channel(128);
+        let mut pipe = Self {
+            name,
+            child,
+            input: Some(input),
+            output: Some(output),
+            shutdown,
+            exited_since: None,
+            check_after: Instant::now(),
+            cancel_io: Arc::new(AtomicBool::new(false)),
+            workers: Vec::new(),
+        };
+        #[cfg(unix)]
+        let (stdin, stdout) = (
+            unix::Io::new(stdin, pipe.cancel_io.clone())?,
+            unix::Io::new(stdout, pipe.cancel_io.clone())?,
+        );
+        let mut stdin = stdin;
+        let mut stdout = BufReader::new(stdout);
+        let write_errors = reads.clone();
+        pipe.workers.push(thread::spawn(move || {
+            for message in writes {
+                let result = serde_json::to_writer(&mut stdin, &message)
+                    .map_err(io::Error::other)
+                    .and_then(|_| stdin.write_all(b"\n"))
+                    .and_then(|_| stdin.flush());
+                if let Err(error) = result {
+                    let _ = write_errors.send(Err(error.into()));
+                    break;
+                }
+            }
+        }));
+        pipe.workers.push(thread::spawn(move || {
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                let result = (&mut stdout)
+                    .take(MESSAGE_LIMIT + 1)
+                    .read_until(b'\n', &mut line);
+                let message = match result {
+                    Ok(0) => Err(anyhow!("{name} closed its protocol stream")),
+                    Ok(size) if size as u64 > MESSAGE_LIMIT => {
+                        Err(anyhow!("{name} protocol message exceeds 8 MiB"))
+                    }
+                    Ok(_) if line.iter().all(u8::is_ascii_whitespace) => continue,
+                    // A host prints plain text, such as "No conversation found", when
+                    // it fails before its protocol starts; that text is the useful part.
+                    Ok(_) => serde_json::from_slice(&line).map_err(|_| {
+                        let text = String::from_utf8_lossy(&line);
+                        let text: String = text.trim().chars().take(300).collect();
+                        anyhow!("{name}: {text}")
+                    }),
+                    Err(error) => Err(error.into()),
+                };
+                let stop = message.is_err();
+                if reads.send(message).is_err() || stop {
+                    break;
+                }
+            }
+        }));
+        Ok(pipe)
+    }
+
+    fn output(&self) -> &Receiver<Result<Value>> {
+        self.output.as_ref().expect("owned protocol receiver")
+    }
+
+    fn check_child(&mut self) -> Result<()> {
+        let now = Instant::now();
+        if now < self.check_after {
+            return Ok(());
+        }
+        self.check_after = now + Duration::from_millis(50);
+        if self.leader_exited()? {
+            let first_seen = self.exited_since.get_or_insert_with(Instant::now);
+            // Let the reader deliver buffered final frames. EOF can never
+            // arrive if another process still holds the writer descriptor.
+            if first_seen.elapsed() >= Duration::from_millis(100) {
+                return Err(anyhow!(
+                    "{} exited while its protocol stream was still open",
+                    self.name
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn leader_exited(&mut self) -> io::Result<bool> {
+        #[cfg(unix)]
+        return unix::leader_exited(self.child.id());
+        #[cfg(not(unix))]
+        self.child.try_wait().map(|status| status.is_some())
+    }
+
+    pub fn send(&self, message: Value) -> Result<()> {
+        self.input
+            .as_ref()
+            .expect("pipe owned")
+            .try_send(message)
+            .map_err(|_| anyhow!("{} protocol write queue unavailable", self.name))
+    }
+
+    /// Returns the next message, or None when nothing is waiting.
+    pub fn try_next(&mut self) -> Result<Option<Value>> {
+        // A message already received is delivered before exit is reported.
+        match self.output().try_recv() {
+            Ok(message) => message.map(Some),
+            Err(TryRecvError::Empty) => {
+                self.check_child()?;
+                Ok(None)
+            }
+            Err(TryRecvError::Disconnected) => Err(anyhow!("{} disconnected", self.name)),
+        }
+    }
+
+    pub fn next_until(&mut self, deadline: Instant, waiting_for: &str) -> Result<Value> {
+        loop {
+            if self
+                .shutdown
+                .as_ref()
+                .is_some_and(|signal| signal.load(Ordering::Relaxed) != 0)
+            {
+                return Err(anyhow!(
+                    "interrupted while waiting for {} {waiting_for}",
+                    self.name
+                ));
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self
+                .output()
+                .recv_timeout(left.min(Duration::from_millis(50)))
+            {
+                Ok(message) => return message,
+                Err(RecvTimeoutError::Timeout) if !left.is_zero() => self.check_child()?,
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("waiting for {} {waiting_for}", self.name));
+                }
+            }
+        }
+    }
+}
+
+impl Pipe {
+    fn drain_until_exit(&mut self, wait: Duration) -> bool {
+        let deadline = Instant::now() + wait;
+        loop {
+            if self.leader_exited().unwrap_or(false) {
+                return true;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            let tick = left.min(Duration::from_millis(25));
+            // Let the reader continue draining stdout while the host flushes
+            // final messages. A full channel must not delay graceful exit.
+            if let Err(RecvTimeoutError::Disconnected) = self.output().recv_timeout(tick) {
+                thread::sleep(tick);
+            }
+        }
+    }
+}
+
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        self.input.take();
+        let exited = self.drain_until_exit(Duration::from_millis(1500));
+        #[cfg(unix)]
+        {
+            let pid = self.child.id();
+            // Keep the group leader unreaped until the last group signal. Its
+            // PID then cannot be reused for an unrelated group during cleanup.
+            if unix::signal_group(pid, libc::SIGTERM) {
+                if exited {
+                    // A tool may still own a pipe or be finishing in this group.
+                    thread::sleep(Duration::from_millis(125));
+                } else {
+                    self.drain_until_exit(Duration::from_millis(1000));
+                }
+                unix::signal_group(pid, libc::SIGKILL);
+            } else if !exited {
+                let _ = self.child.kill();
+            }
+        }
+        #[cfg(not(unix))]
+        if !exited {
+            let _ = self.child.kill();
+        }
+        if exited || self.drain_until_exit(Duration::from_millis(250)) {
+            let _ = self.child.wait();
+        }
+        self.cancel_io.store(true, Ordering::Relaxed);
+        self.output.take(); // wake any worker blocked on a full channel
+        #[cfg(unix)]
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::{Arc, AtomicBool, Ordering, Read, Write, io};
+    use std::os::fd::AsRawFd;
+
+    pub fn leader_exited(pid: u32) -> io::Result<bool> {
+        // SAFETY: waitid initializes info when an event is available. POSIX
+        // zeroes si_pid for WNOHANG without an event. WNOWAIT leaves it waitable.
+        unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            if libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+            ) != 0
+            {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    return Ok(false);
+                }
+                return Err(error);
+            }
+            Ok(info.si_pid() != 0)
+        }
+    }
+
+    pub fn signal_group(pid: u32, signal: libc::c_int) -> bool {
+        // SAFETY: This group was created by Command and its PID is still owned.
+        unsafe { libc::kill(-(pid as i32), signal) == 0 }
+    }
+
+    pub struct Io<T> {
+        inner: T,
+        cancel: Arc<AtomicBool>,
+    }
+
+    impl<T: AsRawFd> Io<T> {
+        pub fn new(inner: T, cancel: Arc<AtomicBool>) -> io::Result<Self> {
+            // SAFETY: This is the parent's owned end of the protocol pipe.
+            unsafe {
+                let fd = inner.as_raw_fd();
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(Self { inner, cancel })
+        }
+
+        fn access(
+            &mut self,
+            events: libc::c_short,
+            mut call: impl FnMut(&mut T) -> io::Result<usize>,
+        ) -> io::Result<usize> {
+            let mut fd = libc::pollfd {
+                fd: self.inner.as_raw_fd(),
+                events,
+                revents: 0,
+            };
+            while !self.cancel.load(Ordering::Relaxed) {
+                match call(&mut self.inner) {
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        // SAFETY: poll has one live descriptor and a bounded wait.
+                        if unsafe { libc::poll(&mut fd, 1, 50) } < 0 {
+                            let error = io::Error::last_os_error();
+                            if error.kind() != io::ErrorKind::Interrupted {
+                                return Err(error);
+                            }
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    result => return result,
+                }
+            }
+            Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "protocol I/O cancelled",
+            ))
+        }
+    }
+
+    impl<T: Read + AsRawFd> Read for Io<T> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.access(libc::POLLIN, |inner| inner.read(buf))
+        }
+    }
+
+    impl<T: Write + AsRawFd> Write for Io<T> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.access(libc::POLLOUT, |inner| inner.write(buf))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+}

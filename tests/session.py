@@ -23,8 +23,26 @@ BIN = Path(os.getenv("AED_TEST_BIN", "target/debug/aed")).resolve()
 ANSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
+# Pane and parent-agent identity that a managed host must not inherit.
+INHERITED_IDENTITY = (
+    "HERDR_PANE_ID", "HERDR_TAB_ID", "HERDR_WORKSPACE_ID", "HERDR_SOCKET_PATH", "CODEX_THREAD_ID",
+    "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_CHILD_NOTES_DIR", "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_PID", "CLAUDE_EFFORT",
+    "AI_AGENT", "TRACEPARENT", "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN",
+)
+
+
+def report_child_environment():
+    if not (path := os.getenv("AED_TEST_CHILD_ENV")):
+        return
+    names = (*INHERITED_IDENTITY, "HERDR_ENV", "HERDR_BIN_PATH", "TERM", "PATH", "HTTPS_PROXY",
+             "CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL")
+    Path(path).write_text(json.dumps({name: os.getenv(name) for name in names}))
+
+
 def fixture():
     """A strict stdio fixture invoked in place of Codex by the terminal client."""
+    report_child_environment()
     source = iter(sys.stdin)
 
     def message(**fields):
@@ -113,6 +131,34 @@ def fixture():
         assert not sys.stdin.read()
         return
 
+    if mode := os.getenv("AED_TEST_PIPE"):
+        marker = Path(os.environ["AED_TEST_PIPE_MARKER"])
+        if mode == "burst":
+            assert not sys.stdin.read()
+            for _ in range(300):
+                message(method="fixture/noise", params={"padding": "x" * 8192})
+            marker.touch()
+            return
+        if mode == "stalled":
+            marker.write_text(str(os.getpid()))
+            while True:
+                time.sleep(60)
+        # The leader exits while a same-group descendant owns both pipes.
+        # The descendant ignores TERM so the fixture exercises final group cleanup.
+        pid = os.fork()
+        if pid == 0:
+            if mode == "detached":
+                os.setsid()
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            marker.write_text(str(os.getpid()))
+            while True:
+                time.sleep(60)
+        deadline = time.monotonic() + 3
+        while not marker.exists():
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        os._exit(0)
+
     if details:
         req = next_request("account/rateLimits/read")
         primary = {"limitId": "codex", "limitName": "Codex", "primary":
@@ -188,9 +234,10 @@ def fixture():
 
 def claude_fixture():
     """A strict stream-json fixture invoked in place of Claude Code."""
+    report_child_environment()
     args = sys.argv[1:]
     assert args[args.index("--disallowedTools") + 1] == "Agent,Task,Workflow", args
-    assert "--no-session-persistence" not in args and "stdio" in args
+    assert "stdio" in args
     source = iter(sys.stdin)
     counter = iter(range(1, 100))
 
@@ -237,6 +284,9 @@ def claude_fixture():
         {"value": "small", "resolvedModel": "m-small", "supportedEffortLevels": ["low"]},
         {"value": "plain", "resolvedModel": "m-plain"},
     ])
+    if "--no-session-persistence" in args:
+        assert not sys.stdin.read()
+        return
     if "--resume" in args:
         if os.getenv("AED_TEST_PROVIDER"):
             assert not sys.stdin.read()
@@ -390,7 +440,16 @@ class Terminal:
                     flags = termios.tcgetattr(self.fd)[3]
                     assert flags & termios.ICANON and flags & termios.ECHO
                 return
-        raise AssertionError("AED did not exit")
+        threads = []
+        for thread in Path(f"/proc/{self.pid}/task").glob("*"):
+            try:
+                name = (thread / "comm").read_text().strip()
+                wait = (thread / "wchan").read_text().strip()
+                state = (thread / "stat").read_text().rsplit(")", 1)[1].split()[0]
+            except FileNotFoundError:
+                continue
+            threads.append(f"{name} {state} {wait}")
+        raise AssertionError(f"AED did not exit. Threads: {threads!r}")
 
     def close(self):
         if self.pid:
@@ -507,6 +566,20 @@ class SessionTests(unittest.TestCase):
         terminal.expect("runs")
         time.sleep(0.10)  # A fresh drag would now advance the ratchet.
         terminal.send(b"\x1b[O\x1b[<32;8;6M")  # Focus loss followed by a stale drag.
+        terminal.send(b"q")
+        terminal.finish(0)
+        self.assertEqual(self.read_events()[-1]["state"]["strokes"], 1)
+
+    def test_flywheel_drag_has_direction_and_no_held_supply(self):
+        terminal = self.open("demo", "--instrument", "flywheel", "--compact",
+                             "--gauge-fill", "segments", "--cycle", "90", "--initial", "50",
+                             "--events", str(self.event_path), rows=12, columns=40, env=self.env)
+        terminal.expect("SPIN")
+        terminal.send(b"\x1b[<0;2;6M\x1b[<32;25;6M")
+        terminal.expect("GENERATING")
+        self.wait_for(lambda: self.read_events()[-1]["state"]["instrument_load"] > 0.72)
+        terminal.send(b"\x1b[<32;12;6M\x1b[O\x1b[<32;25;6M")
+        self.wait_for(lambda: self.read_events()[-1]["state"]["instrument_load"] < 0.55)
         terminal.send(b"q")
         terminal.finish(0)
         self.assertEqual(self.read_events()[-1]["state"]["strokes"], 1)
@@ -734,6 +807,20 @@ class SessionTests(unittest.TestCase):
         terminal.send(b"\x03")
         terminal.finish(130)
 
+    def test_choose_saves_the_explicit_tier_order(self):
+        self.config_file.parent.mkdir(parents=True)
+        self.config_file.write_text("# my preferences\n[appearance]\nview = 'instrument'\n")
+        terminal = self.open("choose", "claude", "--save", "evening", env=self.env)
+        terminal.expect("Tier numbers in order")
+        terminal.send(b"3 1\r")
+        terminal.expect("Choose distinct numbered models")
+        terminal.send(b"2 1\r")
+        terminal.expect("aed run claude --preset evening")
+        terminal.finish(0, restored=False)
+        self.assertTrue(self.config_file.read_text().startswith("# my preferences"))
+        presets = subprocess.check_output([BIN, "presets", "--json"], env={**os.environ, **self.env})
+        self.assertEqual(json.loads(presets)["evening"]["tiers"], ["small", "big"])
+
     def test_preferences_and_preset_listing(self):
         self.config_file.parent.mkdir(parents=True)
         self.config_file.write_text(
@@ -796,6 +883,88 @@ class SessionTests(unittest.TestCase):
         os.kill(terminal.pid, signal.SIGTERM)
         terminal.finish(128 + signal.SIGTERM, restored=False)
         self.assertNotIn(b"\x1b[?1049h", terminal.raw)
+
+    def test_managed_hosts_do_not_inherit_pane_identity(self):
+        inherited = {
+            **{name: f"parent-{name.lower()}" for name in INHERITED_IDENTITY},
+            "HERDR_ENV": "1", "HERDR_BIN_PATH": "/fixture/herdr",
+            "HTTPS_PROXY": "http://fixture.invalid:9",
+            "ANTHROPIC_BASE_URL": "https://claude.fixture.invalid",
+            "OPENAI_BASE_URL": "https://codex.fixture.invalid",
+        }
+        for host in ("claude", "codex"):
+            with self.subTest(host=host):
+                path = Path(self.tmp, f"{host}-environment")
+                home = Path(self.tmp, f"{host}-home")
+                home.mkdir()
+                terminal = self.open(
+                    "run", host, "--host-home", str(home),
+                    *(["--tiers", "big"] if host == "claude" else []),
+                    env={**self.env, **inherited, "AED_TEST_CHILD_ENV": str(path)})
+                terminal.expect("LIVE")
+                child = json.loads(path.read_text())
+                for key in INHERITED_IDENTITY:
+                    self.assertIsNone(child[key], key)
+                for key in ("HERDR_ENV", "HERDR_BIN_PATH", "HTTPS_PROXY", "ANTHROPIC_BASE_URL",
+                            "OPENAI_BASE_URL"):
+                    self.assertEqual(child[key], inherited[key])
+                self.assertEqual(child["PATH"], self.env["PATH"])
+                self.assertEqual(child["TERM"], "xterm-256color")
+                self.assertEqual(child["CLAUDE_CONFIG_DIR" if host == "claude" else "CODEX_HOME"],
+                                 str(home))
+                terminal.send(b"q")
+                terminal.finish(0)
+
+    def test_exited_host_with_inherited_stdout_is_detected_and_reaped(self):
+        marker = Path(self.tmp, "descendant")
+        terminal = self.open("run", "codex", "--events", str(self.event_path),
+                             env={**self.env, "AED_TEST_PIPE": "descendant",
+                                  "AED_TEST_PIPE_MARKER": str(marker)})
+        terminal.expect("exited while its protocol stream was still open")
+        terminal.finish(1)
+        final = self.read_events()[-1]
+        self.assertEqual((final["event"], final["exit_code"]), ("session_end", 1))
+        pid = int(marker.read_text())
+        stat = Path(f"/proc/{pid}/stat")
+        # PID 1 may have yet to reap an orphaned zombie.
+        self.wait_for(lambda: not stat.exists() or stat.read_text().rsplit(")", 1)[1].split()[0] == "Z")
+
+    def test_detached_descriptor_holder_does_not_strand_aed(self):
+        marker = Path(self.tmp, "detached")
+        terminal = self.open("run", "codex",
+                             env={**self.env, "AED_TEST_PIPE": "detached",
+                                  "AED_TEST_PIPE_MARKER": str(marker)})
+        self.wait_for(marker.exists)
+        pid = int(marker.read_text())
+        try:
+            terminal.expect("exited while its protocol stream was still open")
+            terminal.finish(1)
+            os.kill(pid, 0)
+            self.assertEqual(os.getpgid(pid), pid)
+        finally:
+            os.kill(pid, signal.SIGKILL)  # The test owns this deliberately detached child.
+
+    def test_shutdown_drains_final_host_protocol_burst(self):
+        marker = Path(self.tmp, "flushed")
+        terminal = self.open("run", "codex",
+                             env={**self.env, "AED_TEST_PIPE": "burst",
+                                  "AED_TEST_PIPE_MARKER": str(marker)})
+        terminal.expect("LIVE")
+        terminal.send(b"q")
+        terminal.finish(0)
+        self.assertTrue(marker.exists())
+
+    def test_sigterm_cancels_a_blocked_protocol_write(self):
+        marker = Path(self.tmp, "unread")
+        terminal = self.open("run", "codex",
+                             env={**self.env, "AED_TEST_PIPE": "stalled",
+                                  "AED_TEST_PIPE_MARKER": str(marker)})
+        terminal.expect("LIVE")
+        terminal.prompt("x" * 30_000)  # More than a Linux pipe can hold unread.
+        terminal.expect("Starting turn")
+        self.wait_for(marker.exists)
+        os.kill(terminal.pid, signal.SIGTERM)
+        terminal.finish(128 + signal.SIGTERM)
 
     def test_disconnect_restores_terminal(self):
         terminal = self.open("run", "codex", env=self.env)
