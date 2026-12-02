@@ -1343,7 +1343,10 @@ fn layout(
                         Kind::Stove if width < 36 => 7,
                         _ => 6,
                     };
-                    room.saturating_sub(mechanism_rows).min(4)
+                    // A short pane gives the gauge the rows; two status rows
+                    // still show every condition, condensed into one line.
+                    let status_rows = if room < 20 { 2 } else { 4 };
+                    room.saturating_sub(mechanism_rows).min(status_rows)
                 } else if room >= 21 {
                     7
                 } else if room >= 12 {
