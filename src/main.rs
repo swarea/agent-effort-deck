@@ -33,6 +33,7 @@ Usage
   aed choose HOST [--save NAME] [--instrument KIND]
                                    Choose and order tiers from a native catalog
   aed presets [--json]             List named tier policies
+  aed looks                        List appearance looks for --look
   aed sessions [--json]            List resumable managed sessions
   aed watch [HOST:ID] [--json] [--once]
                                    Follow a managed session read-only, from
@@ -64,6 +65,7 @@ Options
   --gauge auto|vertical|horizontal
   --palette auto|terminal|monochrome
   --gauge-fill solid|segments     Preview the other fill in the instrument with F6
+  --look NAME             Lay a named look over your appearance settings
   --mechanism drawn|text  Draw the instrument's working parts, or describe
                           them in one line (default: drawn)
   --motion normal|reduced
@@ -161,6 +163,10 @@ fn appearance_option<'a>(
                 _ => bail!("--gauge must be auto, vertical or horizontal"),
             };
         }
+        // Applied before the other flags by `with_look`.
+        "--look" => {
+            value()?;
+        }
         "--mechanism" => {
             appearance.mechanism = match value()?.as_str() {
                 "drawn" => config::MechanismStyle::Drawn,
@@ -195,6 +201,20 @@ fn appearance_option<'a>(
     Ok(true)
 }
 
+/// The user's appearance with the look chosen by --look laid over it.
+/// Individual flags still override both, wherever they appear.
+fn with_look(args: &[String], config: &config::Config) -> Result<config::Appearance> {
+    let mut appearance = config.appearance.clone();
+    if let Some(at) = args.iter().position(|arg| arg == "--look") {
+        let name = args.get(at + 1).context("missing value for --look")?;
+        config
+            .look(name)
+            .with_context(|| format!("unknown look {name:?}; see aed looks"))?
+            .apply(&mut appearance);
+    }
+    Ok(appearance)
+}
+
 fn parse_options(args: &[String], host: Option<Host>) -> Result<Options> {
     let live = host.is_some();
     let config = config::Config::load()?;
@@ -213,7 +233,7 @@ fn parse_options(args: &[String], host: Option<Host>) -> Result<Options> {
         instrument_state: None,
         lock: None,
         events: None,
-        appearance: config.appearance,
+        appearance: with_look(args, &config)?,
         mouse: config.controls.mouse,
         keys: config.controls.keys.clone(),
         json: false,
@@ -366,7 +386,8 @@ fn run() -> Result<i32> {
         }
         Some("control") => {
             let config = config::Config::load()?;
-            let (mut appearance, mut mouse) = (config.appearance, config.controls.mouse);
+            let mut appearance = with_look(&args[1..], &config)?;
+            let mut mouse = config.controls.mouse;
             let mut selector = None;
             let mut rest = args[1..].iter();
             while let Some(arg) = rest.next() {
@@ -380,6 +401,27 @@ fn run() -> Result<i32> {
                 selector = Some(arg.as_str());
             }
             return control::run(selector, &appearance, mouse, &config.controls.keys);
+        }
+        Some("looks") => {
+            ensure!(args.len() == 1, "usage: aed looks");
+            let config = config::Config::load()?;
+            let mut names: Vec<(String, &str)> = config::builtin_looks()
+                .into_iter()
+                .filter(|(name, _)| !config.looks.contains_key(*name))
+                .map(|(name, _)| (name.to_owned(), "built in"))
+                .collect();
+            names.extend(config.looks.keys().map(|name| (name.clone(), "yours")));
+            names.sort();
+            for (name, source) in names {
+                let look = config.look(&name).expect("listed look");
+                let about = look
+                    .about
+                    .unwrap_or_default()
+                    .replace(char::is_control, " ");
+                println!("{name:<12} {source:<9} {about}");
+            }
+            println!("Preview one with aed demo --look NAME.");
+            return Ok(0);
         }
         Some("presets") => {
             let machine = matches!(&args[1..], [arg] if arg == "--json");

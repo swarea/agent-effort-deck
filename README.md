@@ -208,9 +208,24 @@ On resume, AED keeps the saved tiers unless you pass `--preset` or
 `--tiers`. An alias is resolved against the current catalog when you
 select a policy. Use a resolved ID when you want to pin a model.
 
+A look is a named set of appearance settings laid over your own for one
+session or pane: `aed run claude --look quiet`, `aed control --look
+compact`. AED comes with `workshop`, `compact` and `quiet`, and
+`aed looks` lists them with your own:
+
+```toml
+[looks.night]
+about = "dim colors for late work"
+palette = "terminal"
+motion = "reduced"
+```
+
+A look changes presentation only, never tiers, instruments or the deck.
+Try one with `aed demo --look NAME`.
+
 The file is optional. Presentation flags such as `--gauge horizontal`,
-`--instrument-only`, and `--palette monochrome` override the file for
-that invocation, and **F6** switches the gauge fill during a run. The
+`--instrument-only`, and `--palette monochrome` override the file and
+any look for that invocation, and **F6** switches the gauge fill during a run. The
 `auto` palette uses the terminal's available colors, including custom
 semantic colors on 256-color and truecolor terminals.
 The `terminal` palette uses the standard terminal colors. `NO_COLOR`

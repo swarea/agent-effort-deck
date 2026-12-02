@@ -611,6 +611,30 @@ class SessionTests(unittest.TestCase):
         # The log never caught, so the charge only fell.
         self.assertLessEqual(self.read_events()[-1]["charge_percent"], 50.0)
 
+    def test_looks_lay_over_preferences_and_flags_win(self):
+        self.config_file.parent.mkdir(parents=True)
+        self.config_file.write_text(
+            '[appearance]\nmechanism = "text"\n'
+            '[looks.night]\nabout = "for late work"\ngauge = "horizontal"\n'
+            'mechanism = "drawn"\n')
+        listed = subprocess.check_output([BIN, "looks"], env={**os.environ, **self.env}, text=True)
+        self.assertIn("night", listed)
+        self.assertIn("for late work", listed)
+        self.assertIn("workshop", listed)
+        # The look's horizontal gauge and drawn mechanism replace the file's
+        # text mechanism; an explicit flag beats the look in either order.
+        for args in (["--look", "night"], ["--gauge", "vertical", "--look", "night"]):
+            terminal = self.open("demo", "--instrument", "stove", *args, rows=22, columns=42,
+                                 env=self.env)
+            terminal.expect("empty")
+            terminal.send(b"q")
+            terminal.finish(0)
+            vertical = "┌" in ANSI.sub(b"", terminal.raw).decode()
+            self.assertEqual(vertical, "--gauge" in args, args)
+        unknown = subprocess.run([BIN, "demo", "--json", "--look", "noon"],
+                                 env={**os.environ, **self.env}, capture_output=True, text=True)
+        self.assertIn('unknown look "noon"', unknown.stderr)
+
     def test_key_bindings_follow_the_configuration(self):
         self.config_file.parent.mkdir(parents=True)
         self.config_file.write_text(

@@ -18,6 +18,8 @@ pub struct Config {
     pub appearance: Appearance,
     pub controls: Controls,
     pub presets: BTreeMap<String, Preset>,
+    /// Named appearance overlays chosen with --look.
+    pub looks: BTreeMap<String, Look>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -30,6 +32,74 @@ pub struct Appearance {
     pub view: View,
     pub motion: Motion,
     pub colors: Colors,
+}
+
+/// Part of an appearance, laid over the user's own with --look. A look
+/// changes presentation only: never tiers, instruments or their mechanics.
+#[derive(Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Look {
+    /// One line for `aed looks`.
+    pub about: Option<String>,
+    pub palette: Option<Palette>,
+    pub gauge: Option<GaugeStyle>,
+    pub gauge_fill: Option<GaugeFill>,
+    pub mechanism: Option<MechanismStyle>,
+    pub view: Option<View>,
+    pub motion: Option<Motion>,
+    pub colors: Option<Colors>,
+}
+
+impl Look {
+    pub fn apply(&self, appearance: &mut Appearance) {
+        let base = appearance;
+        base.palette = self.palette.unwrap_or(base.palette);
+        base.gauge = self.gauge.unwrap_or(base.gauge);
+        base.gauge_fill = self.gauge_fill.unwrap_or(base.gauge_fill);
+        base.mechanism = self.mechanism.unwrap_or(base.mechanism);
+        base.view = self.view.unwrap_or(base.view);
+        base.motion = self.motion.unwrap_or(base.motion);
+        if let Some(colors) = &self.colors {
+            base.colors = colors.clone();
+        }
+    }
+}
+
+/// Looks that come with AED. A user look of the same name replaces one.
+pub fn builtin_looks() -> Vec<(&'static str, Look)> {
+    vec![
+        (
+            "workshop",
+            Look {
+                about: Some("upright gauge in segments with the working parts drawn".into()),
+                gauge: Some(GaugeStyle::Vertical),
+                gauge_fill: Some(GaugeFill::Segments),
+                mechanism: Some(MechanismStyle::Drawn),
+                motion: Some(Motion::Normal),
+                ..Look::default()
+            },
+        ),
+        (
+            "compact",
+            Look {
+                about: Some("one-line gauge and mechanism for small panes".into()),
+                gauge: Some(GaugeStyle::Horizontal),
+                mechanism: Some(MechanismStyle::Text),
+                view: Some(View::Instrument),
+                ..Look::default()
+            },
+        ),
+        (
+            "quiet",
+            Look {
+                about: Some("terminal colours only, no movement, mechanism in words".into()),
+                palette: Some(Palette::Monochrome),
+                motion: Some(Motion::Reduced),
+                mechanism: Some(MechanismStyle::Text),
+                ..Look::default()
+            },
+        ),
+    ]
 }
 
 #[derive(Clone, Copy, Default, Deserialize)]
@@ -177,6 +247,16 @@ fn valid_name(name: &str) -> bool {
 }
 
 impl Config {
+    /// A look by name: the user's own first, then the built-in ones.
+    pub fn look(&self, name: &str) -> Option<Look> {
+        self.looks.get(name).cloned().or_else(|| {
+            builtin_looks()
+                .into_iter()
+                .find(|(builtin, _)| *builtin == name)
+                .map(|(_, look)| look)
+        })
+    }
+
     pub fn load() -> Result<Self> {
         let Some(path) = path() else {
             return Ok(Self::default());
@@ -188,6 +268,13 @@ impl Config {
         };
         let config: Self =
             toml::from_str(&text).with_context(|| format!("read {}", path.display()))?;
+        for name in config.looks.keys() {
+            ensure!(
+                valid_name(name),
+                "look names use letters, numbers, '-' and '_' in {}",
+                path.display()
+            );
+        }
         crate::input::Keymap::new(&config.controls.keys)
             .with_context(|| format!("read [controls.keys] in {}", path.display()))?;
         for (name, preset) in &config.presets {
