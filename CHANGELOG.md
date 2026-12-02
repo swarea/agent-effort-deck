@@ -8,6 +8,8 @@ The first version, not yet released.
   after entering the code the session pane shows. Pair before the first
   prompt; the session pane then follows the conversation, and the
   controller waits for a closed session to reopen.
+- A stove log catches in one second on a burning fire and three in a cold
+  firebox, so keeping the fire going pays.
 - Choose a named look for a session or controller pane with `--look`:
   built-in `workshop`, `compact` and `quiet`, or your own `[looks.NAME]`.
 - Bind keys to actions in `[controls.keys]`, including a direct choice of

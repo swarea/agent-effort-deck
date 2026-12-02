@@ -31,7 +31,8 @@ points promote one tier.
 
 **An instrument** (`src/instrument.rs`) turns operator actions into charge
 over time. The pump adds its stroke at once. The stove queues a log, which
-catches after three seconds and then releases its fuel exponentially with a
+catches after three seconds, or one second when fuel is already burning,
+and then releases its fuel exponentially with a
 time constant of 25/90 of the cycle; the firebox refuses a fourth log.
 Burning is computed exactly, so tick size does not change the result. An open
 damper halves the stove's time constant, so the same fuel burns twice as

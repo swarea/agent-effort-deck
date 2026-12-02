@@ -10,6 +10,8 @@ pub const LOG_PERCENT: f64 = 35.0;
 pub const FIREBOX_PERCENT: f64 = 3.0 * LOG_PERCENT;
 /// Seconds before a new log catches.
 pub const IGNITION_SECONDS: f64 = 3.0;
+/// A log laid on a fire that is still burning catches from its embers.
+pub const EMBER_IGNITION_SECONDS: f64 = 1.0;
 /// Burning fuel releases charge with this time constant, as a share of the cycle.
 const BURN_SHARE_OF_CYCLE: f64 = 25.0 / 90.0;
 /// Charge the clockwork's spring can store.
@@ -319,7 +321,13 @@ impl Instrument {
                 if loaded + LOG_PERCENT > FIREBOX_PERCENT + 1e-9 {
                     return Response::Full;
                 }
-                kindling.push(IGNITION_SECONDS);
+                // Keeping a fire going pays: a log catches sooner on embers
+                // than in a cold firebox.
+                kindling.push(if *fuel_percent > 0.05 {
+                    EMBER_IGNITION_SECONDS
+                } else {
+                    IGNITION_SECONDS
+                });
                 Response::Accepted
             }
             Self::Clockwork {
@@ -661,7 +669,7 @@ mod tests {
         stove.actuate(&mut deck);
         stove.advance(&mut deck, Duration::from_secs(5));
         stove.actuate(&mut deck);
-        stove.advance(&mut deck, Duration::from_secs(1));
+        stove.advance(&mut deck, Duration::from_millis(500));
         let text = serde_json::to_string(&stove).unwrap();
         let back: Instrument = serde_json::from_str(&text).unwrap();
         assert_eq!(back, stove);
@@ -732,6 +740,23 @@ mod tests {
         advance(&mut deck, &mut stove, Duration::from_secs(2), 0.0);
         assert_eq!(deck.target().model, "Opus");
         assert!(stove.stored_percent() < FIREBOX_PERCENT - 18.0);
+    }
+
+    #[test]
+    fn a_log_catches_sooner_on_a_burning_fire() {
+        let mut deck = deck();
+        let mut stove = Instrument::new(Kind::Stove, Tuning::default());
+        stove.actuate(&mut deck);
+        let Instrument::Stove { kindling, .. } = &stove else {
+            unreachable!()
+        };
+        assert_eq!(kindling.as_slice(), [IGNITION_SECONDS]);
+        stove.release(Duration::from_secs_f64(IGNITION_SECONDS + 1.0));
+        stove.actuate(&mut deck);
+        let Instrument::Stove { kindling, .. } = &stove else {
+            unreachable!()
+        };
+        assert_eq!(kindling.as_slice(), [EMBER_IGNITION_SECONDS]);
     }
 
     #[test]

@@ -53,8 +53,9 @@ wide pane draws them at twice the size beside the gauge.
 - **Pump.** Each stroke supplies six points at once. Keeping a working
   agent charged takes about a stroke every five seconds: short, attentive
   operation.
-- **Stove.** A log holds 35 points, catches after three seconds and burns
-  down, strongest at first. The firebox holds three logs, and the line
+- **Stove.** A log holds 35 points, catches after three seconds in a cold
+  firebox or one second on a fire that is still burning, and burns down,
+  strongest at first. The firebox holds three logs, and the line
   under the gauge shows the fuel left in it. **D** opens the damper: the
   fire burns twice as hot for half as long, which helps out of a critical
   moment and wastes fuel otherwise. A log about every half minute keeps an
@@ -67,8 +68,10 @@ wide pane draws them at twice the size beside the gauge.
   less per turn. A governor lets it out at a steady 90% of the working
   drain rate, so a wound clockwork slows the decline rather than refilling
   the gauge; the spring line shows what is stored and how long it runs.
-  Winding about once a minute keeps it going; recovering from zero takes
-  winding while it runs.
+  Winding about once a minute keeps it going. While the agent works, the
+  governor cannot outrun the drain, so a spring wound only at the last
+  moment does not lift a critical deck; while the agent waits for a
+  prompt, it refills the deck. Wind before the charge runs out.
 
 ![The clockwork in the demo: two held winds fill the spring with smaller gains each time, and the governor slows the deck's decline.](docs/clockwork.gif)
 
