@@ -4,6 +4,10 @@
 
 The first version, not yet released.
 
+- The pendulum, a sixth instrument: every push goes the same way, so it
+  adds to the swing, does little or brakes it depending on when it
+  lands. The readout and the control's arrow show what a push would do
+  now.
 - A session whose terminal goes away ends with status 129 and stops its
   host, instead of reading the closed terminal at full CPU. A signal the
   session cannot act on ends AED and its hosts within three seconds.

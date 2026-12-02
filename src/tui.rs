@@ -902,6 +902,32 @@ fn flywheel(instrument: &Instrument, motion: bool, drain: f64) -> Option<Line> {
     Some(line)
 }
 
+/// The swing in one line: the bob at its place along a track, then what a
+/// push now would do.
+fn swing(instrument: &Instrument) -> Option<Line> {
+    let Instrument::Pendulum {
+        amplitude, phase, ..
+    } = instrument
+    else {
+        return None;
+    };
+    let cells = 11;
+    let place = amplitude * (phase * std::f64::consts::TAU).sin();
+    let bob = (((place + 1.0) / 2.0 * (cells - 1) as f64).round() as usize).min(cells - 1);
+    let mut line = Line::new(Tone::Quiet, "SWING  ");
+    line.add(Tone::Quiet, "·".repeat(bob));
+    line.add(Tone::Bright, "●");
+    line.add(Tone::Quiet, "·".repeat(cells - 1 - bob));
+    line.add(Tone::Accent, format!(" {:>3.0}%", amplitude * 100.0));
+    match instrument.next_gain() {
+        Some(gain) if gain >= 0.5 => line.add(Tone::Accent, format!("  push +{gain:.0}")),
+        Some(gain) if gain <= -0.5 => line.add(Tone::Warning, format!("  push −{:.0}", -gain)),
+        Some(_) => line.add(Tone::Quiet, "  push ±0"),
+        None => line.add(Tone::Quiet, "  widest"),
+    }
+    Some(line)
+}
+
 fn instrument(
     deck: &Deck,
     gauge: &Gauge,
@@ -998,6 +1024,7 @@ fn instrument(
             .or_else(|| spring(gauge.instrument))
             .or_else(|| flywheel(gauge.instrument, gauge.motion, drain))
             .or_else(|| tank(gauge.instrument, drain))
+            .or_else(|| swing(gauge.instrument))
             .into_iter()
             .collect()
     };
@@ -1135,6 +1162,7 @@ fn instrument(
                 Kind::Clockwork => "EXHAUSTED   Wind to recover",
                 Kind::Flywheel => "EXHAUSTED   Spin to recover",
                 Kind::Accumulator => "EXHAUSTED   Charge and open the valve",
+                Kind::Pendulum => "EXHAUSTED   Push the swing to recover",
             },
         )),
         Condition::Available => {
@@ -1150,6 +1178,7 @@ fn instrument(
                     Kind::Clockwork => "FULLY WOUND".into(),
                     Kind::Flywheel => "FULL SPEED".into(),
                     Kind::Accumulator => "TANK FULL".into(),
+                    Kind::Pendulum => "WIDEST SWING".into(),
                     _ => "FIREBOX FULL".into(),
                 }
             } else if animate {
@@ -1159,6 +1188,7 @@ fn instrument(
                     Kind::Clockwork => "WINDING".into(),
                     Kind::Flywheel => "ACCELERATING".into(),
                     Kind::Accumulator => "PRESSURISING".into(),
+                    Kind::Pendulum => "PUSHED".into(),
                 }
             } else if let Some((_, text)) = transition {
                 text.clone()
@@ -1174,6 +1204,7 @@ fn instrument(
                     Kind::Clockwork => "RUNNING".into(),
                     Kind::Flywheel => "GENERATING".into(),
                     Kind::Accumulator => "DISCHARGING".into(),
+                    Kind::Pendulum => "SWINGING".into(),
                     _ => "BURNING".into(),
                 }
             } else if gauge.drain == 0.0 {
@@ -1246,6 +1277,15 @@ fn instrument(
         (Kind::Stove, false) => format!(" [ {key} ▽ ] {action} "),
         (Kind::Accumulator, true) => format!(" [ {key} ▲ ] {action} "),
         (Kind::Accumulator, false) => format!(" [ {key} △ ] {action} "),
+        // The cue says whether a push now goes with the swing or against it.
+        (Kind::Pendulum, _) => {
+            let cue = match gauge.instrument.next_gain() {
+                Some(gain) if gain < -0.5 => "◀",
+                Some(_) => "▶",
+                None => "■",
+            };
+            format!(" [ {key} {cue} ]   {action} ")
+        }
         (Kind::Flywheel, _) => {
             if width >= 34 {
                 format!(" [ {key} ] SPIN   ← drag → ")
@@ -1668,6 +1708,7 @@ fn layout(
                             Kind::Clockwork => "Wind",
                             Kind::Flywheel => "Spin",
                             Kind::Accumulator => "Charge",
+                            Kind::Pendulum => "Push",
                         },
                     )],
                 ),
@@ -3085,6 +3126,7 @@ fn instrument_action(
         Action::Clockwork => Kind::Clockwork,
         Action::Flywheel => Kind::Flywheel,
         Action::Accumulator => Kind::Accumulator,
+        Action::Pendulum => Kind::Pendulum,
         _ => return,
     };
     if chosen != instrument.kind() {
@@ -3213,6 +3255,7 @@ fn stroke(deck: &mut Deck, instrument: &mut Instrument, view: &mut View) {
                 Kind::Clockwork => "wind",
                 Kind::Flywheel => "spin",
                 Kind::Accumulator => "charge",
+                Kind::Pendulum => "push",
             });
         }
         Response::Full => {

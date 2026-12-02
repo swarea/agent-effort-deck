@@ -489,6 +489,18 @@ pub fn draw(instrument: &Instrument, scene: &Scene, scale: usize) -> Vec<Line> {
             scene,
             scale,
         ),
+        Instrument::Pendulum {
+            amplitude,
+            phase,
+            output_per_second,
+            ..
+        } => pendulum(
+            *amplitude,
+            *phase,
+            (*output_per_second, instrument.next_gain()),
+            scene,
+            scale,
+        ),
         Instrument::Accumulator {
             stored_percent,
             valve_open,
@@ -504,6 +516,56 @@ pub fn draw(instrument: &Instrument, scene: &Scene, scale: usize) -> Vec<Line> {
             scale,
         ),
     }
+}
+
+/// The bob hangs from its pivot at its real place in the swing: where it
+/// is decides what a push does, so it moves even with reduced motion.
+fn pendulum(
+    amplitude: f64,
+    phase: f64,
+    (output, gain): (f64, Option<f64>),
+    scene: &Scene,
+    scale: usize,
+) -> Vec<Line> {
+    let s = scale as f64;
+    let mut frame = Canvas::new(6 * scale, 3 * scale);
+    let pivot = (6.0 * s - 0.5, 0.5);
+    let length = 9.0 * s;
+    // The widest swing reaches about 50 degrees either side.
+    let angle = 0.87 * amplitude * (phase * TAU).sin();
+    let bob = (
+        pivot.0 + angle.sin() * length,
+        pivot.1 + angle.cos() * length,
+    );
+    frame.line(pivot, bob);
+    frame.circle(bob, 1.2 * s);
+    frame.set(pivot.0 - 1.0, pivot.1);
+    frame.set(pivot.0 + 1.0, pivot.1);
+    let (wide, narrow) = bar(amplitude, 10);
+    let mut row0 = Line::new(Tone::Accent, wide);
+    row0.add(Tone::Quiet, narrow);
+    row0.add(Tone::Quiet, format!(" {:>3.0}%", amplitude * 100.0));
+    let row1 = if output > 0.005 {
+        Line::new(
+            outpaces(output, scene.drain_per_second),
+            format!("+{output:.1}%/s"),
+        )
+    } else {
+        Line::new(Tone::Quiet, "at rest")
+    };
+    // What a push would do now: the operator's timing, read every frame.
+    let row2 = match gain {
+        Some(gain) if gain >= 0.5 => Line::new(Tone::Accent, format!("push now +{gain:.0}")),
+        Some(gain) if gain <= -0.5 => Line::new(Tone::Warning, format!("push now −{:.0}", -gain)),
+        Some(_) => Line::new(Tone::Quiet, "push now ±0"),
+        None => Line::new(Tone::Quiet, "widest swing"),
+    };
+    compose(
+        (0..3 * scale)
+            .map(|row| (Tone::Bright, frame.row(row)))
+            .collect(),
+        vec![row0, row1, row2],
+    )
 }
 
 /// How an output rate is shown: bright while it outpaces the drain and
@@ -588,6 +650,7 @@ pub fn frame_interval(instrument: &Instrument, scene: &Scene) -> Option<u64> {
             .is_some_and(|since| since < PUMP_REFILL_SECONDS + 0.1)
             .then_some(40),
         Instrument::Flywheel { speed, .. } => (*speed > 0.02).then_some(40),
+        Instrument::Pendulum { amplitude, .. } => (*amplitude > 0.01).then_some(40),
         Instrument::Stove {
             output_per_second, ..
         }
@@ -649,8 +712,14 @@ mod tests {
             Kind::Clockwork,
             Kind::Flywheel,
             Kind::Accumulator,
+            Kind::Pendulum,
         ] {
-            let instrument = Instrument::new(kind, Tuning::default());
+            let mut instrument = Instrument::new(kind, Tuning::default());
+            // A swinging pendulum reaches its widest drawing.
+            for _ in 0..5 {
+                instrument.actuate(&mut crate::engine::Deck::demo(Tuning::default()).unwrap());
+                instrument.release(std::time::Duration::from_secs_f64(0.5));
+            }
             let lines = draw(&instrument, &scene(), 1);
             assert_eq!(lines.len(), ROWS);
             // Drawings stay within the narrowest width they are shown at;

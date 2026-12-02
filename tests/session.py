@@ -1086,6 +1086,22 @@ class SessionTests(unittest.TestCase):
         operations = self.read_events()[-1]["state"]["operations"]["local"]
         self.assertEqual(operations, {"charge": 3, "valve": 1})
 
+    def test_pendulum_swings_from_a_push_and_shows_the_next_one(self):
+        terminal = self.open("demo", "--instrument", "pendulum", "--initial", "50",
+                             "--cycle", "3600", "--events", str(self.event_path),
+                             rows=16, columns=40)
+        terminal.expect("PUSH")
+        terminal.send(b" ")
+        terminal.expect("SWING")
+        # Within one swing a push now both helps and hurts, by turns.
+        terminal.expect("push +")
+        terminal.expect("push −")
+        terminal.send(b"q")
+        terminal.finish(0)
+        final = self.read_events()[-1]["state"]
+        self.assertEqual(final["operations"]["local"], {"push": 1})
+        self.assertGreater(final["instrument_load"], 0)
+
     def test_stove_burns_logs_over_time(self):
         terminal = self.open("demo", "--instrument", "stove", "--initial", "50",
                              "--events", str(self.event_path))

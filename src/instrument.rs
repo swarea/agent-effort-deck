@@ -56,6 +56,18 @@ const HAND_AT_FULL_SPEED: f64 = 3.0;
 /// across the drive from rest stores about what four taps do, so the
 /// mouse and the keyboard work the same rotor at a similar cost.
 const GRIP: f64 = 1.5;
+/// Seconds of one full swing, there and back: a person's timing, the same
+/// at every cycle length.
+pub const SWING_SECONDS: f64 = 2.0;
+/// The bob's speed one push adds, as a share of the widest swing. A push
+/// as the bob passes the bottom moving away adds all of it to the swing;
+/// one at the end of a swing adds little, and one against it takes away.
+const PUSH: f64 = 0.24;
+/// The swing dies away with this time constant, as a share of the cycle.
+const SWING_DECAY_SHARE: f64 = 0.3;
+/// Output at the widest swing, as a multiple of the working drain.
+const SWING_GENERATOR: f64 = 2.5;
+const SWING_STOP: f64 = 0.0001;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -65,6 +77,7 @@ pub enum Kind {
     Clockwork,
     Flywheel,
     Accumulator,
+    Pendulum,
 }
 
 impl Kind {
@@ -75,7 +88,8 @@ impl Kind {
             Self::Stove => Self::Clockwork,
             Self::Clockwork => Self::Flywheel,
             Self::Flywheel => Self::Accumulator,
-            Self::Accumulator => Self::Pump,
+            Self::Accumulator => Self::Pendulum,
+            Self::Pendulum => Self::Pump,
         }
     }
 
@@ -86,6 +100,7 @@ impl Kind {
             Self::Clockwork => "clockwork",
             Self::Flywheel => "flywheel",
             Self::Accumulator => "accumulator",
+            Self::Pendulum => "pendulum",
         }
     }
 
@@ -96,6 +111,7 @@ impl Kind {
             "clockwork" => Some(Self::Clockwork),
             "flywheel" => Some(Self::Flywheel),
             "accumulator" => Some(Self::Accumulator),
+            "pendulum" => Some(Self::Pendulum),
             _ => None,
         }
     }
@@ -162,6 +178,30 @@ pub enum Instrument {
         /// Charge released by the last advance, per second.
         output_per_second: f64,
     },
+    /// A push changes the bob's speed by a fixed amount in one direction,
+    /// so its effect depends on where the bob is in its swing. The swing
+    /// keeps its period whatever its width, dies away slowly, and drives a
+    /// generator whose output grows with the square of its width.
+    Pendulum {
+        /// The widest point of the swing, 0–1.
+        amplitude: f64,
+        /// Where the bob is in its swing, 0–1: it passes the bottom moving
+        /// away at 0 and coming back at 0.5.
+        phase: f64,
+        decay_seconds: f64,
+        full_output: f64,
+        output_per_second: f64,
+    },
+}
+
+/// Where the bob is and how fast it moves, both as shares of the widest
+/// swing, and where one push would leave the swing.
+fn pushed(amplitude: f64, phase: f64) -> (f64, f64) {
+    let (sin, cos) = (phase * std::f64::consts::TAU).sin_cos();
+    let (place, speed) = (amplitude * sin, amplitude * cos + PUSH);
+    let width = place.hypot(speed);
+    let phase = (place.atan2(speed) / std::f64::consts::TAU).rem_euclid(1.0);
+    (width.min(1.0), phase)
 }
 
 /// Constant and zero output advance up to their next mechanical boundary.
@@ -216,6 +256,13 @@ impl Instrument {
                 leak_seconds: tuning.cycle_seconds * LEAK_SHARE_OF_CYCLE,
                 output_per_second: 0.0,
             },
+            Kind::Pendulum => Self::Pendulum {
+                amplitude: 0.0,
+                phase: 0.0,
+                decay_seconds: tuning.cycle_seconds * SWING_DECAY_SHARE,
+                full_output: 100.0 / tuning.cycle_seconds * SWING_GENERATOR,
+                output_per_second: 0.0,
+            },
         }
     }
 
@@ -252,6 +299,26 @@ impl Instrument {
                         }
                     }
                     span
+                }
+            }
+            Self::Pendulum {
+                amplitude,
+                decay_seconds,
+                full_output,
+                ..
+            } if *amplitude > 0.0 => {
+                let until_rest = decay_seconds * (amplitude / SWING_STOP).ln();
+                if drain_per_second == 0.0 {
+                    until_rest
+                } else {
+                    let output = full_output * amplitude * amplitude;
+                    let crossing = decay_seconds / 2.0 * (output / drain_per_second).ln();
+                    let span = (decay_seconds / 500.0).max(0.05).min(until_rest);
+                    if crossing > 1e-9 {
+                        span.min(crossing)
+                    } else {
+                        span
+                    }
                 }
             }
             Self::Flywheel {
@@ -363,6 +430,20 @@ impl Instrument {
                     && output_per_second.is_finite()
                     && *output_per_second >= 0.0
             }
+            Self::Pendulum {
+                amplitude,
+                phase,
+                decay_seconds,
+                full_output,
+                output_per_second,
+            } => {
+                (0.0..=1.0).contains(amplitude)
+                    && (0.0..1.0).contains(phase)
+                    && (SWING_DECAY_SHARE..=86_400.0 * SWING_DECAY_SHARE).contains(decay_seconds)
+                    && (100.0 / 86_400.0 * SWING_GENERATOR..=100.0 * SWING_GENERATOR)
+                        .contains(full_output)
+                    && (0.0..=*full_output).contains(output_per_second)
+            }
         }
     }
 
@@ -373,6 +454,7 @@ impl Instrument {
             Self::Clockwork { .. } => Kind::Clockwork,
             Self::Flywheel { .. } => Kind::Flywheel,
             Self::Accumulator { .. } => Kind::Accumulator,
+            Self::Pendulum { .. } => Kind::Pendulum,
         }
     }
 
@@ -383,6 +465,7 @@ impl Instrument {
             Self::Clockwork { .. } => "CLOCKWORK",
             Self::Flywheel { .. } => "FLYWHEEL",
             Self::Accumulator { .. } => "ACCUMULATOR",
+            Self::Pendulum { .. } => "PENDULUM",
         }
     }
 
@@ -394,6 +477,7 @@ impl Instrument {
             Self::Clockwork { .. } => "WIND",
             Self::Flywheel { .. } => "SPIN",
             Self::Accumulator { .. } => "CHARGE",
+            Self::Pendulum { .. } => "PUSH",
         }
     }
 
@@ -452,6 +536,16 @@ impl Instrument {
                     return Response::Full;
                 }
                 *stored_percent = (*stored_percent + CHARGE_PERCENT).min(TANK_PERCENT);
+                Response::Accepted
+            }
+            Self::Pendulum {
+                amplitude, phase, ..
+            } => {
+                let (width, at) = pushed(*amplitude, *phase);
+                if *amplitude >= 1.0 && width >= 1.0 {
+                    return Response::Full;
+                }
+                (*amplitude, *phase) = (width, at);
                 Response::Accepted
             }
         }
@@ -532,6 +626,15 @@ impl Instrument {
             } => {
                 full_output * drag_seconds * (speed.powi(2) - FLYWHEEL_STOP.powi(2)).max(0.0) / 2.0
             }
+            Self::Pendulum {
+                amplitude,
+                decay_seconds,
+                full_output,
+                ..
+            } => {
+                full_output * decay_seconds * (amplitude.powi(2) - SWING_STOP.powi(2)).max(0.0)
+                    / 2.0
+            }
         }
     }
 
@@ -562,6 +665,18 @@ impl Instrument {
             }
             Self::Accumulator { stored_percent, .. } => (*stored_percent <= TANK_PERCENT - 0.01)
                 .then(|| CHARGE_PERCENT.min(TANK_PERCENT - stored_percent)),
+            // Negative when a push now would work against the swing.
+            Self::Pendulum {
+                amplitude,
+                phase,
+                decay_seconds,
+                full_output,
+                ..
+            } => {
+                let energy = |a: f64| full_output * decay_seconds * a * a / 2.0;
+                let (width, _) = pushed(*amplitude, *phase);
+                (*amplitude < 1.0 || width < 1.0).then(|| energy(width) - energy(*amplitude))
+            }
         }
     }
 
@@ -620,6 +735,36 @@ impl Instrument {
                 *output_per_second = released / seconds;
             }
             return released;
+        }
+        if let Self::Pendulum {
+            amplitude,
+            phase,
+            decay_seconds,
+            full_output,
+            output_per_second,
+        } = self
+        {
+            // The flywheel's decay, with a swing that keeps its period.
+            let seconds = elapsed.as_secs_f64();
+            let start = *amplitude;
+            if start == 0.0 {
+                *output_per_second = 0.0;
+                return 0.0;
+            }
+            let limit = (*decay_seconds * (start / SWING_STOP).ln()).max(0.0);
+            let decay = -seconds.min(limit) / *decay_seconds;
+            let charge =
+                *full_output * start.powi(2) * *decay_seconds * -(2.0 * decay).exp_m1() / 2.0;
+            *phase = (*phase + seconds / SWING_SECONDS).rem_euclid(1.0);
+            *amplitude = if seconds + 1e-9 >= limit {
+                0.0
+            } else {
+                start * decay.exp()
+            };
+            if seconds > 0.0 {
+                *output_per_second = (charge / seconds).min(*full_output);
+            }
+            return charge;
         }
         if let Self::Flywheel {
             speed,
@@ -706,6 +851,7 @@ impl Instrument {
             Self::Clockwork { stored_percent, .. } => stored_percent / SPRING_PERCENT,
             Self::Flywheel { speed, .. } => *speed,
             Self::Accumulator { stored_percent, .. } => stored_percent / TANK_PERCENT,
+            Self::Pendulum { amplitude, .. } => *amplitude,
         }
     }
 
@@ -724,6 +870,9 @@ impl Instrument {
             }
             | Self::Accumulator {
                 output_per_second, ..
+            }
+            | Self::Pendulum {
+                output_per_second, ..
             } => *output_per_second,
         }
     }
@@ -739,6 +888,59 @@ mod tests {
             ..Tuning::default()
         })
         .unwrap()
+    }
+
+    #[test]
+    fn a_push_is_worth_what_its_timing_makes_it() {
+        let tuning = Tuning::default();
+        let mut deck = deck();
+        let mut swing = Instrument::new(Kind::Pendulum, tuning);
+        assert_eq!(swing.actuate(&mut deck), Response::Accepted);
+        let start = swing.load();
+        assert!((start - PUSH).abs() < 1e-9);
+        let at = |swing: &Instrument, seconds: f64| {
+            let mut later = swing.clone();
+            later.release(Duration::from_secs_f64(seconds));
+            later
+        };
+        // A full swing later the bob passes the bottom moving away again:
+        // the push adds its whole amount. Half a swing later it comes back
+        // and the same push takes from the swing; at the end of a swing it
+        // does little either way.
+        let with = at(&swing, SWING_SECONDS).next_gain().unwrap();
+        let against = at(&swing, SWING_SECONDS / 2.0).next_gain().unwrap();
+        let end = at(&swing, SWING_SECONDS / 4.0).next_gain().unwrap();
+        assert!(with > 0.0 && against < 0.0, "{with} {against}");
+        assert!(end.abs() < with / 2.0, "{end} {with}");
+        let mut timed = at(&swing, SWING_SECONDS);
+        timed.actuate(&mut deck);
+        let mut mistimed = at(&swing, SWING_SECONDS / 2.0);
+        mistimed.actuate(&mut deck);
+        assert!(timed.load() > 1.9 * start && mistimed.load() < 0.1 * start);
+    }
+
+    #[test]
+    fn a_swing_keeps_its_period_and_releases_what_it_loses() {
+        let tuning = Tuning::default();
+        let mut deck = deck();
+        let mut swing = Instrument::new(Kind::Pendulum, tuning);
+        for _ in 0..3 {
+            swing.actuate(&mut deck);
+            swing.release(Duration::from_secs_f64(SWING_SECONDS));
+        }
+        let Instrument::Pendulum { phase, .. } = swing else {
+            unreachable!()
+        };
+        assert!(phase.abs() < 1e-9 || (1.0 - phase) < 1e-9, "{phase}");
+        let before = swing.stored_percent();
+        let mut fine = swing.clone();
+        let coarse = swing.release(Duration::from_secs(20));
+        let fine_total: f64 = (0..2000)
+            .map(|_| fine.release(Duration::from_millis(10)))
+            .sum();
+        assert!((coarse - fine_total).abs() < 1e-6, "{coarse} {fine_total}");
+        assert!((before - swing.stored_percent() - coarse).abs() < 1e-6);
+        assert!(swing.valid());
     }
 
     #[test]

@@ -88,6 +88,19 @@ seconds raised the effort from low to high within ten seconds. That is
 one scripted run; whether people use the reserve this way has not been
 measured.
 
+The pendulum keeps the bob's place and speed as one point turning at a
+fixed rate, a two-second swing whatever its width. A push adds a fixed
+speed, a quarter of the widest swing's, in one direction, so it adds
+fully to a bob passing the bottom moving away, little to one at the end
+of its swing, and subtracts from one coming back. The swing's width
+decays with a time constant of 0.3 cycles, 27 s at default timing, or
+about 7% a swing, and its generator supplies 2.5 times working drain at
+the widest swing, falling with the square of the width; AED integrates
+that exactly, as for the flywheel. At default timing the widest swing
+holds about 37 points, output passes working drain above about 63% of
+the widest swing, and a well-timed push from rest stores about 2 points.
+The flywheel values every tap alike; the pendulum asks when.
+
 At that timing a tap adds about 1 point from rest and 9 near full speed.
 Holding exactly the working drain takes a tap each time the rotor falls
 to about half speed, every 5.4 seconds for 6 points: the Pump's rhythm,
@@ -407,10 +420,10 @@ recomputes effort for the selected tier. Use this to recover when a
 recorded model disappears or the provider refuses an advertised model.
 
 **F5** switches the instrument within a session, in the order pump,
-stove, clockwork, flywheel, accumulator. The deck, its charge, tier, effort, grace
+stove, clockwork, flywheel, accumulator, pendulum. The deck, its charge, tier, effort, grace
 countdown and any pending host change are unaffected. Stored supply
-belongs to its mechanism: unlit and burning logs, a wound spring, a charged tank or a
-spinning rotor is lost, and the next instrument starts empty, so
+belongs to its mechanism: unlit and burning logs, a wound spring, a charged tank, a
+spinning rotor or a swinging pendulum is lost, and the next instrument starts empty, so
 switching never adds charge. When something is stored, the first press
 names what would be lost and a second press within three seconds
 switches. A controller pane can switch too.

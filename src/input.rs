@@ -371,6 +371,7 @@ pub enum Action {
     Clockwork,
     Flywheel,
     Accumulator,
+    Pendulum,
     GaugeFill,
     NextLook,
     Compose,
@@ -400,6 +401,7 @@ impl Action {
                 | Self::Clockwork
                 | Self::Flywheel
                 | Self::Accumulator
+                | Self::Pendulum
                 | Self::GaugeFill
         )
     }
@@ -414,7 +416,7 @@ impl Action {
     /// What the action does, for `aed keys`.
     pub fn about(self) -> &'static str {
         match self {
-            Self::Operate => "stroke, add a log, wind, spin or charge the instrument",
+            Self::Operate => "stroke, add a log, wind, spin, charge or push the instrument",
             Self::Secondary => "open or shut the stove's damper or the accumulator's valve",
             Self::NextInstrument => "switch to the next instrument",
             Self::Pump => "switch to the pump",
@@ -422,6 +424,7 @@ impl Action {
             Self::Clockwork => "switch to the clockwork",
             Self::Flywheel => "switch to the flywheel",
             Self::Accumulator => "switch to the accumulator",
+            Self::Pendulum => "switch to the pendulum",
             Self::GaugeFill => "switch between a solid and a segmented gauge",
             Self::NextLook => "try the next look in this pane",
             Self::Compose => "write a prompt",
@@ -439,7 +442,7 @@ impl Action {
         }
     }
 
-    pub const ALL: [Self; 22] = Self::LIST;
+    pub const ALL: [Self; 23] = Self::LIST;
 
     fn defaults(self) -> &'static [&'static str] {
         match self {
@@ -460,11 +463,16 @@ impl Action {
             Self::Refresh => &["r"],
             Self::Interrupt => &["esc"],
             Self::Quit => &["q"],
-            Self::Pump | Self::Stove | Self::Clockwork | Self::Flywheel | Self::Accumulator => &[],
+            Self::Pump
+            | Self::Stove
+            | Self::Clockwork
+            | Self::Flywheel
+            | Self::Accumulator
+            | Self::Pendulum => &[],
         }
     }
 
-    const LIST: [Self; 22] = [
+    const LIST: [Self; 23] = [
         Self::Operate,
         Self::Secondary,
         Self::NextInstrument,
@@ -473,6 +481,7 @@ impl Action {
         Self::Clockwork,
         Self::Flywheel,
         Self::Accumulator,
+        Self::Pendulum,
         Self::GaugeFill,
         Self::NextLook,
         Self::Compose,

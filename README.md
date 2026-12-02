@@ -47,8 +47,8 @@ aed
 
 The demo needs no account or agent. **Space** operates the instrument,
 **F5** switches mechanisms, and **Q** quits. Start directly on one with
-`aed demo --instrument stove`, or choose `clockwork`, `flywheel` or
-`accumulator`. When it closes, the demo prints how long the deck held
+`aed demo --instrument stove`, or choose `clockwork`, `flywheel`,
+`accumulator` or `pendulum`. When it closes, the demo prints how long the deck held
 each model and effort and how many actions you made, so trying the same
 settings with two instruments compares your own operation of them.
 `aed demo --initial 10 --cycle 15 --grace 5` reaches the critical state
@@ -123,6 +123,17 @@ wide pane draws them at twice the size beside the gauge.
   reserve, losing a little to a slow leak. It is the instrument for
   choosing *when* the agent gets more: charge it while things are quiet,
   then open the valve when the work needs a stronger tier.
+- **Pendulum.** Each press pushes the bob the same way, so what a push
+  does depends on when it lands: as the bob swings away through the
+  bottom it adds the most, at the end of a swing very little, and against
+  the swing it takes energy out. The swing keeps a two-second period at
+  any width, dies away slowly, and above about two thirds of its width
+  generates more than the working drain. The readout and the arrow on the
+  control show what a push would do at that moment. It is the instrument
+  of timing rather than effort: a few well-placed pushes keep it going,
+  and pushing at the wrong moment brakes it.
+
+![The pendulum in the demo: seven pushes, each two seconds apart and so each at the same point of the swing, widen it until it outpaces the drain; between pushes the readout turns to what a mistimed push would cost.](docs/pendulum.gif)
 
 ## Govern a real agent
 
@@ -246,7 +257,7 @@ stove = ["2"]
 ```
 
 The bindable actions are `operate`, `secondary`, `next-instrument`,
-`pump`, `stove`, `clockwork`, `flywheel`, `accumulator`, `gauge-fill`, `compose`,
+`pump`, `stove`, `clockwork`, `flywheel`, `accumulator`, `pendulum`, `gauge-fill`, `compose`,
 `conversation`, `details`, `focus`, `scroll-up`, `scroll-down`,
 `scroll-end`, `approve`, `decline`, `refresh`, `interrupt` and `quit`.
 Keys are names such as `space`, `enter`, `f5`, `pageup`, a character, or

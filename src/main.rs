@@ -48,11 +48,12 @@ Usage
                                    another pane, after pairing with its code
 
 Options
-  --instrument pump|stove|clockwork|flywheel|accumulator
+  --instrument pump|stove|clockwork|flywheel|accumulator|pendulum
                           Pump strokes charge at once, stove logs burn down
                           over time, a wound clockwork releases at a steady
                           rate, a flywheel supplies from momentum, an
-                          accumulator holds charge until its valve opens
+                          accumulator holds charge until its valve opens,
+                          and a pendulum rewards pushes timed to its swing
                           (default: pump)
   --tiers MODEL,MODEL,...  Host model tiers, in descending order
                           (default: one model from the current native configuration)
@@ -312,7 +313,7 @@ fn parse_options(args: &[String], host: Option<Host>) -> Result<Options> {
             }
             "--instrument" => {
                 options.instrument = Some(instrument::Kind::parse(value()?).context(
-                    "--instrument must be pump, stove, clockwork, flywheel or accumulator",
+                    "--instrument must be pump, stove, clockwork, flywheel, accumulator or pendulum",
                 )?);
             }
             "--fork-native" if live => options.fork_native = Some(value()?.clone()),
@@ -777,7 +778,7 @@ fn catalog_command(args: &[String]) -> Result<i32> {
                     args.next()
                         .and_then(|name| instrument::Kind::parse(name))
                         .context(
-                            "--instrument must be pump, stove, clockwork, flywheel or accumulator",
+                            "--instrument must be pump, stove, clockwork, flywheel, accumulator or pendulum",
                         )?,
                 )
             }
