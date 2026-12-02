@@ -133,8 +133,7 @@ fn compose(picture: Vec<(Tone, String)>, readouts: Vec<Line>) -> Vec<Line> {
 fn flywheel(
     speed: f64,
     turn: f64,
-    output: f64,
-    stored: f64,
+    (output, stored, gain): (f64, f64, Option<f64>),
     scene: &Scene,
     scale: usize,
 ) -> Vec<Line> {
@@ -175,18 +174,26 @@ fn flywheel(
     } else {
         Line::new(Tone::Quiet, "at rest")
     };
-    let row2 = if stored > 0.5 {
-        Line::new(Tone::Quiet, format!("{stored:.0} in the rotor"))
+    // What a tap would add now: more the faster the rotor turns.
+    let mut row2 = if stored > 0.5 {
+        Line::new(Tone::Quiet, format!("{stored:.0} in the rotor · "))
     } else {
         Line::default()
     };
+    if let Some(gain) = gain {
+        row2.add(Tone::Accent, format!("tap +{gain:.0}"));
+    }
     compose(
         (0..3 * scale).map(|row| (tone, rotor.row(row))).collect(),
         vec![row0, row1, row2],
     )
 }
 
-fn clockwork(stored: f64, load: f64, output: f64, scene: &Scene, scale: usize) -> Vec<Line> {
+fn clockwork(
+    (stored, load, output, gain): (f64, f64, f64, Option<f64>),
+    scene: &Scene,
+    scale: usize,
+) -> Vec<Line> {
     let s = scale as f64;
     // The mainspring: more coils, packed tighter, the more it holds. It
     // turns with what it stores, so it creeps round while it runs down.
@@ -228,13 +235,18 @@ fn clockwork(stored: f64, load: f64, output: f64, scene: &Scene, scale: usize) -
             (tone, drawing)
         })
         .collect();
-    let row0 = if stored > 0.05 {
+    let mut row0 = if stored > 0.05 {
         let mut line = Line::new(Tone::Accent, format!("{stored:.0}"));
-        line.add(Tone::Quiet, " wound");
+        line.add(Tone::Quiet, " wound · ");
         line
     } else {
-        Line::new(Tone::Quiet, "unwound")
+        Line::new(Tone::Quiet, "unwound · ")
     };
+    // The spring resists: each turn stores less than the last.
+    match gain {
+        Some(gain) => row0.add(Tone::Accent, format!("turn +{gain:.0}")),
+        None => row0.add(Tone::Quiet, "fully wound"),
+    }
     let row1 = if running {
         Line::new(Tone::Charge, format!("+{output:.1}%/s governed"))
     } else {
@@ -434,9 +446,12 @@ pub fn draw(instrument: &Instrument, scene: &Scene, scale: usize) -> Vec<Line> {
             output_per_second,
             ..
         } => clockwork(
-            *stored_percent,
-            instrument.load(),
-            *output_per_second,
+            (
+                *stored_percent,
+                instrument.load(),
+                *output_per_second,
+                instrument.next_gain(),
+            ),
             scene,
             scale,
         ),
@@ -448,8 +463,11 @@ pub fn draw(instrument: &Instrument, scene: &Scene, scale: usize) -> Vec<Line> {
         } => flywheel(
             *speed,
             *turn,
-            *output_per_second,
-            instrument.stored_percent(),
+            (
+                *output_per_second,
+                instrument.stored_percent(),
+                instrument.next_gain(),
+            ),
             scene,
             scale,
         ),

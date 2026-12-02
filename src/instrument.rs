@@ -428,6 +428,31 @@ impl Instrument {
         }
     }
 
+    /// Charge the operator's next action would add to what the instrument
+    /// supplies, or None when it would be refused. A clockwork turn gives
+    /// less as the spring tightens; a flywheel tap gives more the faster
+    /// the rotor already turns.
+    pub fn next_gain(&self) -> Option<f64> {
+        match self {
+            Self::Pump { stroke_percent } => Some(*stroke_percent),
+            Self::Stove { .. } => (self.stored_percent() + LOG_PERCENT <= FIREBOX_PERCENT + 1e-9)
+                .then_some(LOG_PERCENT),
+            Self::Clockwork { stored_percent, .. } => {
+                let slack = 1.0 - stored_percent / SPRING_PERCENT;
+                (slack >= 0.01).then(|| TURN_PERCENT * slack)
+            }
+            Self::Flywheel {
+                speed,
+                drag_seconds,
+                full_output,
+                ..
+            } => {
+                let energy = |s: f64| full_output * drag_seconds * s * s / 2.0;
+                (*speed < 1.0).then(|| energy((speed + FLYWHEEL_KICK).min(1.0)) - energy(*speed))
+            }
+        }
+    }
+
     /// Advances the instrument alone and supplies what it released.
     #[cfg(test)]
     pub fn advance(&mut self, deck: &mut Deck, elapsed: Duration) {
@@ -745,6 +770,23 @@ mod tests {
         advance(&mut deck, &mut stove, Duration::from_secs(2), 0.0);
         assert_eq!(deck.target().model, "Opus");
         assert!(stove.stored_percent() < FIREBOX_PERCENT - 18.0);
+    }
+
+    #[test]
+    fn the_next_action_shows_resistance_and_momentum() {
+        let mut deck = deck();
+        let mut spring = Instrument::new(Kind::Clockwork, Tuning::default());
+        let first = spring.next_gain().unwrap();
+        for _ in 0..10 {
+            spring.actuate(&mut deck);
+        }
+        assert!(spring.next_gain().unwrap() < first);
+        let mut rotor = Instrument::new(Kind::Flywheel, Tuning::default());
+        let from_rest = rotor.next_gain().unwrap();
+        for _ in 0..3 {
+            rotor.actuate(&mut deck);
+        }
+        assert!(rotor.next_gain().unwrap() > 4.0 * from_rest);
     }
 
     #[test]
