@@ -572,6 +572,20 @@ impl Live {
                         && let Some(text) = block["text"].as_str()
                     {
                         self.ui.finish_message(text);
+                    } else if block["type"] == "tool_use" {
+                        let detail = crate::session::summarize(
+                            &block["input"],
+                            &[
+                                "command",
+                                "file_path",
+                                "path",
+                                "pattern",
+                                "url",
+                                "description",
+                            ],
+                        );
+                        self.ui
+                            .note_tool(block["name"].as_str().unwrap_or("tool"), &detail);
                     }
                 }
                 Ok(())

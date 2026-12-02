@@ -1323,13 +1323,15 @@ fn response(
         )
         .len()
         .saturating_sub(1);
+        // A long draft gets up to a third of the pane.
+        let rows = (height / 3).max(3);
         let start = caret_row
-            .saturating_sub(1)
-            .min(draft.len().saturating_sub(3));
+            .saturating_sub(rows - 1)
+            .min(draft.len().saturating_sub(rows));
         footer.extend(
             draft[start..]
                 .iter()
-                .take(3)
+                .take(rows)
                 .map(|row| Line::new(Tone::Bright, format!("› {row}"))),
         );
         footer.push(Line::new(Tone::Quiet, "Enter Send   Alt+Enter Line break"));
@@ -1345,20 +1347,86 @@ fn response(
     let keep_footer = room.min(footer.len());
     let output_rows = room - keep_footer;
     if output_rows > 0 {
-        let rows = wrap(&agent.ui().output, width);
+        let rows = conversation(agent.ui(), width);
         let scroll = view.scroll.min(rows.len().saturating_sub(output_rows));
         let end = rows.len().saturating_sub(scroll);
         let start = end.saturating_sub(output_rows);
-        for row in &rows[start..end] {
-            frame.lines.push(Line::new(Tone::Plain, row));
-        }
-        for _ in end - start..output_rows {
+        let shown = end - start;
+        frame.lines.extend(rows[start..end].iter().cloned());
+        for _ in shown..output_rows {
             frame.lines.push(Line::default());
+        }
+        // Scrolled back, the last row says how much newer output is below.
+        if scroll > 0
+            && let Some(last) = frame.lines.last_mut()
+        {
+            *last = Line::new(
+                Tone::Accent,
+                format!(
+                    "↓ {scroll} newer {}   {}",
+                    if scroll == 1 { "line" } else { "lines" },
+                    hints(view, &[(&[Action::ScrollEnd], "Latest")])
+                ),
+            );
         }
     }
     // On short views the operator controls and draft take priority.
     let trim = footer.len() - keep_footer;
     frame.lines.extend(footer.into_iter().skip(trim));
+}
+
+/// The conversation as display rows: earlier turns dimmed, the current
+/// turn in full, the operator's prompts bright, tool lines quiet and
+/// fenced code set off with a bar and left unwrapped where it fits.
+fn conversation(ui: &crate::session::Session, width: usize) -> Vec<Line> {
+    use crate::session::{PROMPT_MARK, TOOL_MARK};
+    let output = &ui.output;
+    let mut split = ui.turn_start().min(output.len());
+    while !output.is_char_boundary(split) {
+        split -= 1;
+    }
+    let mut rows = Vec::new();
+    for (text, current) in [(&output[..split], false), (&output[split..], true)] {
+        let mut code = false;
+        let lines: Vec<&str> = text.split('\n').collect();
+        // A trailing newline ends the text rather than opening a row.
+        let count = lines.len() - usize::from(text.ends_with('\n'));
+        for line in &lines[..count] {
+            let fence = line.trim_start().starts_with("```");
+            let (tone, prefix, body) = if fence {
+                code = !code;
+                (Tone::Quiet, "", *line)
+            } else if code {
+                (Tone::Plain, "│ ", *line)
+            } else if let Some(body) = line.strip_prefix(PROMPT_MARK) {
+                (Tone::Bright, PROMPT_MARK, body)
+            } else if let Some(body) = line.strip_prefix(TOOL_MARK) {
+                (Tone::Quiet, TOOL_MARK, body)
+            } else {
+                (Tone::Plain, "", *line)
+            };
+            let tone = if current { tone } else { Tone::Quiet };
+            let room = width.saturating_sub(prefix.width()).max(1);
+            let wrapped = wrap(body, room);
+            if wrapped.is_empty() {
+                rows.push(Line::new(tone, prefix));
+            }
+            for (index, row) in wrapped.into_iter().enumerate() {
+                let lead = if index == 0 || code { prefix } else { "  " };
+                let mut line = Line::new(
+                    if code { Tone::Quiet } else { tone },
+                    if code || lead != prefix || prefix.is_empty() {
+                        lead.to_owned()
+                    } else {
+                        prefix.to_owned()
+                    },
+                );
+                line.add(tone, row);
+                rows.push(line);
+            }
+        }
+    }
+    rows
 }
 
 fn approval(
@@ -2917,6 +2985,41 @@ mod tests {
         // A burst of reports microseconds apart is not a faster hand.
         let mut burst = VecDeque::from([(at(0), 0u16), (at(0), 5)]);
         assert!(hand_speed(&mut burst, 24.0) <= 5.0 / 24.0 / 0.016 + 1e-9);
+    }
+
+    #[test]
+    fn the_conversation_keeps_earlier_turns_and_marks_tools_and_code() {
+        let mut ui = crate::session::Session::default();
+        ui.begin_turn("fix the median");
+        ui.finish_message("Looking at stats.py.");
+        ui.note_tool("Bash", "python3 -m unittest");
+        ui.finish_message("Fixed:\n```python\nreturn sorted(values)[middle]\n```\nTests pass.");
+        ui.begin_turn("now the mean");
+        ui.finish_message("Done.");
+        let rows = conversation(&ui, 40);
+        let text: Vec<String> = rows
+            .iter()
+            .map(|line| line.0.iter().map(|(_, text)| text.as_str()).collect())
+            .collect();
+        for row in &text {
+            println!("{row}");
+        }
+        // The first turn is still there, dimmed; the current one is not.
+        let first = text
+            .iter()
+            .position(|row| row == "› fix the median")
+            .unwrap();
+        assert!(rows[first].0.iter().all(|(tone, _)| *tone == Tone::Quiet));
+        let current = text.iter().position(|row| row == "› now the mean").unwrap();
+        assert!(
+            rows[current]
+                .0
+                .iter()
+                .any(|(tone, _)| *tone == Tone::Bright)
+        );
+        assert!(text.contains(&"⚙ Bash  python3 -m unittest".to_owned()));
+        assert!(text.contains(&"│ return sorted(values)[middle]".to_owned()));
+        assert!(first < current);
     }
 
     #[test]

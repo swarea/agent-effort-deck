@@ -13,6 +13,9 @@ The first version, not yet released.
   after entering the code the session pane shows. Pair before the first
   prompt; the session pane then follows the conversation, and the
   controller waits for a closed session to reopen.
+- The conversation keeps earlier turns, shows the commands, edits and
+  tools the agent starts, sets off fenced code, says when newer output is
+  below, and gives a long draft up to a third of the pane.
 - Press F7 to try each look in a pane, and list actions and their keys
   with `aed keys`. The session record and event log are written in the
   background, so a slow disk no longer freezes the instrument.

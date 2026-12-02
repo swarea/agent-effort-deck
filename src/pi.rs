@@ -583,6 +583,15 @@ impl Live {
                 }
                 Ok(())
             }
+            Some("tool_execution_start") if self.running => {
+                let detail = crate::session::summarize(
+                    &message["args"],
+                    &["command", "path", "pattern", "query", "capability"],
+                );
+                self.ui
+                    .note_tool(message["toolName"].as_str().unwrap_or("tool"), &detail);
+                Ok(())
+            }
             Some("message_end") if message["message"]["role"] == "assistant" => {
                 self.observe(&message["message"]);
                 Ok(())

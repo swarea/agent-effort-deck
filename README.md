@@ -118,6 +118,11 @@ you type, **Y** or **N** answers a tool approval, and **Ctrl+C** closes
 the session. **Alt+↑** and **Alt+↓** recall prompts within the current
 process. Outside the composer, **Esc** interrupts the agent.
 
+The conversation keeps earlier turns above the current one, dimmed, and
+shows a line for each command, edit or tool the agent starts; fenced code
+is set off with a bar. When you scroll back, the last row says how much
+newer output is below.
+
 **F4** toggles an instrument-focused view with the current host status.
 **F5** switches to the next instrument, keeping the deck as it is; what
 the current instrument stores is lost, so it asks first when there is

@@ -155,6 +155,11 @@ pub fn parse_resource_request(args: &Value) -> Option<ResourceRequest> {
 
 /// A tool input for an approval: the first of `fields` it has as text, or
 /// its JSON cut to 600 bytes.
+/// Starts the operator's prompt in the conversation.
+pub const PROMPT_MARK: &str = "› ";
+/// Starts a line recording a tool the agent started.
+pub const TOOL_MARK: &str = "⚙ ";
+
 pub fn summarize(input: &Value, fields: &[&str]) -> String {
     fields
         .iter()
@@ -225,8 +230,12 @@ pub struct Session {
     pub restored_prompt: Option<String>,
     pub approvals: VecDeque<Approval>,
     pub resource_request: Option<OpenRequest>,
+    /// The conversation: earlier turns, then the current one from
+    /// `turn_start`. Each turn opens with the prompt and records the agent's
+    /// messages and the tools it started.
     pub output: String,
     message_start: usize,
+    turn_start: usize,
     pub turn_result: Option<String>,
     /// The host's latest usage report.
     pub usage_latest: Option<Usage>,
@@ -243,11 +252,11 @@ impl Session {
         self.restored_prompt = Some(prompt);
     }
 
-    /// Starts a turn's transcript with the operator's prompt.
+    /// Starts a turn with the operator's prompt; earlier turns stay above.
     pub fn begin_turn(&mut self, prompt: &str) {
-        self.output.clear();
-        self.message_start = 0;
-        self.finish_message(&format!("› {}", prompt.trim()));
+        self.output.truncate(self.message_start);
+        self.turn_start = self.output.len();
+        self.finish_message(&format!("{PROMPT_MARK}{}", prompt.trim()));
         self.turn_result = None;
         self.usage_latest = None;
     }
@@ -286,7 +295,34 @@ impl Session {
             }
             self.output.drain(..keep_from);
             self.message_start = self.message_start.saturating_sub(keep_from);
+            self.turn_start = self.turn_start.saturating_sub(keep_from);
         }
+    }
+
+    /// Where the current turn begins in `output`.
+    pub fn turn_start(&self) -> usize {
+        self.turn_start
+    }
+
+    /// Records a tool the agent started, as one line of the conversation.
+    pub fn note_tool(&mut self, name: &str, detail: &str) {
+        let detail: String = detail
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(120)
+            .collect();
+        self.output.truncate(self.message_start);
+        self.append_output(TOOL_MARK);
+        self.append_output(name);
+        if !detail.is_empty() {
+            self.append_output("  ");
+            self.append_output(&detail);
+        }
+        self.append_output("\n");
+        self.message_start = self.output.len();
     }
 
     pub fn finish_message(&mut self, text: &str) {

@@ -637,6 +637,29 @@ impl Live {
                     self.ui.finish_message(text);
                 }
             }
+            "item/started" if in_turn => {
+                // A line in the conversation for each command, edit or tool.
+                let item = &params["item"];
+                let field = |name: &str| match &item[name] {
+                    Value::String(text) => text.clone(),
+                    Value::Array(parts) => parts
+                        .iter()
+                        .filter_map(|part| part.as_str().or_else(|| part["path"].as_str()))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    _ => String::new(),
+                };
+                match item["type"].as_str() {
+                    Some("commandExecution") => self.ui.note_tool("command", &field("command")),
+                    Some("fileChange") => self.ui.note_tool("edit", &field("changes")),
+                    Some("mcpToolCall") => self.ui.note_tool(
+                        item["tool"].as_str().unwrap_or("tool"),
+                        item["server"].as_str().unwrap_or_default(),
+                    ),
+                    Some("webSearch") => self.ui.note_tool("search", &field("query")),
+                    _ => {}
+                }
+            }
             "model/rerouted" if in_turn => {
                 self.reroute = params["toModel"].as_str().map(str::to_owned);
                 if self.reroute.is_some() {
