@@ -86,7 +86,9 @@ fn socket_dir() -> Result<PathBuf> {
     {
         return Ok(runtime);
     }
-    let state = store::dir()?;
+    // Beside the session records, in a directory of its own that AED
+    // creates private; the records' directory may predate that.
+    let state = store::dir()?.with_file_name("control");
     if fits(&state) {
         return Ok(state);
     }
@@ -469,7 +471,8 @@ impl Server {
             // A click placed on a layout of another size, or on controls
             // that have moved since the frame it was aimed at, would land on
             // whatever is now at that cell.
-            if message.get("mouse").is_some()
+            // A release only ends a drag, so it always passes.
+            if message.get("mouse").is_some_and(|kind| kind != "up")
                 && (message["size"] != json!([peer.size.0, peer.size.1])
                     || message["layout"].as_u64() != Some(peer.layout))
             {
@@ -903,7 +906,12 @@ pub fn run(
                     );
                 }
                 lines.push(Line::plain(""));
-                lines.push(Line::quiet("Esc Leave"));
+                lines.push(Line::quiet(format!(
+                    "{} Leave",
+                    keys.label(Action::Interrupt)
+                        .or_else(|| keys.label(Action::Quit))
+                        .unwrap_or_else(|| "Ctrl+C".into())
+                )));
                 screen.draw(size, lines)?;
             }
             let mut inputs = Vec::new();
@@ -915,17 +923,17 @@ pub fn run(
             }
             inputs.extend(rejoin.flush(Instant::now()));
             for (input, _) in inputs {
+                // The pane's own quit and interrupt keys leave it, as does
+                // Ctrl+C; nothing it sends can end the session itself.
                 let leave = match &input {
-                    Event::Key(KeyEvent {
-                        code: KeyCode::Esc | KeyCode::Char('q' | 'Q'),
-                        kind: KeyEventKind::Press,
-                        ..
-                    }) => true,
-                    Event::Key(KeyEvent {
-                        code: KeyCode::Char('c'),
-                        modifiers,
-                        ..
-                    }) => modifiers.contains(KeyModifiers::CONTROL),
+                    Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        (key.code == KeyCode::Char('c')
+                            && key.modifiers.contains(KeyModifiers::CONTROL))
+                            || matches!(
+                                keys.action(key, false),
+                                Some(Action::Quit | Action::Interrupt)
+                            )
+                    }
                     _ => false,
                 };
                 if leave {

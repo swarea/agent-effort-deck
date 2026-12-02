@@ -298,9 +298,10 @@ native session or thread it runs from launch: Claude Code's session ID is
 chosen by AED, and Codex starts its thread before the first prompt. From
 then on AED holds that session's lock and listens on a socket readable
 and writable only by its user. The socket is in `$XDG_RUNTIME_DIR/aed`,
-which is private and short enough for Unix socket paths, otherwise beside
-the lock, and when that path is too long for a socket, in a directory
-named for the user under the system's temporary directory. Owner and
+which is private and short enough for Unix socket paths. Without one it
+is in `$XDG_STATE_HOME/aed/control`, a private directory beside the
+session records, and when that path is too long for a socket, in a
+directory named for the user under the system's temporary directory. Owner and
 controller both refuse a socket directory that another user owns or can
 enter. `aed sessions` lists open instances that have not started a turn
 alongside the recorded sessions. The session record, which

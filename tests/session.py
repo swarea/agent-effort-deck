@@ -647,7 +647,7 @@ class SessionTests(unittest.TestCase):
         terminal.send(b"j")
         self.wait_for(lambda: self.read_events()[-1]["state"]["strokes"] == 1)
         terminal.send(b"2")  # A direct choice; the pump stores nothing to lose.
-        terminal.expect("[ J ] ADD LOG")
+        terminal.expect("[ J ▽ ] ADD LOG")
         terminal.send(b"x")
         terminal.finish(0)
         self.assertEqual(self.read_events()[-1]["state"]["instrument"], "STOVE")
@@ -1134,6 +1134,26 @@ class SessionTests(unittest.TestCase):
         final = self.read_events()[-1]["state"]
         self.assertEqual((final["strokes"], final["remote_strokes"]), (1, 1))
         self.assertFalse(any(sockets.iterdir()))
+
+    def test_a_controller_pairs_without_a_runtime_directory(self):
+        # No runtime directory, and a session directory made world-readable
+        # before AED created its directories privately.
+        env = {**self.env, "XDG_RUNTIME_DIR": ""}
+        sessions = Path(self.tmp, "state", "aed", "sessions")
+        sessions.mkdir(parents=True, mode=0o755)
+        owner = self.open("run", "codex", env=env)
+        owner.expect("LIVE")
+        control = Path(self.tmp, "state", "aed", "control")
+        self.wait_for(lambda: any(control.glob("codex-*.control")))
+        self.assertEqual(oct(control.stat().st_mode & 0o777), "0o700")
+        controller = self.open("control", env=env, rows=16, columns=44)
+        controller.expect("Enter the code shown")
+        controller.send(self.pairing(owner)())
+        controller.expect("Q Detach")
+        controller.send(b"q")
+        controller.finish(0)
+        owner.send(b"\x03")
+        owner.finish(130)
 
     def test_controller_finds_open_sessions_and_waits_for_a_reopened_one(self):
         sessions = Path(self.tmp, "state", "aed", "sessions")

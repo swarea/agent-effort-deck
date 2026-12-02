@@ -1088,8 +1088,9 @@ fn instrument(
     let control = match (gauge.instrument.kind(), animate) {
         (Kind::Pump, true) => format!(" [ {key} ↓ ]   {action} "),
         (Kind::Pump, false) => format!(" [ {key} ↑ ]   {action} "),
+        // Equal widths keep the damper where a click on it will land.
         (Kind::Stove, true) => format!(" [ {key} ▼ ] {action} "),
-        (Kind::Stove, false) => format!(" [ {key} ] {action} "),
+        (Kind::Stove, false) => format!(" [ {key} ▽ ] {action} "),
         (Kind::Flywheel, _) => {
             if width >= 34 {
                 format!(" [ {key} ] SPIN   ← drag → ")
@@ -1639,8 +1640,14 @@ fn layout(
             .map_or(String::new(), |key| format!("{key} Supply   "));
         let shortcuts = if view.remote {
             // Esc and Q are the controller's own way out.
+            let detach = hints(view, &[(&[Action::Quit], "Detach")]);
+            let detach = if detach.is_empty() {
+                "Ctrl+C Detach".to_owned()
+            } else {
+                detach
+            };
             let switch = hints(view, &[(&[Action::NextInstrument], "Switch")]);
-            format!("{switch}   Q Detach").trim_start().to_owned()
+            format!("{switch}   {detach}").trim_start().to_owned()
         } else if agent.is_some() {
             if view.provider_view && !view.composing {
                 hints(

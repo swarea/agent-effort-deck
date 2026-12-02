@@ -107,6 +107,19 @@ impl NativeRouting {
     }
 }
 
+/// Session records name directories and environments, so their directory
+/// is created readable by its owner only.
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
 pub fn dir() -> Result<PathBuf> {
     let base = match std::env::var_os("XDG_STATE_HOME").filter(|value| !value.is_empty()) {
         Some(path) => PathBuf::from(path),
@@ -137,7 +150,7 @@ pub fn now_unix() -> u64 {
 
 pub fn save(record: &Record) -> Result<()> {
     let dir = dir()?;
-    fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    create_private_dir(&dir).with_context(|| format!("create {}", dir.display()))?;
     let path = dir.join(file_name(&record.host, &record.native_id)?);
     let partial = path.with_extension("json.partial");
     let mut open = fs::OpenOptions::new();
@@ -283,7 +296,7 @@ impl Lock {
     }
 
     fn acquire_in(dir: &Path, host: &str, native_id: &str) -> Result<Self> {
-        fs::create_dir_all(dir)?;
+        create_private_dir(dir)?;
         let path = dir.join(file_name(host, native_id)?).with_extension("lock");
         #[cfg(unix)]
         {

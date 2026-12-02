@@ -127,31 +127,39 @@ impl Rejoin {
                 }
                 None => out.push((event, at)),
             },
-            State::Paste(mut text, _) => {
-                let part = match &event {
-                    Event::Key(KeyEvent {
-                        code,
-                        kind: KeyEventKind::Press,
-                        ..
-                    }) => match code {
-                        KeyCode::Char(ch) => Some(*ch),
+            State::Paste(mut text, _) => match &event {
+                // Every key in the burst belongs to the paste, whatever it
+                // is, so none of it can act as a command.
+                Event::Key(KeyEvent {
+                    code,
+                    modifiers,
+                    kind,
+                    ..
+                }) => {
+                    let part = match code {
+                        // A line feed arrives as Ctrl+J.
+                        KeyCode::Char('j') if modifiers.contains(KeyModifiers::CONTROL) => {
+                            Some('\n')
+                        }
+                        KeyCode::Char(ch) if !modifiers.contains(KeyModifiers::CONTROL) => {
+                            Some(*ch)
+                        }
                         KeyCode::Enter => Some('\n'),
                         KeyCode::Tab => Some('\t'),
                         _ => None,
-                    },
-                    _ => None,
-                };
-                match part {
-                    Some(ch) if text.len() < PASTE_LIMIT => {
+                    };
+                    if let Some(ch) =
+                        part.filter(|_| *kind == KeyEventKind::Press && text.len() < PASTE_LIMIT)
+                    {
                         text.push(ch);
-                        self.state = State::Paste(text, at);
                     }
-                    _ => {
-                        out.push((Event::Paste(text), at));
-                        out.push((event, at));
-                    }
+                    self.state = State::Paste(text, at);
                 }
-            }
+                _ => {
+                    out.push((Event::Paste(text), at));
+                    out.push((event, at));
+                }
+            },
         }
         out
     }
@@ -187,6 +195,21 @@ mod tests {
         events.extend("[200~go quietly".chars().map(|ch| key(KeyCode::Char(ch))));
         let out = feed(&mut Rejoin::new(), events, start);
         assert_eq!(out, [Event::Paste("go quietly".into())]);
+    }
+
+    #[test]
+    fn a_recovered_paste_keeps_line_feeds_and_holds_every_key() {
+        let start = Instant::now();
+        let mut events = vec![key(KeyCode::Esc)];
+        events.extend("[200~a".chars().map(|ch| key(KeyCode::Char(ch))));
+        events.push(Event::Key(KeyEvent::new(
+            KeyCode::Char('j'),
+            KeyModifiers::CONTROL,
+        )));
+        events.push(key(KeyCode::Backspace));
+        events.extend("q b".chars().map(|ch| key(KeyCode::Char(ch))));
+        let out = feed(&mut Rejoin::new(), events, start);
+        assert_eq!(out, [Event::Paste("a\nq b".into())]);
     }
 
     #[test]
@@ -460,8 +483,18 @@ impl Keymap {
                 let chord = Chord::parse(&key)
                     .ok_or_else(|| anyhow::anyhow!("unknown key {key:?} for {}", action.name()))?;
                 anyhow::ensure!(
-                    chord != Chord::parse("ctrl+c").expect("ctrl+c"),
+                    !(chord.modifiers.contains(KeyModifiers::CONTROL)
+                        && chord.code == KeyCode::Char('c')),
                     "Ctrl+C always closes the session and cannot be bound to {}",
+                    action.name()
+                );
+                // Without the kitty keyboard protocol these arrive as Tab,
+                // Enter, Esc, Backspace and a line feed, never as themselves.
+                anyhow::ensure!(
+                    !(chord.modifiers.contains(KeyModifiers::CONTROL)
+                        && matches!(chord.code, KeyCode::Char('i' | 'm' | '[' | 'h' | 'j'))),
+                    "{} is not delivered as itself by most terminals; choose another key for {}",
+                    chord.label(),
                     action.name()
                 );
                 if let Some((_, other)) = bindings.iter().find(|(bound, _)| *bound == chord) {
@@ -570,6 +603,10 @@ mod keymap_tests {
         );
         let reserved = BTreeMap::from([(Action::Quit, vec!["ctrl+c".to_owned()])]);
         assert!(Keymap::new(&reserved).is_err());
+        let shifted = BTreeMap::from([(Action::Quit, vec!["ctrl+alt+c".to_owned()])]);
+        assert!(Keymap::new(&shifted).is_err());
+        let legacy = BTreeMap::from([(Action::Operate, vec!["ctrl+i".to_owned()])]);
+        assert!(Keymap::new(&legacy).is_err());
         let unknown = BTreeMap::from([(Action::Quit, vec!["hyper+q".to_owned()])]);
         assert!(Keymap::new(&unknown).is_err());
     }
