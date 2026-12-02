@@ -18,8 +18,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use crossterm::event::{
-    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
-    MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -860,11 +859,13 @@ pub fn run(
                 screen.draw(size, lines)?;
             }
             let mut inputs = Vec::new();
-            if event::poll(Duration::from_millis(20))? {
-                inputs.extend(rejoin.push(event::read()?, Instant::now()));
-                while event::poll(Duration::ZERO)? {
-                    inputs.extend(rejoin.push(event::read()?, Instant::now()));
+            match crate::input::read_events(Duration::from_millis(20), usize::MAX)? {
+                Ok(read) => {
+                    for input in read {
+                        inputs.extend(rejoin.push(input, Instant::now()));
+                    }
                 }
+                Err(hangup) => return Ok(hangup),
             }
             inputs.extend(rejoin.flush(Instant::now()));
             for (input, _) in inputs {
@@ -949,6 +950,7 @@ pub fn run(
             }
         }
     })();
+    signals.settle();
     drop(screen);
     result
 }

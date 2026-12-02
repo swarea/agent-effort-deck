@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import signal
 import struct
 import subprocess
@@ -679,6 +680,10 @@ class Terminal:
 
     def _pump(self):
         while not self.closing:
+            # Wait briefly, so a terminal closed from this side is never
+            # still being read: an unfinished read would keep it open.
+            if not select.select([self.fd], [], [], 0.05)[0]:
+                continue
             try:
                 data = os.read(self.fd, 65536)
             except OSError:  # Linux reports a closed terminal as EIO.
@@ -767,9 +772,13 @@ class Terminal:
                 return
         raise AssertionError(f"AED did not exit. Threads: {self.threads()!r}")
 
+    def hang_up(self):
+        """Closes the terminal from this side, as a closed pane or window does."""
+        self.closing = True
+        self.reader.join()
+        os.close(self.fd)
+
     def close(self):
-        if self.closing:
-            return
         if self.pid:
             # Ask first, as a closing terminal would, so AED stops its own
             # host. A killed AED leaves its host holding this terminal.
@@ -784,10 +793,13 @@ class Terminal:
                 os.kill(self.pid, signal.SIGKILL)
                 os.waitpid(self.pid, 0)
                 self.pid = None
+        if self.closing:
+            return
         # The reader ends when the terminal closes. It stops before the
         # descriptor is released, so it never reads a reused number.
         self.reader.join(2)
         self.closing = True
+        self.reader.join()
         # macOS blocks closing a terminal another process still holds.
         closing = threading.Thread(target=os.close, args=(self.fd,), daemon=True)
         closing.start()
@@ -1742,6 +1754,26 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.read_events()[-1]["state"]["strokes"], 0, f"widest gap {widest:.3f} s")
         terminal.send(b"\x03")
         terminal.finish(130)
+
+    def test_a_terminal_that_goes_away_ends_the_session(self):
+        # A closed pane leaves AED's terminal hung up. AED must notice and
+        # end the session, stopping its host, rather than read it forever;
+        # a signal sent then must still end it.
+        for then in (None, signal.SIGTERM):
+            terminal = self.open("run", "claude", "--tiers", "big,small", env=self.env)
+            terminal.expect("LIVE")
+            terminal.hang_up()
+            if then:
+                os.kill(terminal.pid, then)
+            deadline = time.monotonic() + 5
+            while not (ended := os.waitpid(terminal.pid, os.WNOHANG))[0]:
+                self.assertLess(time.monotonic(), deadline,
+                                "AED kept running after its terminal went away")
+                time.sleep(0.05)
+            terminal.pid = None
+            self.assertIn(os.waitstatus_to_exitcode(ended[1]), (129, 143))
+            self.wait_for(lambda: subprocess.run(["pgrep", "-f", self.tmp],
+                                                 capture_output=True).returncode == 1)
 
     def test_saving_recovers_and_a_failed_final_save_is_reported(self):
         terminal = self.open("run", "codex", env=self.env)

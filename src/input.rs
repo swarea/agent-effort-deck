@@ -11,8 +11,72 @@
 //! keeps its Alt, and any other split sequence is dropped rather than
 //! typed.
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use std::time::{Duration, Instant};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use std::{
+    io,
+    time::{Duration, Instant},
+};
+
+/// The terminal hung up: its window or pane is gone. The conventional
+/// exit status, 128 + SIGHUP.
+pub const HANGUP: i32 = 129;
+
+/// Reads the events the terminal has delivered, waiting up to `timeout`
+/// for the first, and at most `limit` of them. Err(HANGUP) means the
+/// terminal is gone.
+///
+/// Crossterm 0.29 keeps reading a terminal that reports end of file or an
+/// error, so once the terminal hangs up its read never returns and no
+/// signal is acted on. AED therefore waits on the terminal itself and
+/// lets crossterm read only while the terminal is still there.
+pub fn read_events(timeout: Duration, limit: usize) -> io::Result<Result<Vec<Event>, i32>> {
+    let mut events = Vec::new();
+    if hung_up(Duration::ZERO)? {
+        return Ok(Err(HANGUP));
+    }
+    // Crossterm may hold events it has already read; take them first.
+    while events.len() < limit && event::poll(Duration::ZERO)? {
+        events.push(event::read()?);
+    }
+    if events.is_empty() && !timeout.is_zero() {
+        if hung_up(timeout)? {
+            return Ok(Err(HANGUP));
+        }
+        while events.len() < limit && event::poll(Duration::ZERO)? {
+            events.push(event::read()?);
+        }
+    }
+    Ok(Ok(events))
+}
+
+/// Waits up to `timeout` for the terminal to have input, and says whether
+/// it hung up instead.
+#[cfg(unix)]
+fn hung_up(timeout: Duration) -> io::Result<bool> {
+    let mut terminal = libc::pollfd {
+        fd: libc::STDIN_FILENO,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let millis = timeout.as_millis().min(i32::MAX as u128) as i32;
+    // SAFETY: One live pollfd for the terminal AED reads, with a bounded wait.
+    match unsafe { libc::poll(&mut terminal, 1, millis) } {
+        -1 => {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                return Ok(false);
+            }
+            Err(error)
+        }
+        _ => Ok(terminal.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0),
+    }
+}
+
+/// Windows reports a closed console through crossterm's own read.
+#[cfg(windows)]
+fn hung_up(timeout: Duration) -> io::Result<bool> {
+    event::poll(timeout).map(|_| false)
+}
 
 /// Bytes of one terminal write arrive well within this; a person cannot
 /// press another key this soon after Esc.

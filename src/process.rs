@@ -57,6 +57,25 @@ const INHERITED_IDENTITY: [&str; 21] = [
     "PI_REASONING_LEVEL",
 ];
 
+/// The process groups of the hosts this process owns, for the shutdown
+/// backstop to end if the session cannot.
+#[cfg(unix)]
+static OWNED_GROUPS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// Ends every host process group AED still owns. A host also stops when
+/// its protocol stream closes, but its own children may not. On Windows
+/// the job objects end them with AED.
+#[cfg(unix)]
+pub fn end_owned_groups() {
+    for pid in OWNED_GROUPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+    {
+        unix::signal_group(*pid, libc::SIGKILL);
+    }
+}
+
 /// Locate the hosts installed as npm command wrappers on Windows as well
 /// as native executables. Command applies Windows' batch-file quoting.
 pub fn command(program: &str) -> Command {
@@ -120,6 +139,10 @@ impl Pipe {
                 .map_err(start_error)?;
             let stdin = child.stdin.take().expect("piped stdin");
             let stdout = child.stdout.take().expect("piped stdout");
+            OWNED_GROUPS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(child.id());
             (child, stdin, stdout)
         };
         #[cfg(windows)]
@@ -317,6 +340,10 @@ impl Drop for Pipe {
             } else if !exited {
                 let _ = self.child.kill();
             }
+            OWNED_GROUPS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|owned| *owned != pid);
         }
         #[cfg(windows)]
         drop(self.job.take());

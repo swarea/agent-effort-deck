@@ -4,6 +4,9 @@
 
 The first version, not yet released.
 
+- A session whose terminal goes away ends with status 129 and stops its
+  host, instead of reading the closed terminal at full CPU. A signal the
+  session cannot act on ends AED and its hosts within three seconds.
 - Set a slower deck for long sessions with `[deck]` in the configuration
   file, or per preset: `cycle`, `grace` and `idle_drain` apply to new
   managed sessions, and a flag given for the run still takes precedence.

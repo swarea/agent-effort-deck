@@ -16,9 +16,9 @@ use anyhow::ensure;
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
     event::{
-        self, DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
-        Event, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton,
-        MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+        DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange, Event,
+        KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton, MouseEvent,
+        MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute, queue,
     style::{Attribute, Color, Print, SetAttribute, SetForegroundColor},
@@ -46,9 +46,15 @@ type Live = dyn Agent;
 
 pub struct Signals {
     status: Arc<AtomicUsize>,
+    /// The process has acted on its signal, or no longer needs watching.
+    settled: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(unix)]
     registrations: Vec<signal_hook::SigId>,
 }
+
+/// How long a signal may go unanswered before the backstop ends AED.
+#[cfg(unix)]
+const UNANSWERED: Duration = Duration::from_secs(3);
 
 impl Signals {
     pub fn new() -> Result<Self> {
@@ -65,6 +71,7 @@ impl Signals {
             }
             let mut signals = Self {
                 status,
+                settled: Default::default(),
                 registrations: Vec::new(),
             };
             for signal in [SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTSTP] {
@@ -76,10 +83,45 @@ impl Signals {
                         128 + signal as usize,
                     )?);
             }
+            signals.watch();
             Ok(signals)
         }
         #[cfg(not(unix))]
-        Ok(Self { status })
+        Ok(Self {
+            status,
+            settled: Default::default(),
+        })
+    }
+
+    /// A backstop for a signal the session does not act on, whatever the
+    /// cause: after a few seconds, end the owned hosts and AED itself. The
+    /// usual path leaves the session loop at once and settles.
+    #[cfg(unix)]
+    fn watch(&self) {
+        let (status, settled) = (self.status.clone(), self.settled.clone());
+        std::thread::spawn(move || {
+            let mut since = None;
+            while !settled.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(100));
+                let code = status.load(Ordering::Relaxed);
+                if code == 0 {
+                    continue;
+                }
+                let first = *since.get_or_insert_with(Instant::now);
+                if first.elapsed() >= UNANSWERED && !settled.load(Ordering::Relaxed) {
+                    crate::process::end_owned_groups();
+                    let _ = terminal::disable_raw_mode();
+                    // SAFETY: Ends the process without unwinding, from a thread
+                    // whose loop could not; owned children were signalled above.
+                    unsafe { libc::_exit(code as i32) };
+                }
+            }
+        });
+    }
+
+    /// The session has left its loop and is closing; stop watching.
+    pub fn settle(&self) {
+        self.settled.store(true, Ordering::Relaxed);
     }
 
     pub fn flag(&self) -> Arc<AtomicUsize> {
@@ -95,6 +137,7 @@ impl Signals {
 #[cfg(unix)]
 impl Drop for Signals {
     fn drop(&mut self) {
+        self.settle();
         for signal in self.registrations.drain(..) {
             signal_hook::low_level::unregister(signal);
         }
@@ -197,7 +240,7 @@ impl Screen {
         execute!(screen.out, EnableFocusChange)?;
         if mouse {
             #[cfg(windows)]
-            crossterm::Command::execute_winapi(&event::EnableMouseCapture)?;
+            crossterm::Command::execute_winapi(&crossterm::event::EnableMouseCapture)?;
             // Clicks and drags only (1000, 1002, SGR 1006): hover reports
             // (1003) would send an event for every pointer move.
             execute!(screen.out, Print("\x1b[?1000h\x1b[?1002h\x1b[?1006h"))?;
@@ -2477,21 +2520,29 @@ pub fn run(
                         .saturating_duration_since(Instant::now())
                         .min(Duration::from_millis(interval))
                 });
-            if event::poll(wait)? {
-                events.extend(rejoin.push(event::read()?, Instant::now()));
-                while events.len() < 256 && event::poll(Duration::ZERO)? {
-                    events.extend(rejoin.push(event::read()?, Instant::now()));
+            match crate::input::read_events(wait, 256)? {
+                Ok(read) => {
+                    for input in read {
+                        events.extend(rejoin.push(input, Instant::now()));
+                    }
                 }
+                Err(hangup) => break hangup,
             }
             events.extend(rejoin.flush(Instant::now()));
         };
         Ok(code)
     })();
+    signals.settle();
     drop(screen);
     if agent.is_none() {
         tally.sample(&deck, &instrument, Instant::now());
         if tally.seconds >= 1.0 {
-            println!("{}", tally.summary(&deck, view.strokes + remote.strokes));
+            // The terminal may be gone; nothing then reads the summary.
+            let _ = writeln!(
+                io::stdout(),
+                "{}",
+                tally.summary(&deck, view.strokes + remote.strokes)
+            );
         }
     }
     // The record and the event log share one bound on the time a slow disk
@@ -2502,7 +2553,7 @@ pub fn run(
         && let Some(problem) = keeper.keep(&deck, &instrument, idle_drain, agent.as_mut(), true)
     {
         // The terminal is restored, so this reaches the operator.
-        eprintln!("aed: {problem}");
+        let _ = writeln!(io::stderr(), "aed: {problem}");
     }
     let final_record = recording.as_ref().map(|recording| {
         let gauge = Gauge {
@@ -2526,7 +2577,8 @@ pub fn run(
             .finish(sample, elapsed, code, closing_by)
             .map_err(|error| error.context("the event log is incomplete"));
         if dropped > 0 {
-            eprintln!(
+            let _ = writeln!(
+                io::stderr(),
                 "aed: the disk fell behind and the event log is missing {dropped} lines, marked log_gap"
             );
         }

@@ -462,6 +462,19 @@ Haiku deck, 10% initial charge, a 30-second cycle and a 3-second grace.
   `SessionStart` hooks ran, about 6 s on this machine, and once took longer
   than AED's former 15 s limit. AED now waits up to 75 s for it.
 
+### 2026-12-02 · A terminal that goes away
+
+- **Tested.** Closing the pseudo-terminal of a running `aed run` left the
+  previous build at about 95% CPU, ignoring SIGINT and SIGTERM, because
+  crossterm 0.29 keeps reading a terminal that reports end of file or an
+  error ([#1](https://github.com/swarea/agent-effort-deck/issues/1)). This
+  matches the reported high-CPU incidents of December 1 and 2. AED now
+  waits on the terminal itself and lets crossterm read only while it is
+  there: a fixture closes the terminal, with and without a following
+  SIGTERM, and AED exits within a second with 129 or 143 and its host
+  gone. A deliberately stuck build showed the new backstop ending AED and
+  its host 3.1 s after SIGTERM.
+
 ## Native host investigations
 
 ### 2026-12-02 · OpenCode 2.4.1 · local provider stand-in
