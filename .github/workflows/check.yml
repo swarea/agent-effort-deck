@@ -24,7 +24,8 @@ jobs:
       - run: rustup toolchain install 1.88.0 --profile minimal --component rustfmt,clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - if: runner.os == 'Windows'
-        run: python -m pip install --only-binary=:all: pywinpty==3.1.2
+        run: >-
+          python -m pip install --only-binary=:all: pywinpty==3.1.2
       - run: bash scripts/check.sh
       - if: runner.os == 'macOS'
         run: scripts/package.sh --snapshot
