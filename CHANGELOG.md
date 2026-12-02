@@ -4,6 +4,9 @@
 
 The first version, not yet released.
 
+- When a demo closes, it prints how long the deck held each model and
+  effort, the time spent critical and the operator's action count, so a
+  person can compare instruments by trying each with the same settings.
 - On Windows, use the native configuration and state directories,
   launch executable and npm host installs, and pair a controller over a
   local named pipe. A job object owns each managed host process tree.

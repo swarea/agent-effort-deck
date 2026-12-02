@@ -5,7 +5,7 @@ use crate::session::{Agent, Boundary};
 use crate::{
     Options,
     config::{Appearance, Colors, GaugeFill, GaugeStyle, MechanismStyle, Motion, Palette},
-    engine::{Condition, Deck, PROMOTION_FLOOR, effort_threshold},
+    engine::{Capability, Condition, Deck, PROMOTION_FLOOR, effort_threshold},
     instrument::{Instrument, Kind, LOG_PERCENT, Response},
     session::Activity,
     store,
@@ -1918,6 +1918,89 @@ fn layout(
     frame
 }
 
+/// Where a demo spent its time, printed when it closes so a person can
+/// compare their own operation of each instrument. Each frame's interval
+/// counts toward the target and condition the deck held as it began.
+#[derive(Default)]
+struct Tally {
+    last: Option<(Instant, Capability, Condition)>,
+    held: Vec<(Capability, f64)>,
+    critical: f64,
+    exhausted: f64,
+    seconds: f64,
+    instruments: Vec<&'static str>,
+}
+
+impl Tally {
+    fn sample(&mut self, deck: &Deck, instrument: &Instrument, now: Instant) {
+        if let Some((at, target, condition)) = self.last.take() {
+            let span = now.saturating_duration_since(at).as_secs_f64();
+            self.seconds += span;
+            match condition {
+                Condition::Available => {}
+                Condition::Critical { .. } => self.critical += span,
+                Condition::Exhausted => self.exhausted += span,
+            }
+            match self.held.iter_mut().find(|(held, _)| *held == target) {
+                Some((_, seconds)) => *seconds += span,
+                None => self.held.push((target, span)),
+            }
+        }
+        if self.instruments.last() != Some(&instrument.name()) {
+            self.instruments.push(instrument.name());
+        }
+        let snapshot = deck.snapshot();
+        self.last = Some((now, snapshot.target, snapshot.condition));
+    }
+
+    fn summary(&self, deck: &Deck, actions: u64) -> String {
+        let clock = |seconds: f64| {
+            let whole = seconds.round() as u64;
+            format!("{}:{:02}", whole / 60, whole % 60)
+        };
+        let names: Vec<String> = self
+            .instruments
+            .iter()
+            .map(|name| name[..1].to_owned() + &name[1..].to_ascii_lowercase())
+            .collect();
+        let mut text = format!(
+            "{} for {} · {actions} operator action{} · {} critical",
+            names.join(", then "),
+            clock(self.seconds),
+            if actions == 1 { "" } else { "s" },
+            clock(self.critical),
+        );
+        if self.exhausted > 0.0 {
+            text += &format!(" · {} exhausted", clock(self.exhausted));
+        }
+        let width = deck.tiers().iter().map(|tier| tier.model.len()).max();
+        for tier in deck.tiers() {
+            let shares: Vec<String> = tier
+                .efforts
+                .iter()
+                .rev()
+                .filter_map(|effort| {
+                    let (_, seconds) = self
+                        .held
+                        .iter()
+                        .find(|(held, _)| held.model == tier.model && &held.effort == effort)?;
+                    let percent = 100.0 * seconds / self.seconds.max(f64::EPSILON);
+                    (percent >= 0.5).then(|| format!("{effort} {percent:.0}%"))
+                })
+                .collect();
+            if !shares.is_empty() {
+                text += &format!(
+                    "\n  {:<width$}  {}",
+                    tier.model,
+                    shares.join(" · "),
+                    width = width.unwrap_or(0)
+                );
+            }
+        }
+        text
+    }
+}
+
 struct Recording {
     file: crate::writer::Log,
     /// While closing, lines wait for room until then instead of joining a gap.
@@ -2127,6 +2210,7 @@ pub fn run(
     let mut approval_id = None;
     let mut controls = Controls::default();
     let mut last_model = deck.tier().model.clone();
+    let mut tally = Tally::default();
     let drain_for = |agent: Option<&Live>| match agent.map(Agent::activity) {
         Some(Activity::Waiting) => idle_drain,
         Some(Activity::Blocked) => 0.0,
@@ -2138,6 +2222,7 @@ pub fn run(
                 break code;
             }
             let now = Instant::now();
+            tally.sample(&deck, &instrument, now);
             let mut inputs: Vec<(Source, Instant)> = events
                 .drain(..)
                 .map(|(input, at)| (Source::Local(input), at))
@@ -2403,6 +2488,12 @@ pub fn run(
         Ok(code)
     })();
     drop(screen);
+    if agent.is_none() {
+        tally.sample(&deck, &instrument, Instant::now());
+        if tally.seconds >= 1.0 {
+            println!("{}", tally.summary(&deck, view.strokes + remote.strokes));
+        }
+    }
     // The record and the event log share one bound on the time a slow disk
     // can keep the terminal after the session closes.
     let closing_by = Instant::now() + Duration::from_secs(10);
@@ -3131,6 +3222,24 @@ mod tests {
         // A burst of reports microseconds apart is not a faster hand.
         let mut burst = VecDeque::from([(at(0), 0u16), (at(0), 5)]);
         assert!(hand_speed(&mut burst, 24.0) <= 5.0 / 24.0 / 0.016 + 1e-9);
+    }
+
+    #[test]
+    fn a_demo_tally_shares_time_by_target_and_names_each_instrument() {
+        let mut deck = Deck::demo(crate::engine::Tuning::default()).unwrap();
+        let pump = Instrument::new(Kind::Pump, deck.tuning());
+        let start = Instant::now();
+        let mut tally = Tally::default();
+        tally.sample(&deck, &pump, start);
+        tally.sample(&deck, &pump, start + Duration::from_secs(30));
+        deck.advance_with(Duration::from_secs(40), 1.0, 0.0);
+        let stove = Instrument::new(Kind::Stove, deck.tuning());
+        tally.sample(&deck, &stove, start + Duration::from_secs(90));
+        tally.sample(&deck, &stove, start + Duration::from_secs(120));
+        let summary = tally.summary(&deck, 1);
+        assert!(summary.starts_with("Pump, then Stove for 2:00 · 1 operator action · 0:00"));
+        assert!(summary.contains("max 75%"), "{summary}");
+        assert!(!summary.contains("Sonnet"), "{summary}");
     }
 
     #[test]
