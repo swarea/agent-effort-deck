@@ -61,7 +61,12 @@ followed by one line per state change. `scripts/trace.py LOG` summarises
 it: operator actions, how long the deck spent at each capability as
 targeted, confirmed by the host and observed in responses, operator actions by
 host activity, critical and exhausted time, provider blocks by reported kind, how long each change took to be confirmed and then seen in
-a response, and the host's own usage totals. `--svg OUT.svg` draws the
+a response, and the host's own usage totals. It also gives each kind of
+operator action per pane with its typical interval, how actions group
+into bursts and the pauses between them, and whether each critical period
+recovered, downgraded or exhausted. `scripts/rhythm.py` compares the
+instruments under scripted rhythms in the demo, with no agent and no
+account. `--svg OUT.svg` draws the
 same run as a self-contained trajectory, and `--json` prints the summary
 for tabulating repeated runs. Keep a task's verification beside its log,
 and compare runs only within one host.

@@ -77,6 +77,19 @@ from rest stores about 16 points, close to four taps, and a second
 reaches near full speed. These figures follow from the model; how much
 attention each rhythm takes from a person has not been measured.
 
+`scripts/rhythm.py` runs the demo with a scripted operator pressing on a
+fixed rhythm and compares what each rhythm achieves. In one run of each,
+over 240 seconds of default-cycle time at working drain from 60% charge:
+a pump stroke every 5.4 seconds averaged 71% charge and two every 10.8
+seconds 74%; single flywheel taps every 5.4 seconds averaged only 41%,
+while three taps every 12 seconds averaged 89%, since taps on a spinning
+rotor are worth more; a stove log every 30 seconds averaged 57%, while
+three every 90 seconds fell critical twice and found the firebox full
+twice; and winding the clockwork every 30 or 60 seconds still let the
+deck fall, to 35% and 47% on average. These are single scripted runs with
+perfect timing and no reaction to the display. They describe the
+mechanics under these rhythms, not a person's effort or attention.
+
 While the deck is critical or exhausted, net charge accumulates when
 supply exceeds drain. The deck recovers at 5%. A pump stroke applies its
 charge immediately.

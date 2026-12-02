@@ -63,6 +63,80 @@ def spans(rows):
         yield here["elapsed_ms"] / 1000, after["elapsed_ms"] / 1000, here
 
 
+# Actions closer together than this belong to one burst of operation.
+BURST_GAP_S = 2.0
+
+
+def quantile(values, share):
+    if not values:
+        return None
+    ordered = sorted(values)
+    return round(ordered[min(len(ordered) - 1, int(share * len(ordered)))], 2)
+
+
+def rhythm(rows):
+    """When each kind of operator action happened, per pane.
+
+    The log records a state when it changes, so an action is dated by the
+    line on which its count rose; several actions within one update loop
+    share a time. Intervals and bursts describe timing only, not effort.
+    """
+    moments = defaultdict(list)
+    for before, after in zip(rows, rows[1:]):
+        t = after["elapsed_ms"] / 1000
+        for pane in ("local", "remote"):
+            old = (before["state"].get("operations") or {}).get(pane) or {}
+            new = (after["state"].get("operations") or {}).get(pane) or {}
+            for kind, n in new.items():
+                moments[(pane, kind)] += [t] * max(0, n - old.get(kind, 0))
+    result = {}
+    every = sorted(t for times in moments.values() for t in times)
+    for (pane, kind), times in sorted(moments.items()):
+        gaps = [b - a for a, b in zip(times, times[1:])]
+        result[f"{pane} {kind}"] = {
+            "count": len(times), "median_interval_s": quantile(gaps, 0.5),
+            "p90_interval_s": quantile(gaps, 0.9)}
+    bursts = []
+    for t in every:
+        if bursts and t - bursts[-1][1] <= BURST_GAP_S:
+            bursts[-1][1] = t
+            bursts[-1][2] += 1
+        else:
+            bursts.append([t, t, 1])
+    pauses = [b[0] - a[1] for a, b in zip(bursts, bursts[1:])]
+    return result, {
+        "bursts": len(bursts),
+        "actions_per_burst": round(len(every) / len(bursts), 2) if bursts else None,
+        "longest_pause_s": round(max(pauses), 2) if pauses else None,
+        "median_pause_s": quantile(pauses, 0.5),
+    }
+
+
+def critical_outcomes(rows):
+    """How each critical period ended: recovered on the same model,
+    downgraded to the next, or exhausted; open if the log ends first."""
+    outcomes = defaultdict(int)
+    for index, row in enumerate(rows):
+        if row["state"]["phase"] != "critical" or (
+                index and rows[index - 1]["state"]["phase"] == "critical"):
+            continue
+        model = row["state"]["target"]["model"]
+        outcome = "open at end"
+        for later in rows[index + 1:]:
+            phase = later["state"]["phase"]
+            if phase == "critical":
+                continue
+            if phase == "exhausted":
+                outcome = "exhausted"
+            elif later["state"]["target"]["model"] == model:
+                outcome = "recovered"
+            else:
+                outcome = "downgraded"
+            break
+        outcomes[outcome] += 1
+    return dict(outcomes)
+
+
 def summarise(header, rows):
     start, end = rows[0]["elapsed_ms"] / 1000, rows[-1]["elapsed_ms"] / 1000
     duration = max(end - start, 1e-9)
@@ -183,6 +257,9 @@ def summarise(header, rows):
         "operator_actions": strokes,
         "operator_actions_from_controller": remote,
         "operations": operations,
+        "operation_rhythm": rhythm(rows)[0],
+        "operator_bursts": rhythm(rows)[1],
+        "critical_outcomes": critical_outcomes(rows),
         "operator_actions_by_activity": dict(actions_by_activity),
         "operator_actions_per_minute": round(strokes / (duration / 60), 2),
         "residency_share": {view: share(table) for view, table in residency.items() if table},
@@ -329,6 +406,15 @@ def main(argv):
         print("     host: " + ", ".join(f"{k} {v:.0%}" for k, v in summary["host_activity_share"].items()))
     for kind, seconds in summary["host_blocked_seconds"].items():
         print(f"  blocked: {kind} {seconds:g} s")
+    for kind, value in summary["operation_rhythm"].items():
+        print(f'  {kind}: {value["count"]}, median every {value["median_interval_s"]} s, '
+              f'90% within {value["p90_interval_s"]} s')
+    bursts = summary["operator_bursts"]
+    if bursts["bursts"]:
+        print(f'  bursts: {bursts["bursts"]} of {bursts["actions_per_burst"]} actions, '
+              f'pauses median {bursts["median_pause_s"]} s, longest {bursts["longest_pause_s"]} s')
+    if summary["critical_outcomes"]:
+        print("  critical: " + ", ".join(f"{k} {v}" for k, v in summary["critical_outcomes"].items()))
     for phase, value in summary["phases"].items():
         print(f'{phase:>9}: {value["seconds"]} s over {value["entries"]} entries, longest {value["longest_s"]} s')
     latency = summary["transition_latency_s"]
