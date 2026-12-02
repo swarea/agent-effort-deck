@@ -355,6 +355,11 @@ impl Tone {
 pub(crate) struct Line(Vec<(Tone, String)>);
 
 impl Line {
+    #[cfg(test)]
+    pub(crate) fn spans(&self) -> &[(Tone, String)] {
+        &self.0
+    }
+
     pub(crate) fn new(tone: Tone, text: impl Into<String>) -> Self {
         Self(vec![(tone, text.into())])
     }
@@ -739,7 +744,7 @@ fn spring(instrument: &Instrument) -> Option<Line> {
     Some(line)
 }
 
-fn tank(instrument: &Instrument) -> Option<Line> {
+fn tank(instrument: &Instrument, drain: f64) -> Option<Line> {
     let Instrument::Accumulator {
         stored_percent,
         valve_open,
@@ -758,14 +763,17 @@ fn tank(instrument: &Instrument) -> Option<Line> {
         line.add(Tone::Accent, format!("  {stored_percent:.0}"));
     }
     if *valve_open && *output_per_second > 0.005 {
-        line.add(Tone::Charge, format!("  out +{output_per_second:.1}%/s"));
+        line.add(
+            mechanism::outpaces(*output_per_second, drain),
+            format!("  out +{output_per_second:.1}%/s"),
+        );
     } else {
         line.add(Tone::Quiet, if *valve_open { "  open" } else { "  shut" });
     }
     Some(line)
 }
 
-fn firebox(instrument: &Instrument) -> Option<Line> {
+fn firebox(instrument: &Instrument, drain: f64) -> Option<Line> {
     let Instrument::Stove {
         fuel_percent,
         kindling,
@@ -796,7 +804,10 @@ fn firebox(instrument: &Instrument) -> Option<Line> {
         line.add(Tone::Accent, format!("  {stored:.0}"));
     }
     if *output_per_second > 0.005 {
-        line.add(Tone::Accent, format!("  +{output_per_second:.1}%/s"));
+        line.add(
+            mechanism::outpaces(*output_per_second, drain),
+            format!("  +{output_per_second:.1}%/s"),
+        );
     }
     if (crate::instrument::EMBER_PERCENT..=crate::instrument::EMBERS_BELOW).contains(fuel_percent) {
         line.add(Tone::Accent, "  embers");
@@ -807,7 +818,7 @@ fn firebox(instrument: &Instrument) -> Option<Line> {
     Some(line)
 }
 
-fn flywheel(instrument: &Instrument, motion: bool) -> Option<Line> {
+fn flywheel(instrument: &Instrument, motion: bool, drain: f64) -> Option<Line> {
     let Instrument::Flywheel {
         speed,
         turn,
@@ -831,7 +842,10 @@ fn flywheel(instrument: &Instrument, motion: bool) -> Option<Line> {
     line.add(Tone::Accent, "▮".repeat(fill));
     line.add(Tone::Quiet, "·".repeat(cells - fill));
     if *output_per_second > 0.005 {
-        line.add(Tone::Charge, format!("   +{output_per_second:.1}%/s"));
+        line.add(
+            mechanism::outpaces(*output_per_second, drain),
+            format!("   +{output_per_second:.1}%/s"),
+        );
     }
     Some(line)
 }
@@ -927,10 +941,11 @@ fn instrument(
         };
         mechanism::draw(gauge.instrument, &scene, 1)
     } else {
-        firebox(gauge.instrument)
+        let drain = 100.0 / deck.tuning().cycle_seconds * gauge.drain;
+        firebox(gauge.instrument, drain)
             .or_else(|| spring(gauge.instrument))
-            .or_else(|| flywheel(gauge.instrument, gauge.motion))
-            .or_else(|| tank(gauge.instrument))
+            .or_else(|| flywheel(gauge.instrument, gauge.motion, drain))
+            .or_else(|| tank(gauge.instrument, drain))
             .into_iter()
             .collect()
     };

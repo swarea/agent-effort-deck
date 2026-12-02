@@ -166,14 +166,9 @@ fn flywheel(
     let mut row0 = Line::new(Tone::Accent, fast);
     row0.add(Tone::Quiet, slow);
     row0.add(Tone::Quiet, format!(" {:>3.0}%", speed * 100.0));
-    let generating = output > scene.drain_per_second && output > 0.005;
     let row1 = if output > 0.005 {
         Line::new(
-            if generating {
-                Tone::Charge
-            } else {
-                Tone::Plain
-            },
+            outpaces(output, scene.drain_per_second),
             format!("+{output:.1}%/s"),
         )
     } else {
@@ -253,7 +248,10 @@ fn clockwork(
         None => row0.add(Tone::Quiet, "fully wound"),
     }
     let row1 = if running {
-        Line::new(Tone::Charge, format!("+{output:.1}%/s governed"))
+        Line::new(
+            outpaces(output, scene.drain_per_second),
+            format!("+{output:.1}%/s governed"),
+        )
     } else {
         Line::default()
     };
@@ -334,7 +332,10 @@ fn stove(
     let row0 = if fuel > EMBER_PERCENT && fuel <= EMBERS_BELOW {
         Line::new(Tone::Accent, "embers")
     } else if output > 0.005 {
-        Line::new(Tone::Charge, format!("+{output:.1}%/s"))
+        Line::new(
+            outpaces(output, scene.drain_per_second),
+            format!("+{output:.1}%/s"),
+        )
     } else {
         Line::new(Tone::Quiet, "cold")
     };
@@ -499,8 +500,19 @@ pub fn draw(instrument: &Instrument, scene: &Scene, scale: usize) -> Vec<Line> {
             *valve_open,
             *output_per_second,
             instrument.next_gain(),
+            scene,
             scale,
         ),
+    }
+}
+
+/// How an output rate is shown: bright while it outpaces the drain and
+/// so lifts the deck, plain while it only slows the fall.
+pub fn outpaces(output: f64, drain_per_second: f64) -> Tone {
+    if output > drain_per_second && output > 0.005 {
+        Tone::Charge
+    } else {
+        Tone::Plain
     }
 }
 
@@ -510,6 +522,7 @@ fn accumulator(
     valve_open: bool,
     output_per_second: f64,
     next_gain: Option<f64>,
+    scene: &Scene,
     scale: usize,
 ) -> Vec<Line> {
     let inside = 10 * scale;
@@ -537,7 +550,10 @@ fn accumulator(
     };
     let row1 = Line::new(Tone::Quiet, format!("{stored_percent:.0} held"));
     let row2 = if flowing {
-        Line::new(Tone::Charge, format!("out {output_per_second:.1}/s"))
+        Line::new(
+            outpaces(output_per_second, scene.drain_per_second),
+            format!("out {output_per_second:.1}/s"),
+        )
     } else if stored_percent > 0.05 {
         Line::new(
             Tone::Quiet,
@@ -596,6 +612,31 @@ mod tests {
             contact: false,
             held: false,
         }
+    }
+
+    #[test]
+    fn an_output_rate_is_bright_only_while_it_lifts_the_deck() {
+        // A wound clockwork's governor runs below the working drain and
+        // above the idle drain.
+        let mut clockwork = Instrument::new(Kind::Clockwork, Tuning::default());
+        let mut deck = crate::engine::Deck::demo(Tuning::default()).unwrap();
+        for _ in 0..5 {
+            clockwork.actuate(&mut deck);
+        }
+        clockwork.release(std::time::Duration::from_secs(1));
+        let tone = |drain_per_second: f64| {
+            let scene = Scene {
+                drain_per_second,
+                ..scene()
+            };
+            draw(&clockwork, &scene, 1)
+                .iter()
+                .flat_map(|line| line.spans().iter())
+                .find(|(_, text)| text.contains("governed"))
+                .map(|(tone, _)| *tone)
+        };
+        assert!(tone(100.0 / 90.0) == Some(Tone::Plain));
+        assert!(tone(0.25 * 100.0 / 90.0) == Some(Tone::Charge));
     }
 
     #[test]
