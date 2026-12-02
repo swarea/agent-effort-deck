@@ -274,7 +274,6 @@ pub fn find(
 pub struct Lock {
     #[cfg(unix)]
     _file: fs::File,
-    #[cfg(not(unix))]
     path: PathBuf,
 }
 
@@ -306,7 +305,7 @@ impl Lock {
             }
             file.set_len(0)?;
             write!(file, "{}", std::process::id())?;
-            Ok(Self { _file: file })
+            Ok(Self { _file: file, path })
         }
         #[cfg(not(unix))]
         {
@@ -318,6 +317,15 @@ impl Lock {
             write!(file, "{}", std::process::id())?;
             Ok(Self { path })
         }
+    }
+}
+
+impl Lock {
+    /// Releases the lock of a session that was never recorded, and removes
+    /// its file. Without a record nothing can resume the session, so no
+    /// other process can be waiting to lock this path.
+    pub fn discard(self) {
+        let _ = fs::remove_file(&self.path);
     }
 }
 

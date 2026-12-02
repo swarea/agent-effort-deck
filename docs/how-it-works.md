@@ -267,17 +267,41 @@ interactive instrument view in the owning AED is available with
 
 ## Operating from another pane
 
-`aed control [HOST:ID]` selects a session the same way as `watch` and
-operates its instrument from another terminal. The owning AED keeps the
-only deck, instrument and host connection. Once the session's first
-turn has started, it is recorded and listens on a socket beside the
-record, readable and writable only by its user. Before that the host has
-nothing to resume, so a new session cannot be selected yet. A controller sends its terminal size and its instrument
+`aed control [HOST:ID]` operates an open session's instrument from
+another terminal. The owning AED keeps the only deck, instrument and host
+connection.
+
+An open session and a resumable one are different things. AED knows the
+native session or thread it runs from launch: Claude Code's session ID is
+chosen by AED, and Codex starts its thread before the first prompt. From
+then on AED holds that session's lock and listens on a socket beside it,
+readable and writable only by its user. The session record, which
+`aed sessions`, `watch` and `--resume` use, is written only once a turn
+has started and the host has something to resume. An instance that
+closes without a turn removes its lock and socket and leaves no record.
+
+A connection to the socket first receives a short description: host,
+session, working directory, native environment, whether the session is
+recorded yet and whether a controller is already attached. Without a
+selector, `aed control` reads the description of every open session and
+chooses the one started in this directory with the default native
+environment; with several, it lists them. `HOST:ID` connects directly,
+and a bare ID selects among open sessions.
+
+After pairing, the controller sends its terminal size, its presentation
+preferences (gauge orientation, fill and motion) and its instrument
 input. The owner applies that input to the same instrument at the
 controller's own input spacing and renders the focused view at the
-controller's size. The controller draws those lines in its own palette.
-The event log counts remote actions in `strokes` and again in
-`remote_strokes`.
+controller's size; the controller draws those lines in its own palette.
+A click carries the size of the layout it was aimed at, and the owner
+ignores one aimed at a layout it has since replaced. Frames are skipped,
+never input, when the controller reads slowly. The event log counts
+remote actions in `strokes` and again in `remote_strokes`.
+
+While a controller is attached, the owning pane shows the conversation
+under a one-line deck status; **Tab** brings the instrument back. If the
+owning AED closes, the controller waits for the session to reopen, for
+example with `aed run HOST --resume ID`, and pairs again.
 
 Remote input reaches the instrument only: strokes, logs, winding,
 dragging, the damper and the gauge fill. Prompts, approvals,
@@ -287,10 +311,13 @@ pane. When the controller leaves or loses focus, a drag or held key ends.
 
 The managed agent runs as the same operating system user and could reach
 the socket through its shell. Every connection therefore has to enter a
-six-digit code that the owning pane shows for it. A wrong code closes the
-connection and the socket refuses connections for a second. One
-controller is connected at a time, and a pairing left unfinished expires
-after 90 seconds. Pairing shows that someone could read the owning pane.
+six-digit code that the owning pane shows for it. A code is created only
+when a connection asks to pair, so reading descriptions shows none. A
+wrong code closes the connection and the socket refuses connections for
+a second. One controller is connected at a time. A connection that has
+not asked to pair within ten seconds, or a pairing left unfinished for
+90, is closed, and the owner accepts at most four connections per pass of
+its loop. Pairing shows that someone could read the owning pane.
 It is not an operating-system boundary. A process that can read or type
 into that pane, for example through a terminal multiplexer, or that can
 inspect AED's memory, has the operator's authority too.

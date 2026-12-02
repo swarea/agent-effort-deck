@@ -966,19 +966,11 @@ class SessionTests(unittest.TestCase):
         os.kill(terminal.pid, signal.SIGTERM)
         terminal.finish(128 + signal.SIGTERM)
 
-    def test_another_pane_operates_the_instrument_after_pairing(self):
-        owner = self.open("run", "codex", "--events", str(self.event_path), env=self.env)
-        owner.expect("LIVE")
-        # The thread, and so the session, exists from its first turn.
-        owner.prompt("first confidential prompt")
-        owner.expect("CODEX APPROVAL")
-        sessions = Path(self.tmp, "state", "aed", "sessions")
-        self.wait_for(lambda: any(sessions.glob("codex-*.control")))
-
+    def pairing(self, owner):
+        """Returns a function giving each new code the owning pane shows."""
         seen = set()
 
         def shown_code():
-            """The newest code in the owning pane; each connection gets its own."""
             deadline = time.monotonic() + 6
             while time.monotonic() < deadline:
                 codes = re.findall(rb"Pairing code (\d{6})", ANSI.sub(b"", owner.raw))
@@ -987,6 +979,16 @@ class SessionTests(unittest.TestCase):
                     return codes[-1]
                 owner._read(0.05)
             self.fail("no new pairing code in the owning pane")
+        return shown_code
+
+    def test_another_pane_operates_the_instrument_after_pairing(self):
+        owner = self.open("run", "codex", "--events", str(self.event_path), env=self.env)
+        owner.expect("LIVE")
+        sessions = Path(self.tmp, "state", "aed", "sessions")
+        # The instance can be operated before its native thread is resumable.
+        self.wait_for(lambda: any(sessions.glob("codex-*.control")))
+        self.assertFalse(any(sessions.glob("*.json")))
+        shown_code = self.pairing(owner)
 
         guess = self.open("control", env=self.env, rows=16, columns=44)
         guess.expect("Enter the code shown")
@@ -1000,6 +1002,11 @@ class SessionTests(unittest.TestCase):
         controller = self.open("control", env=self.env, rows=16, columns=44)
         controller.expect("Enter the code shown")
         controller.send(shown_code())
+        controller.expect("Q Detach")
+        # With the instrument in its own pane, this one follows the conversation.
+        owner.expect("Tab Gauge")
+        owner.prompt("first confidential prompt")
+        owner.expect("CODEX APPROVAL")
         controller.expect("APPROVAL  waiting in the AED pane")
         controller.send(b"y")  # Approvals are decided in the owning pane only.
         controller.send(b" ")
@@ -1015,6 +1022,34 @@ class SessionTests(unittest.TestCase):
         final = self.read_events()[-1]["state"]
         self.assertEqual((final["strokes"], final["remote_strokes"]), (1, 1))
         self.assertFalse(any(sessions.glob("*.control")))
+
+    def test_controller_finds_open_sessions_and_waits_for_a_reopened_one(self):
+        sessions = Path(self.tmp, "state", "aed", "sessions")
+        claude = self.open("run", "claude", "--tiers", "big", env=self.env)
+        claude.expect("LIVE")
+        codex = self.open("run", "codex", env=self.env)
+        codex.expect("LIVE")
+        self.wait_for(lambda: len(list(sessions.glob("*.control"))) == 2)
+        ambiguous = subprocess.run([BIN, "control"], env={**os.environ, **self.env},
+                                   capture_output=True, text=True)
+        self.assertIn("more than one AED session is open here", ambiguous.stderr)
+        self.assertIn("codex:thread-1", ambiguous.stderr)
+        self.assertIn("not started", ambiguous.stderr)
+
+        controller = self.open("control", "codex:thread-1", env=self.env, rows=16, columns=44)
+        controller.expect("Enter the code shown")
+        controller.send(self.pairing(codex)())
+        controller.expect("Q Detach")
+        codex.send(b"\x03")
+        codex.finish(130)
+        # The owner left without a turn: nothing remains to resume or reach.
+        self.assertEqual([path.name for path in sessions.glob("codex-*")], [])
+        controller.expect("The session closed in AED. Waiting for it to reopen.")
+        controller.send(b"\x1b")
+        controller.finish(0)
+        claude.send(b"\x03")
+        claude.finish(130)
+        self.assertEqual(list(sessions.iterdir()), [])
 
     def test_disconnect_restores_terminal(self):
         terminal = self.open("run", "codex", env=self.env)

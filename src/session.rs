@@ -384,6 +384,9 @@ pub trait Agent {
     fn ui_mut(&mut self) -> &mut Session;
     fn ready(&self) -> bool;
     fn routing(&self) -> &crate::store::NativeRouting;
+    /// The native session or thread this instance runs, known from launch.
+    /// It becomes resumable, and is recorded, once its first turn starts.
+    fn session_id(&self) -> &str;
     fn provider_details(&self) -> Vec<String>;
     fn refresh_provider_details(&mut self) -> Result<()>;
     fn activity(&self) -> Activity;

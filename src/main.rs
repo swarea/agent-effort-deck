@@ -125,6 +125,61 @@ struct Options {
 
 pub const DEFAULT_IDLE_DRAIN: f64 = 25.0;
 
+/// Presentation flags shared by every command that draws an instrument.
+/// Returns false when `arg` is not one of them.
+fn appearance_option<'a>(
+    arg: &str,
+    args: &mut impl Iterator<Item = &'a String>,
+    appearance: &mut config::Appearance,
+    mouse: &mut bool,
+) -> Result<bool> {
+    let mut value = || {
+        args.next()
+            .with_context(|| format!("missing value for {arg}"))
+    };
+    match arg {
+        "--reduced-motion" => appearance.motion = config::Motion::Reduced,
+        "--compact" => appearance.gauge = config::GaugeStyle::Horizontal,
+        "--monochrome" => appearance.palette = config::Palette::Monochrome,
+        "--instrument-only" => appearance.view = config::View::Instrument,
+        "--combined" => appearance.view = config::View::Combined,
+        "--no-mouse" => *mouse = false,
+        "--mouse" => *mouse = true,
+        "--gauge" => {
+            appearance.gauge = match value()?.as_str() {
+                "auto" => config::GaugeStyle::Auto,
+                "vertical" => config::GaugeStyle::Vertical,
+                "horizontal" => config::GaugeStyle::Horizontal,
+                _ => bail!("--gauge must be auto, vertical or horizontal"),
+            };
+        }
+        "--gauge-fill" => {
+            appearance.gauge_fill = match value()?.as_str() {
+                "solid" => config::GaugeFill::Solid,
+                "segments" => config::GaugeFill::Segments,
+                _ => bail!("--gauge-fill must be solid or segments"),
+            };
+        }
+        "--palette" => {
+            appearance.palette = match value()?.as_str() {
+                "auto" => config::Palette::Auto,
+                "terminal" => config::Palette::Terminal,
+                "monochrome" => config::Palette::Monochrome,
+                _ => bail!("--palette must be auto, terminal or monochrome"),
+            };
+        }
+        "--motion" => {
+            appearance.motion = match value()?.as_str() {
+                "normal" => config::Motion::Normal,
+                "reduced" => config::Motion::Reduced,
+                _ => bail!("--motion must be normal or reduced"),
+            };
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
 fn parse_options(args: &[String], host: Option<Host>) -> Result<Options> {
     let live = host.is_some();
     let config = config::Config::load()?;
@@ -160,6 +215,9 @@ fn parse_options(args: &[String], host: Option<Host>) -> Result<Options> {
             options.resume = Some(id);
             continue;
         }
+        if appearance_option(arg, &mut args, &mut options.appearance, &mut options.mouse)? {
+            continue;
+        }
         let mut value = || {
             args.next()
                 .with_context(|| format!("missing value for {arg}"))
@@ -171,43 +229,6 @@ fn parse_options(args: &[String], host: Option<Host>) -> Result<Options> {
         };
         match arg.as_str() {
             "--json" if !live => options.json = true,
-            "--reduced-motion" => options.appearance.motion = config::Motion::Reduced,
-            "--compact" => options.appearance.gauge = config::GaugeStyle::Horizontal,
-            "--monochrome" => options.appearance.palette = config::Palette::Monochrome,
-            "--instrument-only" => options.appearance.view = config::View::Instrument,
-            "--combined" => options.appearance.view = config::View::Combined,
-            "--no-mouse" => options.mouse = false,
-            "--mouse" => options.mouse = true,
-            "--gauge" => {
-                options.appearance.gauge = match value()?.as_str() {
-                    "auto" => config::GaugeStyle::Auto,
-                    "vertical" => config::GaugeStyle::Vertical,
-                    "horizontal" => config::GaugeStyle::Horizontal,
-                    _ => bail!("--gauge must be auto, vertical or horizontal"),
-                };
-            }
-            "--gauge-fill" => {
-                options.appearance.gauge_fill = match value()?.as_str() {
-                    "solid" => config::GaugeFill::Solid,
-                    "segments" => config::GaugeFill::Segments,
-                    _ => bail!("--gauge-fill must be solid or segments"),
-                };
-            }
-            "--palette" => {
-                options.appearance.palette = match value()?.as_str() {
-                    "auto" => config::Palette::Auto,
-                    "terminal" => config::Palette::Terminal,
-                    "monochrome" => config::Palette::Monochrome,
-                    _ => bail!("--palette must be auto, terminal or monochrome"),
-                };
-            }
-            "--motion" => {
-                options.appearance.motion = match value()?.as_str() {
-                    "normal" => config::Motion::Normal,
-                    "reduced" => config::Motion::Reduced,
-                    _ => bail!("--motion must be normal or reduced"),
-                };
-            }
             "--preset" if live => options.preset = Some(value()?.clone()),
             "--cycle" => options.tuning.cycle_seconds = number(value()?)?,
             "--stroke" => options.tuning.stroke_percent = number(value()?)?,
@@ -324,13 +345,21 @@ fn run() -> Result<i32> {
             return watch::run(id, json, once);
         }
         Some("control") => {
-            let id = match &args[1..] {
-                [] => None,
-                [id] if !id.starts_with('-') => Some(id.as_str()),
-                _ => bail!("usage: aed control [HOST:ID]"),
-            };
             let config = config::Config::load()?;
-            return control::run(id, &config.appearance, config.controls.mouse);
+            let (mut appearance, mut mouse) = (config.appearance, config.controls.mouse);
+            let mut selector = None;
+            let mut rest = args[1..].iter();
+            while let Some(arg) = rest.next() {
+                if appearance_option(arg, &mut rest, &mut appearance, &mut mouse)? {
+                    continue;
+                }
+                ensure!(
+                    !arg.starts_with('-') && selector.is_none(),
+                    "usage: aed control [HOST:ID | ID] [presentation options]"
+                );
+                selector = Some(arg.as_str());
+            }
+            return control::run(selector, &appearance, mouse);
         }
         Some("presets") => {
             let machine = matches!(&args[1..], [arg] if arg == "--json");

@@ -830,6 +830,10 @@ impl Agent for Live {
         &self.routing
     }
 
+    fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
     fn provider_details(&self) -> Vec<String> {
         let mut lines = vec![format!(
             "Provider  {}",

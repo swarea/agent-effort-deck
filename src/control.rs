@@ -1,16 +1,19 @@
 //! Operating a session's instrument from another pane.
 //!
 //! The pane that runs a session keeps its only deck, instrument and host
-//! connection. It listens on a socket beside the session record. A
-//! controller pane sends its size and instrument input there, and draws the
-//! instrument the owner renders for it. Pairing takes a code shown only in
-//! the owning pane. Remote input reaches the instrument and nothing else:
-//! prompts, approvals, interruption and quitting stay with the owner.
+//! connection. From launch it listens on a socket beside the session's
+//! lock, named for the native session it runs, whether or not that session
+//! can be resumed yet. A connection first receives a short description of
+//! the session, which is all a discovering controller needs. A controller
+//! that asks to pair must enter a code shown only in the owning pane. It
+//! then sends its size and instrument input, and draws the instrument the
+//! owner renders for it. Remote input reaches the instrument and nothing
+//! else: prompts, approvals, interruption and quitting stay with the owner.
 
 #![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
 use crate::{
-    config::Appearance,
+    config::{Appearance, GaugeFill, GaugeStyle, Motion},
     store,
     tui::{Line, Screen, Signals},
 };
@@ -19,11 +22,12 @@ use crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
     MouseEventKind,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 #[cfg(unix)]
 use std::{
     fs,
-    io::{self, Read, Write},
+    io::{self, BufRead, Read, Write},
     os::unix::net::{UnixListener, UnixStream},
 };
 use std::{
@@ -34,10 +38,19 @@ use std::{
 /// A controller sends small messages; the owner sends whole frames.
 const CONTROLLER_LIMIT: usize = 64 * 1024;
 const OWNER_LIMIT: usize = 4 * 1024 * 1024;
+/// A connection that has read the description must ask to pair this soon.
+const HELLO_TIME: Duration = Duration::from_secs(10);
 const PAIRING_TIME: Duration = Duration::from_secs(90);
 /// After a wrong code, connections are refused for a moment, so codes
 /// cannot be tried quickly.
 const RETRY_DELAY: Duration = Duration::from_secs(1);
+/// Connections accepted per pass of the owner's loop.
+const ACCEPTS_PER_POLL: usize = 4;
+const MISMATCH: &str = "That code does not match.";
+const BUSY: &str = "Another pane is already connected to this session.";
+const COOLING: &str = "Wait a moment before trying another code.";
+const EXPIRED: &str = "The pairing code expired.";
+const CLOSED: &str = "The session closed in AED.";
 
 pub fn socket_path(host: &str, native_id: &str) -> Result<PathBuf> {
     ensure!(
@@ -49,6 +62,15 @@ pub fn socket_path(host: &str, native_id: &str) -> Result<PathBuf> {
         "invalid session {host}:{native_id}"
     );
     Ok(store::dir()?.join(format!("{host}-{native_id}.control")))
+}
+
+/// How the controller's own pane wants the instrument drawn. These change
+/// presentation only.
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+pub struct Preferences {
+    pub gauge: Option<GaugeStyle>,
+    pub fill: Option<GaugeFill>,
+    pub motion: Option<Motion>,
 }
 
 #[cfg(unix)]
@@ -126,14 +148,22 @@ fn pairing_code() -> Result<String> {
     Ok(format!("{:06}", u32::from_le_bytes(bytes) % 1_000_000))
 }
 
+#[derive(PartialEq, Eq)]
+enum Stage {
+    /// The description was sent; the connection may be a discovery probe.
+    Hello,
+    Pairing(String),
+    Paired,
+}
+
 #[cfg(unix)]
 struct Peer {
     wire: Wire,
-    /// The code still to be entered; none once paired.
-    code: Option<String>,
-    opened: Instant,
+    stage: Stage,
+    since: Instant,
     size: (u16, u16),
     exact_keys: bool,
+    preferences: Option<Preferences>,
     /// A controller timestamp and the owner's instant it corresponds to.
     clock: Option<(u64, Instant)>,
     last_at: Option<Instant>,
@@ -177,6 +207,9 @@ pub enum Status<'a> {
 pub struct Server {
     listener: UnixListener,
     path: PathBuf,
+    /// What a connection learns before pairing: host, native session, its
+    /// directory and native environment, and whether it is recorded yet.
+    description: Value,
     peer: Option<Peer>,
     refuse_until: Option<Instant>,
 }
@@ -185,7 +218,7 @@ pub struct Server {
 impl Server {
     /// The caller holds the session lock, so a socket already at the path
     /// was left by an owner that has closed.
-    pub fn bind(host: &str, native_id: &str) -> Result<Self> {
+    pub fn bind(host: &str, native_id: &str, mut description: Value) -> Result<Self> {
         let path = socket_path(host, native_id)?;
         match fs::remove_file(&path) {
             Ok(()) => {}
@@ -199,21 +232,27 @@ impl Server {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         }
         listener.set_nonblocking(true)?;
+        description["host"] = json!(host);
+        description["native_id"] = json!(native_id);
         Ok(Self {
             listener,
             path,
+            description,
             peer: None,
             refuse_until: None,
         })
     }
 
+    /// Whether the native session has started a turn and been recorded.
+    pub fn set_recorded(&mut self, recorded: bool) {
+        self.description["recorded"] = json!(recorded);
+    }
+
     pub fn status(&self) -> Status<'_> {
-        match &self.peer {
-            None => Status::Idle,
-            Some(Peer {
-                code: Some(code), ..
-            }) => Status::Pairing(code),
-            Some(_) => Status::Paired,
+        match self.peer.as_ref().map(|peer| &peer.stage) {
+            None | Some(Stage::Hello) => Status::Idle,
+            Some(Stage::Pairing(code)) => Status::Pairing(code),
+            Some(Stage::Paired) => Status::Paired,
         }
     }
 
@@ -222,55 +261,71 @@ impl Server {
     pub fn viewport(&self) -> Option<((u16, u16), bool)> {
         self.peer
             .as_ref()
-            .filter(|peer| peer.code.is_none() && peer.size.0 > 0 && peer.size.1 > 0)
+            .filter(|peer| peer.stage == Stage::Paired && peer.size.0 > 0 && peer.size.1 > 0)
             .map(|peer| (peer.size, peer.exact_keys))
+    }
+
+    /// Presentation the controller asked for since the last call.
+    pub fn take_preferences(&mut self) -> Option<Preferences> {
+        self.peer.as_mut()?.preferences.take()
     }
 
     fn admit(&mut self, stream: UnixStream, now: Instant) {
         let Ok(mut wire) = Wire::new(stream, CONTROLLER_LIMIT) else {
             return;
         };
+        // A connection that has already gone, such as a finished discovery
+        // probe, must not turn this one away.
+        if let Some(peer) = &mut self.peer
+            && !matches!(peer.wire.fill(), Ok(true))
+        {
+            self.peer = None;
+        }
+        let busy = self
+            .peer
+            .as_ref()
+            .is_some_and(|peer| peer.stage != Stage::Hello);
+        let mut hello = self.description.clone();
+        hello["busy"] = json!(busy);
+        wire.send(&json!({ "hello": hello }));
         let refusal = if self.refuse_until.is_some_and(|until| now < until) {
-            Some("Wait a moment before trying another code.")
+            Some(COOLING)
         } else if self.peer.is_some() {
-            Some("Another pane is already connected to this session.")
+            Some(BUSY)
         } else {
             None
         };
-        let code = match refusal {
-            Some(reason) => Err(reason),
-            None => pairing_code().map_err(|_| "Could not create a pairing code."),
-        };
-        match code {
-            Ok(code) => {
-                wire.send(&json!({"pair": "needed"}));
-                let _ = wire.flush();
-                self.peer = Some(Peer {
-                    wire,
-                    code: Some(code),
-                    opened: now,
-                    size: (0, 0),
-                    exact_keys: false,
-                    clock: None,
-                    last_at: None,
-                    sent: None,
-                });
-            }
-            Err(reason) => {
-                wire.send(&json!({"closed": reason}));
-                let _ = wire.flush();
-            }
+        if let Some(reason) = refusal {
+            wire.send(&json!({ "closed": reason }));
+            let _ = wire.flush();
+            return;
         }
+        let _ = wire.flush();
+        self.peer = Some(Peer {
+            wire,
+            stage: Stage::Hello,
+            since: now,
+            size: (0, 0),
+            exact_keys: false,
+            preferences: None,
+            clock: None,
+            last_at: None,
+            sent: None,
+        });
     }
 
-    /// Accepts and reads waiting controllers. Returns the paired
-    /// controller's instrument input, stamped on the owner's clock.
+    /// Reads the current controller, then accepts a few waiting
+    /// connections. Returns the paired controller's instrument input,
+    /// stamped on the owner's clock.
     pub fn poll(&mut self, now: Instant) -> Vec<(Event, Instant)> {
         let mut events = Vec::new();
         // Settle the current controller first: one that has just left must
         // not turn away the pane that replaces it.
         self.read_peer(now, &mut events);
-        while let Ok((stream, _)) = self.listener.accept() {
+        for _ in 0..ACCEPTS_PER_POLL {
+            let Ok((stream, _)) = self.listener.accept() else {
+                break;
+            };
             self.admit(stream, now);
         }
         events
@@ -286,22 +341,48 @@ impl Server {
                 open = false;
                 continue;
             }
-            if let Some(code) = &peer.code {
-                if message["pair"].as_str() == Some(code.as_str()) {
-                    peer.code = None;
-                    peer.wire.send(&json!({"paired": true}));
-                } else {
-                    peer.wire
-                        .send(&json!({"closed": "That code does not match."}));
-                    self.refuse_until = Some(now + RETRY_DELAY);
-                    open = false;
+            match &peer.stage {
+                Stage::Hello => {
+                    if message["pair"] == "request"
+                        && let Ok(code) = pairing_code()
+                    {
+                        peer.stage = Stage::Pairing(code);
+                        peer.since = now;
+                    } else {
+                        open = false;
+                    }
+                    continue;
                 }
-                continue;
+                Stage::Pairing(code) => {
+                    if message["pair"].as_str() == Some(code.as_str()) {
+                        peer.stage = Stage::Paired;
+                        peer.wire.send(&json!({"paired": true}));
+                    } else {
+                        peer.wire.send(&json!({ "closed": MISMATCH }));
+                        self.refuse_until = Some(now + RETRY_DELAY);
+                        open = false;
+                    }
+                    continue;
+                }
+                Stage::Paired => {}
             }
-            if let Some([columns, rows]) = message["size"].as_array().map(Vec::as_slice) {
+            if let Some([columns, rows]) = message["size"].as_array().map(Vec::as_slice)
+                && message.get("mouse").is_none()
+            {
                 let dimension = |value: &Value| value.as_u64().map_or(0, |n| n.min(1000) as u16);
                 peer.size = (dimension(columns), dimension(rows));
                 peer.exact_keys = message["exact_keys"] == true;
+                continue;
+            }
+            if let Some(view) = message.get("view") {
+                peer.preferences = serde_json::from_value(view.clone()).ok();
+                continue;
+            }
+            // A click placed on a layout of another size would land on
+            // whatever is now at that cell.
+            if message.get("mouse").is_some()
+                && message["size"] != json!([peer.size.0, peer.size.1])
+            {
                 continue;
             }
             let at = peer.stamp(message["t"].as_u64(), now);
@@ -309,9 +390,16 @@ impl Server {
                 events.push((input, at));
             }
         }
-        let expired = peer.code.is_some() && now.duration_since(peer.opened) > PAIRING_TIME;
+        let expired = match peer.stage {
+            Stage::Hello => now.duration_since(peer.since) > HELLO_TIME,
+            Stage::Pairing(_) => now.duration_since(peer.since) > PAIRING_TIME,
+            Stage::Paired => false,
+        };
+        if expired {
+            peer.wire.send(&json!({ "closed": EXPIRED }));
+        }
         if peer.wire.flush().is_err() || !open || expired {
-            if peer.code.is_none() {
+            if peer.stage == Stage::Paired {
                 // A drag or held key in the controller ends with it.
                 events.push((Event::FocusLost, now));
             }
@@ -321,12 +409,20 @@ impl Server {
     }
 
     /// Sends the controller its view when it has changed and the previous
-    /// one has been written.
+    /// one has been written. A slow reader skips frames, never input.
     pub fn send_frame(&mut self, lines: Vec<Line>) {
-        let Some(peer) = self.peer.as_mut().filter(|peer| peer.code.is_none()) else {
+        let Some(peer) = self
+            .peer
+            .as_mut()
+            .filter(|peer| peer.stage == Stage::Paired)
+        else {
             return;
         };
-        if !peer.wire.outbox.is_empty() || peer.sent.as_ref() == Some(&lines) {
+        if !peer.wire.outbox.is_empty() {
+            let _ = peer.wire.flush();
+            return;
+        }
+        if peer.sent.as_ref() == Some(&lines) {
             return;
         }
         peer.wire.send(&json!({ "frame": &lines }));
@@ -339,8 +435,7 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         if let Some(peer) = &mut self.peer {
-            peer.wire
-                .send(&json!({"closed": "The session closed in AED."}));
+            peer.wire.send(&json!({ "closed": CLOSED }));
             let _ = peer.wire.flush();
         }
         let _ = fs::remove_file(&self.path);
@@ -386,8 +481,9 @@ fn remote_input(message: &Value) -> Option<Event> {
     }))
 }
 
-/// The controller's encoding of a terminal event, if the owner would use it.
-fn encode(input: &Event, sent_ms: u64) -> Option<Value> {
+/// The controller's encoding of a terminal event, if the owner would use
+/// it. Mouse input carries the size of the layout it was aimed at.
+fn encode(input: &Event, sent_ms: u64, size: (u16, u16)) -> Option<Value> {
     match input {
         Event::FocusLost => Some(json!({"focus_lost": true, "t": sent_ms})),
         Event::Key(key) => {
@@ -414,120 +510,283 @@ fn encode(input: &Event, sent_ms: u64) -> Option<Value> {
             };
             Some(json!({
                 "mouse": kind, "column": mouse.column, "row": mouse.row, "t": sent_ms,
+                "size": [size.0, size.1],
             }))
         }
         _ => None,
     }
 }
 
-fn plain(text: impl Into<String>) -> Line {
-    Line::plain(text)
+/// An open AED session as its control socket describes it.
+#[cfg(unix)]
+struct Instance {
+    host: String,
+    native_id: String,
+    hello: Value,
+}
+
+#[cfg(unix)]
+impl Instance {
+    fn label(&self) -> String {
+        let cwd = self.hello["cwd"].as_str().unwrap_or("?");
+        let new = if self.hello["recorded"] == true {
+            ""
+        } else {
+            ", not started"
+        };
+        format!("{}:{} ({cwd}{new})", self.host, self.native_id).replace(char::is_control, " ")
+    }
+
+    /// Started in this directory with the default native environment.
+    fn here(&self) -> bool {
+        let host = match self.host.as_str() {
+            "claude" => crate::Host::Claude,
+            _ => crate::Host::Codex,
+        };
+        let cwd = std::env::current_dir().ok();
+        let environment = host.environment(None).ok();
+        cwd.is_some_and(|cwd| self.hello["cwd"] == json!(cwd))
+            && environment.is_some_and(|environment| {
+                self.hello["environment"] == serde_json::to_value(environment).unwrap_or_default()
+            })
+    }
+}
+
+/// Reads the description an open session's socket sends on connection.
+#[cfg(unix)]
+fn probe(path: &std::path::Path) -> Option<Value> {
+    let stream = UnixStream::connect(path).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
+    let mut line = String::new();
+    io::BufReader::new(stream.take(CONTROLLER_LIMIT as u64))
+        .read_line(&mut line)
+        .ok()?;
+    let message: Value = serde_json::from_str(&line).ok()?;
+    message.get("hello").cloned()
+}
+
+/// Finds the session to operate. A session is open from launch, before its
+/// native conversation has anything to resume, so the open sessions are
+/// found through their sockets rather than their records.
+#[cfg(unix)]
+fn discover(selector: Option<&str>) -> Result<(String, String)> {
+    if let Some((host, id)) = selector.and_then(|selector| selector.split_once(':')) {
+        socket_path(host, id)?;
+        ensure!(
+            store::holder(host, id).is_some(),
+            "{host}:{id} is not open in AED; open it with `aed run {host} --resume {id}`"
+        );
+        return Ok((host.into(), id.into()));
+    }
+    let entries = match fs::read_dir(store::dir()?) {
+        Ok(entries) => entries.flatten().collect(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error).context("read AED sessions"),
+    };
+    let mut open = Vec::new();
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some((host, id)) = name
+            .strip_suffix(".control")
+            .and_then(|stem| stem.split_once('-'))
+        else {
+            continue;
+        };
+        if socket_path(host, id).is_err() || store::holder(host, id).is_none() {
+            continue;
+        }
+        if let Some(hello) = probe(&entry.path()) {
+            open.push(Instance {
+                host: host.into(),
+                native_id: id.into(),
+                hello,
+            });
+        }
+    }
+    let chosen: Vec<&Instance> = match selector {
+        Some(id) => open.iter().filter(|open| open.native_id == id).collect(),
+        None => open.iter().filter(|open| open.here()).collect(),
+    };
+    let list = || {
+        open.iter()
+            .map(Instance::label)
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    match chosen.as_slice() {
+        [instance] => Ok((instance.host.clone(), instance.native_id.clone())),
+        [] if open.is_empty() => {
+            bail!("no AED session is open; start one with `aed run claude` or `aed run codex`")
+        }
+        [] => bail!(
+            "no AED session is open in this directory and native environment; choose HOST:ID from: {}",
+            list()
+        ),
+        _ => bail!(
+            "more than one AED session is open here; choose HOST:ID from: {}",
+            list()
+        ),
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum Link {
+    /// No connection; the session may be reopening.
+    Waiting,
+    Hello,
+    Pairing,
+    Paired,
 }
 
 #[cfg(unix)]
 /// `aed control`: operate a session's instrument from this terminal.
-pub fn run(id: Option<&str>, appearance: &Appearance, mouse: bool) -> Result<i32> {
-    // A session is recorded, and so can be found, once its first turn has
-    // started; before that the host has nothing to resume.
-    let record = crate::watch::find(id).map_err(|error| {
-        anyhow::anyhow!(
-            "{error:#}. A new session can be operated from another pane after its first prompt"
-        )
-    })?;
-    let (host, native_id) = (record.host.as_str(), record.native_id.as_str());
-    if store::holder(host, native_id).is_none() {
-        bail!(
-            "{host}:{native_id} is not open in AED; open it with `aed run {host} --resume {native_id}`"
-        );
-    }
-    let path = socket_path(host, native_id)?;
+pub fn run(selector: Option<&str>, appearance: &Appearance, mouse: bool) -> Result<i32> {
+    let (host, native_id) = discover(selector)?;
+    let path = socket_path(&host, &native_id)?;
+    let preferences = Preferences {
+        gauge: Some(appearance.gauge),
+        fill: Some(appearance.gauge_fill),
+        motion: Some(appearance.motion),
+    };
+    let short: String = native_id.chars().take(8).collect();
     let signals = Signals::new()?;
     let mut screen = Screen::open(mouse, appearance)?;
     let start = Instant::now();
-    let mut notice = String::new();
     let result = (|| -> Result<i32> {
-        'connect: loop {
-            let stream = UnixStream::connect(&path).with_context(|| {
-                format!("{host}:{native_id} is open in AED but not accepting a controller")
-            })?;
-            let mut wire = Wire::new(stream, OWNER_LIMIT)?;
-            let mut entered = String::new();
-            let mut paired = false;
-            let mut sent_size = None;
-            loop {
-                if let Some(code) = signals.exit_code() {
-                    return Ok(code);
+        let mut wire: Option<Wire> = None;
+        let mut link = Link::Waiting;
+        let mut retry_at = Instant::now();
+        let mut entered = String::new();
+        let mut notice = String::new();
+        let mut sent_size = None;
+        let mut ever_paired = false;
+        loop {
+            if let Some(code) = signals.exit_code() {
+                return Ok(code);
+            }
+            let now = Instant::now();
+            if wire.is_none() && now >= retry_at {
+                match UnixStream::connect(&path).and_then(|stream| Wire::new(stream, OWNER_LIMIT)) {
+                    Ok(connected) => {
+                        wire = Some(connected);
+                        link = Link::Hello;
+                        entered.clear();
+                        sent_size = None;
+                    }
+                    Err(_) => retry_at = now + Duration::from_millis(500),
                 }
+            }
+            let size = screen.terminal_size()?;
+            if let Some(connection) = &mut wire {
                 // The owner's last message can arrive with the end of the stream.
-                let open = wire.fill()?;
-                while let Some(message) = wire.next() {
-                    if let Some(reason) = message["closed"].as_str() {
-                        if !paired && reason == "That code does not match." {
-                            notice = "That code does not match. A new code is shown.".into();
-                            std::thread::sleep(reconnect_delay());
-                            continue 'connect;
+                let open = connection.fill().unwrap_or(false);
+                let mut closed = None;
+                while let Some(message) = connection.next() {
+                    if let Some(hello) = message.get("hello") {
+                        if hello["busy"] != true {
+                            connection.send(&json!({"pair": "request"}));
+                            link = Link::Pairing;
                         }
-                        bail!("{}", reason.replace(char::is_control, " "));
-                    }
-                    if message["paired"] == true {
-                        paired = true;
-                    }
-                    if let Ok(lines) = serde_json::from_value::<Vec<Line>>(message["frame"].clone())
+                    } else if let Some(reason) = message["closed"].as_str() {
+                        closed = Some(reason.replace(char::is_control, " "));
+                    } else if message["paired"] == true {
+                        link = Link::Paired;
+                        ever_paired = true;
+                        notice.clear();
+                        connection.send(&json!({ "view": preferences }));
+                    } else if let Ok(lines) =
+                        serde_json::from_value::<Vec<Line>>(message["frame"].clone())
                     {
                         // Only text reaches the terminal, whoever wrote the frame.
                         let lines = lines.into_iter().map(Line::sanitized).collect();
-                        screen.draw(screen.terminal_size()?, lines)?;
+                        screen.draw(size, lines)?;
                     }
                 }
-                if !open {
-                    bail!("AED closed the connection");
-                }
-                let size = screen.terminal_size()?;
-                if paired && sent_size != Some(size) {
-                    wire.send(
-                        &json!({"size": [size.0, size.1], "exact_keys": screen.exact_keys()}),
-                    );
+                if link == Link::Paired && sent_size != Some(size) {
+                    connection.send(&json!({
+                        "size": [size.0, size.1], "exact_keys": screen.exact_keys(),
+                    }));
                     sent_size = Some(size);
                 }
-                if !paired {
-                    let mut lines = vec![
-                        plain("Operate this session's instrument here."),
-                        plain(""),
-                        plain("Enter the code shown in the AED pane."),
-                        Line::bright(format!("  {entered:_<6}")),
-                    ];
-                    if !notice.is_empty() {
-                        lines.push(plain(""));
-                        lines.push(Line::warning(notice.clone()));
+                let flushed = connection.flush().is_ok();
+                if closed.is_some() || !open || !flushed {
+                    let reason = closed.unwrap_or_else(|| CLOSED.into());
+                    match reason.as_str() {
+                        BUSY => bail!("{reason}"),
+                        MISMATCH => {
+                            notice = "That code does not match. A new code is shown.".into();
+                            retry_at = now + RETRY_DELAY + Duration::from_millis(100);
+                        }
+                        COOLING => retry_at = now + RETRY_DELAY,
+                        EXPIRED => {
+                            notice = "The code expired. A new code is shown.".into();
+                            retry_at = now;
+                        }
+                        _ => {
+                            notice = format!("{reason} Waiting for it to reopen.");
+                            retry_at = now + Duration::from_millis(500);
+                        }
                     }
-                    lines.push(plain(""));
-                    lines.push(Line::quiet("Esc Cancel"));
-                    screen.draw(size, lines)?;
+                    wire = None;
+                    link = Link::Waiting;
                 }
-                wire.flush()?;
-                if !event::poll(Duration::from_millis(20))? {
-                    continue;
+            }
+            if link != Link::Paired {
+                let mut lines = Vec::new();
+                match link {
+                    Link::Pairing => {
+                        lines.push(Line::plain("Enter the code shown in the AED pane."));
+                        lines.push(Line::bright(format!("  {entered:_<6}")));
+                    }
+                    Link::Hello => lines.push(Line::quiet(format!("Connecting to {host} {short}"))),
+                    _ if ever_paired || !notice.is_empty() => {
+                        lines.push(Line::quiet(format!("{host} {short}")))
+                    }
+                    _ => lines.push(Line::quiet(format!("Waiting for {host} {short}"))),
                 }
-                while event::poll(Duration::ZERO)? {
-                    let input = event::read()?;
-                    let quit = matches!(
-                        input,
-                        Event::Key(KeyEvent {
-                            code: KeyCode::Esc | KeyCode::Char('q' | 'Q'),
-                            kind: KeyEventKind::Press,
-                            ..
-                        })
-                    ) || matches!(
-                        input,
-                        Event::Key(KeyEvent { code: KeyCode::Char('c'), modifiers, .. })
-                            if modifiers.contains(KeyModifiers::CONTROL)
+                if !notice.is_empty() {
+                    lines.push(Line::plain(""));
+                    let width = usize::from(size.0.saturating_sub(1)).max(10);
+                    lines.extend(
+                        crate::tui::wrap(&notice, width)
+                            .into_iter()
+                            .map(Line::warning),
                     );
-                    if quit {
-                        wire.send(&json!({"detach": true}));
-                        let _ = wire.flush();
-                        return Ok(0);
+                }
+                lines.push(Line::plain(""));
+                lines.push(Line::quiet("Esc Leave"));
+                screen.draw(size, lines)?;
+            }
+            if !event::poll(Duration::from_millis(20))? {
+                continue;
+            }
+            while event::poll(Duration::ZERO)? {
+                let input = event::read()?;
+                let leave = match &input {
+                    Event::Key(KeyEvent {
+                        code: KeyCode::Esc | KeyCode::Char('q' | 'Q'),
+                        kind: KeyEventKind::Press,
+                        ..
+                    }) => true,
+                    Event::Key(KeyEvent {
+                        code: KeyCode::Char('c'),
+                        modifiers,
+                        ..
+                    }) => modifiers.contains(KeyModifiers::CONTROL),
+                    _ => false,
+                };
+                if leave {
+                    if let Some(connection) = &mut wire {
+                        connection.send(&json!({"detach": true}));
+                        let _ = connection.flush();
                     }
-                    if !paired {
+                    return Ok(0);
+                }
+                let Some(connection) = &mut wire else {
+                    continue;
+                };
+                match link {
+                    Link::Pairing => {
                         if let Event::Key(KeyEvent {
                             code,
                             kind: KeyEventKind::Press,
@@ -546,14 +805,19 @@ pub fn run(id: Option<&str>, appearance: &Appearance, mouse: bool) -> Result<i32
                                 _ => {}
                             }
                             if entered.len() == 6 {
-                                wire.send(&json!({"pair": entered}));
+                                connection.send(&json!({ "pair": entered }));
                                 notice.clear();
                             }
                         }
-                    } else if let Some(message) = encode(&input, start.elapsed().as_millis() as u64)
-                    {
-                        wire.send(&message);
                     }
+                    Link::Paired => {
+                        if let Some(message) =
+                            encode(&input, start.elapsed().as_millis() as u64, size)
+                        {
+                            connection.send(&message);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -562,19 +826,18 @@ pub fn run(id: Option<&str>, appearance: &Appearance, mouse: bool) -> Result<i32
     result
 }
 
-#[cfg(unix)]
-fn reconnect_delay() -> Duration {
-    RETRY_DELAY + Duration::from_millis(100)
-}
-
 /// Another pane can operate the instrument through a Unix socket only.
 #[cfg(not(unix))]
 pub struct Server(std::convert::Infallible);
 
 #[cfg(not(unix))]
 impl Server {
-    pub fn bind(_host: &str, _native_id: &str) -> Result<Self> {
+    pub fn bind(_host: &str, _native_id: &str, _description: Value) -> Result<Self> {
         bail!("operating from another pane needs a Unix platform")
+    }
+
+    pub fn set_recorded(&mut self, _recorded: bool) {
+        match self.0 {}
     }
 
     pub fn status(&self) -> Status<'_> {
@@ -582,6 +845,10 @@ impl Server {
     }
 
     pub fn viewport(&self) -> Option<((u16, u16), bool)> {
+        match self.0 {}
+    }
+
+    pub fn take_preferences(&mut self) -> Option<Preferences> {
         match self.0 {}
     }
 
@@ -595,7 +862,7 @@ impl Server {
 }
 
 #[cfg(not(unix))]
-pub fn run(_id: Option<&str>, _appearance: &Appearance, _mouse: bool) -> Result<i32> {
+pub fn run(_selector: Option<&str>, _appearance: &Appearance, _mouse: bool) -> Result<i32> {
     bail!("operating from another pane needs a Unix platform")
 }
 
@@ -603,19 +870,24 @@ pub fn run(_id: Option<&str>, _appearance: &Appearance, _mouse: bool) -> Result<
 mod tests {
     use super::*;
 
-    #[test]
-    fn controller_input_keeps_its_spacing_and_never_runs_ahead() {
-        let (left, _right) = UnixStream::pair().unwrap();
-        let mut peer = Peer {
-            wire: Wire::new(left, CONTROLLER_LIMIT).unwrap(),
-            code: None,
-            opened: Instant::now(),
+    fn peer(stream: UnixStream) -> Peer {
+        Peer {
+            wire: Wire::new(stream, CONTROLLER_LIMIT).unwrap(),
+            stage: Stage::Paired,
+            since: Instant::now(),
             size: (40, 16),
             exact_keys: false,
+            preferences: None,
             clock: None,
             last_at: None,
             sent: None,
-        };
+        }
+    }
+
+    #[test]
+    fn controller_input_keeps_its_spacing_and_never_runs_ahead() {
+        let (left, _right) = UnixStream::pair().unwrap();
+        let mut peer = peer(left);
         let now = Instant::now() + Duration::from_secs(5);
         let first = peer.stamp(Some(1_000), now - Duration::from_millis(400));
         // Two taps 120 ms apart that arrive in the same read stay 120 ms apart.
@@ -642,6 +914,34 @@ mod tests {
             }))
         ));
         let quit = Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
-        assert!(encode(&quit, 0).is_none());
+        assert!(encode(&quit, 0, (40, 16)).is_none());
+    }
+
+    #[test]
+    fn a_click_aimed_at_another_layout_size_is_dropped() {
+        let dir = std::env::temp_dir().join(format!("aed-control-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.control");
+        let _ = fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut server = Server {
+            listener,
+            path: path.clone(),
+            description: json!({}),
+            peer: None,
+            refuse_until: None,
+        };
+        let (owner_end, mut controller) = UnixStream::pair().unwrap();
+        server.peer = Some(peer(owner_end));
+        let click = |size: [u16; 2]| {
+            json!({"mouse": "down", "column": 3, "row": 4, "t": 1, "size": size}).to_string()
+        };
+        writeln!(controller, "{}\n{}", click([80, 24]), click([40, 16])).unwrap();
+        let events = server.poll(Instant::now());
+        assert_eq!(events.len(), 1);
+        drop(server);
+        assert!(!path.exists());
+        let _ = fs::remove_dir(&dir);
     }
 }

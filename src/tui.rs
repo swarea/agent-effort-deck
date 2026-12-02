@@ -429,7 +429,7 @@ fn clean(text: &str) -> String {
         .collect()
 }
 
-fn wrap(text: &str, width: usize) -> Vec<String> {
+pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
     let cleaned = clean(text);
     let mut rows = Vec::new();
     for mut row in cleaned.trim_end_matches('\n').split('\n') {
@@ -469,6 +469,8 @@ struct View {
     /// instrument only.
     remote: bool,
     control_pane: ControlPane,
+    /// The conversation was brought forward because a controller paired.
+    conversation_for_remote: bool,
     composing: bool,
     draft: String,
     caret: usize,
@@ -1633,6 +1635,8 @@ pub fn run(
     let mut remote_controls = Controls::default();
     let mut control: Option<crate::control::Server> = None;
     let mut control_tried = false;
+    let gauge_motion = matches!(options.appearance.motion, Motion::Normal);
+    let mut remote_motion = gauge_motion;
     let start = Instant::now();
     let mut clock = start;
     let mut recording = log
@@ -1674,7 +1678,8 @@ pub fn run(
                     crate::control::Status::Pairing(code) => ControlPane::Pairing(code.into()),
                     crate::control::Status::Paired => ControlPane::Paired,
                 };
-                if pane == ControlPane::Paired && view.control_pane != ControlPane::Paired {
+                let paired = pane == ControlPane::Paired;
+                if paired && view.control_pane != ControlPane::Paired {
                     remote = View {
                         remote: true,
                         instrument_focus: true,
@@ -1683,9 +1688,28 @@ pub fn run(
                         strokes: remote.strokes,
                         ..View::default()
                     };
+                    remote_motion = gauge_motion;
                     remote_controls = Controls::default();
+                    // The instrument now has a pane of its own; this one
+                    // follows the conversation until Tab brings it back.
+                    if agent.is_some() && !view.instrument_focus && !view.response_view {
+                        view.response_view = true;
+                        view.conversation_for_remote = true;
+                    }
+                } else if !paired && view.control_pane == ControlPane::Paired {
+                    if view.conversation_for_remote {
+                        view.response_view = false;
+                    }
+                    view.conversation_for_remote = false;
                 }
                 view.control_pane = pane;
+                if let Some(preferences) = server.take_preferences() {
+                    remote.gauge_style = preferences.gauge.unwrap_or(remote.gauge_style);
+                    remote.gauge_fill = preferences.fill.unwrap_or(remote.gauge_fill);
+                    if let Some(motion) = preferences.motion {
+                        remote_motion = matches!(motion, Motion::Normal);
+                    }
+                }
             }
             // Use the previous host activity for the elapsed interval.
             // The host's newly received state applies from this sample onward.
@@ -1702,13 +1726,18 @@ pub fn run(
                 agent.poll(&deck)?;
                 agent.ui_mut().track_request(&deck);
                 keeper.keep(&deck, &instrument, idle_drain, agent.as_mut(), false);
-                let host = agent.state(&deck);
-                if !control_tried
-                    && keeper.lock.is_some()
-                    && let Some(native_id) = host.native_id
-                {
+                if let Some(server) = &mut control {
+                    server.set_recorded(agent.state(&deck).native_id.is_some());
+                }
+                if !control_tried && keeper.lock.is_some() {
                     control_tried = true;
-                    match crate::control::Server::bind(host.host, &native_id) {
+                    let host = agent.state(&deck).host;
+                    let description = json!({
+                        "cwd": keeper.cwd,
+                        "environment": keeper.environment,
+                        "instrument": instrument.name().to_ascii_lowercase(),
+                    });
+                    match crate::control::Server::bind(host, agent.session_id(), description) {
                         Ok(server) => control = Some(server),
                         Err(error) => {
                             agent.ui_mut().notice =
@@ -1818,6 +1847,10 @@ pub fn run(
             {
                 remote.exact_keys = exact_keys;
                 remote.model_change.clone_from(&view.model_change);
+                let gauge = Gauge {
+                    motion: remote_motion,
+                    ..gauge
+                };
                 let animate = gauge.motion
                     && remote
                         .last_stroke
@@ -1892,7 +1925,19 @@ struct Keeper {
     last: Option<(Instant, Value)>,
     failed: bool,
     lock: Option<store::Lock>,
+    /// The host and native session the lock belongs to.
+    session: Option<(&'static str, String)>,
     environment: Option<store::NativeEnvironment>,
+}
+
+impl Drop for Keeper {
+    fn drop(&mut self) {
+        if let (Some(lock), Some((host, id))) = (self.lock.take(), &self.session)
+            && matches!(store::read(host, id), Ok(None))
+        {
+            lock.discard();
+        }
+    }
 }
 
 impl Keeper {
@@ -1904,7 +1949,9 @@ impl Keeper {
             cwd: std::env::current_dir()?,
             last: None,
             failed: false,
+            // A resumed session's lock arrives with its record.
             lock,
+            session: None,
             environment,
         })
     }
@@ -1918,12 +1965,14 @@ impl Keeper {
         now: bool,
     ) {
         let state = agent.state(deck);
-        let Some(native_id) = state.native_id.clone() else {
-            return;
-        };
-        if self.lock.is_none() {
-            match store::Lock::acquire(state.host, &native_id) {
-                Ok(lock) => self.lock = Some(lock),
+        // The lock marks a running instance from launch; the record waits
+        // until the native session can be resumed.
+        if self.lock.is_none() && !self.failed && !agent.session_id().is_empty() {
+            match store::Lock::acquire(state.host, agent.session_id()) {
+                Ok(lock) => {
+                    self.lock = Some(lock);
+                    self.session = Some((state.host, agent.session_id().to_owned()));
+                }
                 Err(error) => {
                     if !self.failed {
                         agent.ui_mut().notice =
@@ -1934,6 +1983,9 @@ impl Keeper {
                 }
             }
         }
+        let Some(native_id) = state.native_id.clone() else {
+            return;
+        };
         let live = serde_json::json!({
             "host": &state,
             "resource_request": agent.ui().request_status(),
@@ -2180,6 +2232,7 @@ fn dispatch(
         if key.code == KeyCode::F(4) {
             view.instrument_focus = !view.instrument_focus;
             view.response_view = false;
+            view.conversation_for_remote = false;
             return Ok(None);
         }
     }
@@ -2201,7 +2254,8 @@ fn dispatch(
                     .submit(deck, view.take_prompt())?;
                 view.composing = false;
                 view.caret = 0;
-                view.response_view = false;
+                // The instrument returns to view unless another pane has it.
+                view.response_view = view.conversation_for_remote;
                 view.scroll = 0;
             }
             KeyCode::Up | KeyCode::Down if key.modifiers.contains(KeyModifiers::ALT) => {
@@ -2246,7 +2300,10 @@ fn dispatch(
         KeyCode::Char('q') => return Ok(Some(0)),
         KeyCode::Esc if agent.is_none() => return Ok(Some(0)),
         KeyCode::Esc => agent.as_deref_mut().expect("live session").interrupt()?,
-        KeyCode::Tab if agent.is_some() => view.response_view = !view.response_view,
+        KeyCode::Tab if agent.is_some() => {
+            view.response_view = !view.response_view;
+            view.conversation_for_remote = false;
+        }
         KeyCode::Enter if agent.as_deref().is_some_and(|live| live.ready()) => {
             view.composing = true
         }

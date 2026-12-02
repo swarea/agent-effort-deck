@@ -40,7 +40,7 @@ pub enum Palette {
     Monochrome,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum GaugeStyle {
     #[default]
@@ -49,7 +49,7 @@ pub enum GaugeStyle {
     Horizontal,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum GaugeFill {
     #[default]
@@ -74,7 +74,7 @@ pub enum View {
     Instrument,
 }
 
-#[derive(Clone, Copy, Default, Deserialize)]
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Motion {
     #[default]
