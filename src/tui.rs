@@ -1841,6 +1841,7 @@ pub fn run(
                     drain,
                 );
                 clock = at;
+                let kind = instrument.kind();
                 if from_remote {
                     dispatch_remote(
                         input,
@@ -1850,6 +1851,7 @@ pub fn run(
                         &mut remote,
                         &remote_controls,
                     );
+                    release_on_switch(kind, &instrument, &mut view, &mut remote);
                     continue;
                 }
                 if let Some(code) = dispatch(
@@ -1864,6 +1866,7 @@ pub fn run(
                     quit = Some(code);
                     break;
                 }
+                release_on_switch(kind, &instrument, &mut view, &mut remote);
             }
             if let Some(code) = quit {
                 break code;
@@ -2444,12 +2447,31 @@ fn hand_speed(trail: &mut VecDeque<(Instant, u16)>, span: f64) -> f64 {
     {
         trail.pop_front();
     }
-    let (from, start) = trail[0];
+    let (mut from, start) = trail[0];
+    // A pointer held still before it moves is not a slow hand: measure from
+    // just before the first movement in the trail.
+    if let Some(&(moved, _)) = trail.get(1)
+        && moved.saturating_duration_since(from) > HAND_WINDOW
+    {
+        from = moved.checked_sub(SHORTEST_HAND_SPAN).unwrap_or(moved);
+    }
     let seconds = now
         .saturating_duration_since(from)
         .max(SHORTEST_HAND_SPAN)
         .as_secs_f64();
     (f64::from(column) - f64::from(start)) / span / seconds
+}
+
+/// After a switch from either pane, a drag or held key in either pane ends:
+/// it was aimed at the old mechanism.
+fn release_on_switch(before: Kind, instrument: &Instrument, local: &mut View, remote: &mut View) {
+    if instrument.kind() != before {
+        for view in [local, remote] {
+            view.crank = None;
+            view.trail.clear();
+            view.last_key = None;
+        }
+    }
 }
 
 /// How long a first F5 waits for the second when stored supply would be lost.
@@ -2510,17 +2532,32 @@ mod tests {
     fn hand_speed_does_not_depend_on_how_a_drag_is_reported() {
         let start = Instant::now();
         let at = |ms: u64| start + Duration::from_millis(ms);
-        // 24 cells in 240 ms, reported cell by cell or as two batches.
+        // 24 cells in 240 ms, reported cell by cell or in batches of six.
         let mut cells = VecDeque::from([(at(0), 0u16)]);
         let mut per_cell = 0.0;
         for cell in 1..=24u16 {
             cells.push_back((at(u64::from(cell) * 10), cell));
             per_cell = hand_speed(&mut cells, 24.0);
         }
-        let mut batches = VecDeque::from([(at(0), 0u16), (at(120), 12), (at(240), 24)]);
-        let batched = hand_speed(&mut batches, 24.0);
+        let mut batches = VecDeque::from([(at(0), 0u16)]);
+        let mut batched = 0.0;
+        for batch in 1..=4u16 {
+            batches.push_back((at(u64::from(batch) * 60), batch * 6));
+            batched = hand_speed(&mut batches, 24.0);
+        }
         assert!((per_cell - 100.0 / 24.0).abs() < 0.01, "{per_cell}");
         assert!((batched - per_cell).abs() < 0.5, "{batched} {per_cell}");
+        // Holding the pointer still before a flick does not slow the flick.
+        let mut held = VecDeque::from([(at(0), 0u16), (at(1000), 12), (at(1060), 24)]);
+        assert!(
+            hand_speed(&mut held, 24.0) > 10.0,
+            "{}",
+            hand_speed(&mut held, 24.0)
+        );
+        // A slow drag reported every 50 ms keeps its slow speed.
+        let mut slow = VecDeque::from([(at(0), 0u16), (at(50), 1), (at(100), 2), (at(150), 3)]);
+        let slow_speed = hand_speed(&mut slow, 24.0);
+        assert!((slow_speed - 20.0 / 24.0).abs() < 0.05, "{slow_speed}");
         // A burst of reports microseconds apart is not a faster hand.
         let mut burst = VecDeque::from([(at(0), 0u16), (at(0), 5)]);
         assert!(hand_speed(&mut burst, 24.0) <= 5.0 / 24.0 / 0.016 + 1e-9);

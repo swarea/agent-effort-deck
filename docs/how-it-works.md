@@ -327,7 +327,8 @@ owning AED closes, the controller waits for the session to reopen, for
 example with `aed run HOST --resume ID`, and pairs again.
 
 Remote input reaches the instrument only: strokes, logs, winding,
-dragging, the damper and the gauge fill. Prompts, approvals,
+dragging, the damper, the gauge fill and switching the instrument, which
+discards what the current one stores. Prompts, approvals,
 interruption and closing the session stay on the owning terminal. A
 pending approval is shown in the controller but decided in the owning
 pane. When the controller leaves or loses focus, a drag or held key ends.
@@ -336,8 +337,14 @@ The managed agent runs as the same operating system user and could reach
 the socket through its shell. Every connection therefore has to enter a
 six-digit code that the owning pane shows for it. A code is created only
 when a connection asks to pair, so reading descriptions shows none. A
-wrong code closes the connection and the socket refuses connections for
-a second. One controller is connected at a time. A connection that has
+code that arrives within 1.5 seconds of being shown counts as wrong,
+because it was not read in the owning pane; the controller holds a code
+typed that quickly until it can be sent. A wrong code closes the
+connection, and the socket then refuses connections for one second,
+doubling with each further wrong code up to about a minute, so codes
+cannot be guessed at speed without a stream of new codes appearing in
+the owning pane. One controller is connected at a time; a connection
+that has only read the description gives way to a new one. A connection that has
 not asked to pair within ten seconds, or a pairing left unfinished for
 90, is closed, and the owner accepts at most four connections per pass of
 its loop. Pairing shows that someone could read the owning pane.

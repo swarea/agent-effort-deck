@@ -42,8 +42,13 @@ const OWNER_LIMIT: usize = 4 * 1024 * 1024;
 const HELLO_TIME: Duration = Duration::from_secs(10);
 const PAIRING_TIME: Duration = Duration::from_secs(90);
 /// After a wrong code, connections are refused for a moment, so codes
-/// cannot be tried quickly.
+/// cannot be tried quickly. Each further wrong code doubles the wait, up to
+/// `RETRY_DELAY * 2^RETRY_DOUBLINGS`.
 const RETRY_DELAY: Duration = Duration::from_secs(1);
+const RETRY_DOUBLINGS: u32 = 6;
+/// A code entered sooner than a person could read it in one pane and type
+/// it in another was not read there.
+const SHORTEST_ENTRY: Duration = Duration::from_millis(1500);
 /// Connections accepted per pass of the owner's loop.
 const ACCEPTS_PER_POLL: usize = 4;
 const MISMATCH: &str = "That code does not match.";
@@ -229,6 +234,8 @@ pub struct Server {
     description: Value,
     peer: Option<Peer>,
     refuse_until: Option<Instant>,
+    /// Wrong codes since the last successful pairing.
+    failures: u32,
 }
 
 #[cfg(unix)]
@@ -271,6 +278,7 @@ impl Server {
             description,
             peer: None,
             refuse_until: None,
+            failures: 0,
         })
     }
 
@@ -301,21 +309,21 @@ impl Server {
         self.peer.as_mut()?.preferences.take()
     }
 
-    fn admit(&mut self, stream: UnixStream, now: Instant) {
+    fn admit(&mut self, stream: UnixStream, now: Instant, events: &mut Vec<(Event, Instant)>) {
         let Ok(mut wire) = Wire::new(stream, CONTROLLER_LIMIT) else {
             return;
         };
-        // A connection that has already gone, such as a finished discovery
-        // probe, must not turn this one away.
-        if let Some(peer) = &mut self.peer
-            && !matches!(peer.wire.fill(), Ok(true))
-        {
-            self.peer = None;
+        // Settle the current connection first: one that has just left, such
+        // as a finished discovery probe, must not turn this one away, and
+        // what it sent before leaving still counts.
+        self.read_peer(now, events);
+        // A connection that has only read the description gives way.
+        if let Some(peer) = self.peer.take_if(|peer| peer.stage == Stage::Hello) {
+            let mut wire = peer.wire;
+            wire.send(&json!({ "closed": BUSY }));
+            let _ = wire.flush();
         }
-        let busy = self
-            .peer
-            .as_ref()
-            .is_some_and(|peer| peer.stage != Stage::Hello);
+        let busy = self.peer.is_some();
         let mut hello = self.description.clone();
         hello["busy"] = json!(busy);
         wire.send(&json!({ "hello": hello }));
@@ -357,7 +365,7 @@ impl Server {
             let Ok((stream, _)) = self.listener.accept() else {
                 break;
             };
-            self.admit(stream, now);
+            self.admit(stream, now, &mut events);
         }
         events
     }
@@ -366,10 +374,12 @@ impl Server {
         let Some(peer) = &mut self.peer else {
             return;
         };
-        let mut open = peer.wire.fill().unwrap_or(false);
-        while open && let Some(message) = peer.wire.next() {
+        // Messages that arrived with the end of the stream still count.
+        let open = peer.wire.fill().unwrap_or(false);
+        let mut closing = false;
+        while !closing && let Some(message) = peer.wire.next() {
             if message["detach"] == true {
-                open = false;
+                closing = true;
                 continue;
             }
             match &peer.stage {
@@ -380,18 +390,22 @@ impl Server {
                         peer.stage = Stage::Pairing(code);
                         peer.since = now;
                     } else {
-                        open = false;
+                        closing = true;
                     }
                     continue;
                 }
                 Stage::Pairing(code) => {
-                    if message["pair"].as_str() == Some(code.as_str()) {
+                    let read = now.saturating_duration_since(peer.since) >= SHORTEST_ENTRY;
+                    if read && message["pair"].as_str() == Some(code.as_str()) {
                         peer.stage = Stage::Paired;
                         peer.wire.send(&json!({"paired": true}));
+                        self.failures = 0;
                     } else {
                         peer.wire.send(&json!({ "closed": MISMATCH }));
-                        self.refuse_until = Some(now + RETRY_DELAY);
-                        open = false;
+                        let doublings = self.failures.min(RETRY_DOUBLINGS);
+                        self.refuse_until = Some(now + RETRY_DELAY * 2u32.pow(doublings));
+                        self.failures = self.failures.saturating_add(1);
+                        closing = true;
                     }
                     continue;
                 }
@@ -429,7 +443,7 @@ impl Server {
         if expired {
             peer.wire.send(&json!({ "closed": EXPIRED }));
         }
-        if peer.wire.flush().is_err() || !open || expired {
+        if peer.wire.flush().is_err() || !open || closing || expired {
             if peer.stage == Stage::Paired {
                 // A drag or held key in the controller ends with it.
                 events.push((Event::FocusLost, now));
@@ -694,6 +708,9 @@ pub fn run(selector: Option<&str>, appearance: &Appearance, mouse: bool) -> Resu
         let mut notice = String::new();
         let mut sent_size = None;
         let mut ever_paired = false;
+        // A code typed quickly waits until the owner will accept it.
+        let mut requested_at = Instant::now();
+        let mut typed: Option<String> = None;
         loop {
             if let Some(code) = signals.exit_code() {
                 return Ok(code);
@@ -720,6 +737,8 @@ pub fn run(selector: Option<&str>, appearance: &Appearance, mouse: bool) -> Resu
                         if hello["busy"] != true {
                             connection.send(&json!({"pair": "request"}));
                             link = Link::Pairing;
+                            requested_at = Instant::now();
+                            typed = None;
                         }
                     } else if let Some(reason) = message["closed"].as_str() {
                         closed = Some(reason.replace(char::is_control, " "));
@@ -735,6 +754,12 @@ pub fn run(selector: Option<&str>, appearance: &Appearance, mouse: bool) -> Resu
                         let lines = lines.into_iter().map(Line::sanitized).collect();
                         screen.draw(size, lines)?;
                     }
+                }
+                if link == Link::Pairing
+                    && requested_at.elapsed() >= SHORTEST_ENTRY + Duration::from_millis(100)
+                    && let Some(code) = typed.take()
+                {
+                    connection.send(&json!({ "pair": code }));
                 }
                 if link == Link::Paired && sent_size != Some(size) {
                     connection.send(&json!({
@@ -838,8 +863,8 @@ pub fn run(selector: Option<&str>, appearance: &Appearance, mouse: bool) -> Resu
                                 }
                                 _ => {}
                             }
-                            if entered.len() == 6 {
-                                connection.send(&json!({ "pair": entered }));
+                            if entered.len() == 6 && typed.is_none() {
+                                typed = Some(entered.clone());
                                 notice.clear();
                             }
                         }
@@ -951,6 +976,73 @@ mod tests {
         assert!(encode(&quit, 0, (40, 16)).is_none());
     }
 
+    fn server(name: &str) -> (Server, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("aed-control-{}-{name}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.control");
+        let _ = fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = Server {
+            listener,
+            path: path.clone(),
+            description: json!({}),
+            peer: None,
+            refuse_until: None,
+            failures: 0,
+        };
+        (server, dir)
+    }
+
+    #[test]
+    fn a_code_sent_before_it_could_be_read_is_refused_and_refusals_grow() {
+        let (mut server, dir) = server("guess");
+        let start = Instant::now();
+        let mut waits = Vec::new();
+        for attempt in 0..3u64 {
+            let now = start + Duration::from_secs(200 * attempt);
+            let (owner_end, mut prober) = UnixStream::pair().unwrap();
+            let mut peer = peer(owner_end);
+            peer.stage = Stage::Hello;
+            server.peer = Some(peer);
+            writeln!(prober, "{}", json!({"pair": "request"})).unwrap();
+            server.poll(now);
+            let Some(Peer {
+                stage: Stage::Pairing(code),
+                ..
+            }) = &server.peer
+            else {
+                panic!("pairing did not start");
+            };
+            // Even the right code, sent at once, was not read in the owning pane.
+            writeln!(prober, "{}", json!({ "pair": code })).unwrap();
+            server.poll(now);
+            assert!(server.peer.is_none());
+            waits.push(server.refuse_until.unwrap() - now);
+        }
+        assert_eq!(waits, [1, 2, 4].map(Duration::from_secs));
+        drop(server);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn input_sent_just_before_leaving_still_counts() {
+        let (mut server, dir) = server("leave");
+        let (owner_end, mut controller) = UnixStream::pair().unwrap();
+        server.peer = Some(peer(owner_end));
+        writeln!(controller, "{}", json!({"key": "space", "t": 1})).unwrap();
+        writeln!(controller, "{}", json!({"detach": true})).unwrap();
+        drop(controller);
+        let events = server.poll(Instant::now());
+        assert!(matches!(
+            events.as_slice(),
+            [(Event::Key(_), _), (Event::FocusLost, _)]
+        ));
+        assert!(server.peer.is_none());
+        drop(server);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_click_aimed_at_another_layout_size_is_dropped() {
         let dir = std::env::temp_dir().join(format!("aed-control-{}", std::process::id()));
@@ -965,6 +1057,7 @@ mod tests {
             description: json!({}),
             peer: None,
             refuse_until: None,
+            failures: 0,
         };
         let (owner_end, mut controller) = UnixStream::pair().unwrap();
         server.peer = Some(peer(owner_end));
