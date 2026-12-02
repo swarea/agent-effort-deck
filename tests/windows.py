@@ -82,7 +82,7 @@ class Terminal:
     def finish(self, expected):
         def done():
             self.read()
-            return not self.pty.isalive()
+            return not self.pty.pty.isalive()
         wait_for(done, "AED did not exit", 15)
         while self.read():
             pass

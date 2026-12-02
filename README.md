@@ -20,7 +20,8 @@ smaller model. Your interaction changes what the agent actually runs on.
 
 > **Status: unreleased (0.1.0).** There is no release or package yet; build
 > from a checkout. Verified on Linux and WSL2 with Claude Code 2.1.330–2.1.333
-> and Codex CLI 0.172.0. Not verified on macOS or native Windows terminals.
+> and Codex CLI 0.172.0. Native Windows ConPTY has been tested with a
+> Codex fixture. See the platform evidence below for scope.
 > **Pi support is experimental:** it is tested against protocol fixtures and
 > was run with the real Pi 1.7.0 binary against a local stand-in for a
 > provider, never with a real model.
@@ -45,6 +46,16 @@ one name.
 `aed demo --initial 10 --cycle 15 --grace 5` reaches the critical state
 quickly. `aed --help` lists every option. To remove AED, run
 `cargo uninstall agent-effort-deck`.
+
+### Try storing charge for later
+
+Start with `aed demo --instrument accumulator --initial 45 --cycle 60 --grace 8`.
+Make several spacebar strokes with the valve shut. Watch the tank fill
+while the deck keeps draining. At **CRITICAL**, press **D** to open the
+valve and see whether the stored supply can recover the deck before it
+downgrades. Shut the valve as soon as you recover to hold the remainder.
+Repeat with Pump using the same starting charge and timing to feel the
+difference between immediate supply and deciding when to release it.
 
 ## Instruments
 

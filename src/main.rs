@@ -609,7 +609,7 @@ fn run() -> Result<i32> {
             // closed it between selection and acquisition.
             let record = store::find(name, Some(&record.native_id), &cwd, environment)?;
             ensure!(
-                record.cwd == cwd,
+                platform::same_directory(&record.cwd, &cwd),
                 "session {} belongs to {}; resume it from there",
                 record.native_id,
                 record.cwd.display()

@@ -241,7 +241,8 @@ pub struct Session {
     /// The conversation: earlier turns, then the current one from
     /// `turn_start`. Each turn opens with the prompt and records the agent's
     /// messages and the tools it started.
-    pub output: String,
+    output: String,
+    output_revision: u64,
     message_start: usize,
     turn_start: usize,
     pub turn_result: Option<String>,
@@ -295,6 +296,7 @@ impl Session {
     }
 
     pub fn append_output(&mut self, text: &str) {
+        self.output_revision += 1;
         self.output.push_str(text);
         if self.output.len() > 128 * 1024 {
             let mut keep_from = self.output.len() - 96 * 1024;
@@ -305,6 +307,10 @@ impl Session {
             self.message_start = self.message_start.saturating_sub(keep_from);
             self.turn_start = self.turn_start.saturating_sub(keep_from);
         }
+    }
+
+    pub fn output(&self) -> (&str, u64) {
+        (&self.output, self.output_revision)
     }
 
     /// Where the current turn begins in `output`.

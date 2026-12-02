@@ -548,6 +548,7 @@ struct View {
     provider_view: bool,
     provider_scroll: usize,
     response_view: bool,
+    conversation: ConversationRows,
     scroll: usize,
     approval_scroll: usize,
     last_stroke: Option<Instant>,
@@ -1273,7 +1274,7 @@ fn response(
     frame: &mut Frame,
     agent: &Live,
     deck: &Deck,
-    view: &View,
+    view: &mut View,
     width: usize,
     height: usize,
 ) {
@@ -1416,7 +1417,7 @@ fn response(
     let keep_footer = room.min(footer.len());
     let output_rows = room - keep_footer;
     if output_rows > 0 {
-        let rows = conversation(agent.ui(), width);
+        let rows = view.conversation.get(agent.ui(), width);
         let scroll = view.scroll.min(rows.len().saturating_sub(output_rows));
         let end = rows.len().saturating_sub(scroll);
         let start = end.saturating_sub(output_rows);
@@ -1444,13 +1445,32 @@ fn response(
     frame.lines.extend(footer.into_iter().skip(trim));
 }
 
+/// Reuse wrapped text while only the instrument or terminal status changes.
+#[derive(Default)]
+struct ConversationRows {
+    width: usize,
+    revision: u64,
+    rows: Vec<Line>,
+}
+
+impl ConversationRows {
+    fn get(&mut self, ui: &crate::session::Session, width: usize) -> &[Line] {
+        let (output, revision) = ui.output();
+        if self.width != width || self.revision != revision {
+            self.rows = conversation(output, ui.turn_start(), width);
+            self.width = width;
+            self.revision = revision;
+        }
+        &self.rows
+    }
+}
+
 /// The conversation as display rows: earlier turns dimmed, the current
 /// turn in full, the operator's prompts bright, tool lines quiet and
 /// fenced code set off with a bar and left unwrapped where it fits.
-fn conversation(ui: &crate::session::Session, width: usize) -> Vec<Line> {
+fn conversation(output: &str, turn_start: usize, width: usize) -> Vec<Line> {
     use crate::session::{APPROVED_MARK, DECLINED_MARK, END_MARK, PROMPT_MARK, TOOL_MARK};
-    let output = &ui.output;
-    let mut split = ui.turn_start().min(output.len());
+    let mut split = turn_start.min(output.len());
     while !output.is_char_boundary(split) {
         split -= 1;
     }
@@ -1567,7 +1587,7 @@ fn layout(
     deck: &Deck,
     gauge: &Gauge,
     agent: Option<&Live>,
-    view: &View,
+    view: &mut View,
     size: (u16, u16),
     animate: bool,
 ) -> Frame {
@@ -1637,6 +1657,17 @@ fn layout(
             }
         }
         frame.lines.push(Line::new(tone, status));
+        if let Instrument::Accumulator { valve_open, .. } = gauge.instrument {
+            let label = if *valve_open {
+                "Valve open"
+            } else {
+                "Valve shut"
+            };
+            frame.lines.push(Line::new(
+                Tone::Quiet,
+                hints(view, &[(&[Action::Secondary], label)]),
+            ));
+        }
     } else {
         let room = height - 1;
         let side_by_side = agent.is_some() && !view.instrument_focus && width >= 86;
@@ -2302,7 +2333,7 @@ pub fn run(
                 && view
                     .last_stroke
                     .is_some_and(|stroke| stroke.elapsed() < Duration::from_millis(165));
-            let frame = layout(&deck, &gauge, agent.as_deref(), &view, size, animate);
+            let frame = layout(&deck, &gauge, agent.as_deref(), &mut view, size, animate);
             screen.draw(size, frame.lines)?;
             controls = frame.controls;
             if let Some(server) = &mut control
@@ -2322,7 +2353,7 @@ pub fn run(
                     &deck,
                     &gauge,
                     agent.as_deref(),
-                    &remote,
+                    &mut remote,
                     remote_size,
                     animate,
                 );
@@ -3121,7 +3152,8 @@ mod tests {
         ui.begin_turn("now the mean");
         ui.append_output("Partly don");
         ui.end_turn("interrupted");
-        let rows = conversation(&ui, 40);
+        let mut conversation = ConversationRows::default();
+        let rows = conversation.get(&ui, 40);
         let text: Vec<String> = rows
             .iter()
             .map(|line| line.0.iter().map(|(_, text)| text.as_str()).collect())

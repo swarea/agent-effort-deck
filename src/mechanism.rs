@@ -554,13 +554,15 @@ fn accumulator(
             outpaces(output_per_second, scene.drain_per_second),
             format!("out {output_per_second:.1}/s"),
         )
+    } else if valve_open {
+        Line::new(Tone::Quiet, "open")
     } else if stored_percent > 0.05 {
         Line::new(
             Tone::Quiet,
             format!("shut · leaks {:.1}/s", stored_percent / leak_seconds),
         )
     } else {
-        Line::new(Tone::Quiet, if valve_open { "open" } else { "shut" })
+        Line::new(Tone::Quiet, "shut")
     };
     let mut rows = vec![
         Line::new(Tone::Quiet, format!("┌{}┐", "─".repeat(inside))),

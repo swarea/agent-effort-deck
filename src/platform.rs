@@ -1,7 +1,11 @@
 //! Platform defaults and small OS operations shared by the session and config stores.
 
 use anyhow::{Context, Result};
-use std::{fs::File, io, path::PathBuf};
+use std::{
+    fs::File,
+    io,
+    path::{Path, PathBuf},
+};
 
 pub fn env_path(name: &str) -> Option<PathBuf> {
     std::env::var_os(name)
@@ -16,6 +20,17 @@ pub fn home() -> Result<PathBuf> {
         .context("user profile is unavailable");
     #[cfg(unix)]
     env_path("HOME").context("HOME is not set")
+}
+
+pub fn same_directory(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    #[cfg(windows)]
+    if let (Ok(left), Ok(right)) = (left.canonicalize(), right.canonicalize()) {
+        return left == right;
+    }
+    false
 }
 
 #[cfg(windows)]

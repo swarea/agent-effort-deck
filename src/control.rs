@@ -581,7 +581,8 @@ impl Instance {
         let host = crate::Host::parse(&self.host).unwrap_or(crate::Host::Codex);
         let cwd = std::env::current_dir().ok();
         let environment = host.environment(None).ok();
-        cwd.is_some_and(|cwd| self.hello["cwd"] == json!(cwd))
+        cwd.zip(self.hello["cwd"].as_str())
+            .is_some_and(|(cwd, owner)| crate::platform::same_directory(&cwd, owner.as_ref()))
             && environment.is_some_and(|environment| {
                 self.hello["environment"] == serde_json::to_value(environment).unwrap_or_default()
             })

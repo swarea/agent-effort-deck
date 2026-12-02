@@ -265,7 +265,7 @@ pub fn find(
         }
         None => list()?.into_iter().find(|record| {
             record.host == host
-                && record.cwd == cwd
+                && platform::same_directory(&record.cwd, cwd)
                 && record.environment.as_ref() == Some(environment)
         }),
     };

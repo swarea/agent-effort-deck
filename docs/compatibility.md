@@ -77,8 +77,14 @@ with a local stand-in in place of the provider (see the dated entry).
 | Terminals without it | Tested (70 ms repeat heuristic) |
 | Static Linux archive (`x86_64-unknown-linux-musl`) | Tested by `scripts/package.sh`: runs outside the checkout with an empty environment |
 | Static Linux archive (`aarch64-unknown-linux-musl`) | Cross-built and packaged; not run |
-| macOS ARM64, Windows x64 MSVC | Rust 1.88 cross-target checks |
-| Operating from another pane (`aed control`) | Observed on Linux with Unix sockets. Windows uses local named pipes. |
+| macOS ARM64, Windows x64 and ARM64 MSVC | Rust 1.88 cross-target checks |
+| Windows 11 x64, GNU build | Four native ConPTY fixtures passed. Covered the demo, a managed Codex fixture through an npm-style shim, and process and controller lifecycle. |
+| Operating from another pane (`aed control`) | Observed on Linux with Unix sockets. Tested on Windows with named-pipe discovery, pairing, strokes, detach and reconnect. |
+
+The native Windows job owns the host before AED resumes its initial
+thread. A forced AED termination between suspended process creation and
+job assignment can leave a suspended host. The crash fixture exercises
+cleanup after the host has launched.
 
 Whether a held key in a particular outer terminal arrives as repeat events
 through Herdr has not been checked by hand.
