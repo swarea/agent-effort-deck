@@ -228,14 +228,20 @@ Pi's built-in MCP support is an extension too and is not loaded.
   `get_state`. Only `get_state` confirms: Pi clamps an unsupported level
   without an error. AED then shows the level Pi applied and holds the
   request as refused until the deck moves on. Pi uses the settings from
-  its next model request, also inside a running run. A request that
-  starts between the two commands runs on the new model with the level
-  Pi chose for the switch.
+  its next model request, also inside a running run. Pi reads model and
+  level when a request starts, and a request starting between the two
+  commands would run on the new model with the level Pi picks for the
+  switch, which depends on the user's Pi settings. So the extension asks
+  AED at the start of every model request, and AED answers once no change
+  is in flight: a request that would fall in the gap waits until the
+  whole target is confirmed. If AED does not answer within 15 seconds the
+  request goes ahead, and its recorded level shows what it used.
 - **Drift.** AED reads `get_state` again after every run, and whenever Pi
   reports a thinking level change that AED did not ask for.
 - **Approvals.** The extension asks AED before every tool call except
   Pi's `read` and `ls` on paths that resolve, through symbolic links,
-  inside the working directory. `grep` and `find` are asked about too,
+  inside the working directory; a path that does not resolve, such as a
+  missing file or a dangling link, is asked about. `grep` and `find` are asked about too,
   since Pi may download a search tool for them. A decline, an abort, an
   extension error or a request outside a run blocks the call.
 - **Instructions.** The extension adds AED's instructions to the system
@@ -245,8 +251,9 @@ Pi's built-in MCP support is an extension too and is not loaded.
   pending approval itself.
 - **Observation.** Each assistant message records the `provider/model`
   and thinking level Pi used for it, and `responseModel` when the provider
-  reported its own model name. AED shows the first as the served model,
-  flags it when it differs from the confirmed model after the first
+  reported its own model name. AED shows the first as the served model
+  and records the level, and flags either when it differs from the
+  confirmed settings after the first
   response following a change, and shows the provider's name separately
   in the details view without comparing the two. Usage is kept as Pi
   reports it: `message.usage` for the latest response and

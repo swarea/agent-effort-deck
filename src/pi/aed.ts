@@ -20,7 +20,7 @@ import { realpathSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
 import { Type } from "typebox";
 
-const PROTOCOL = 1;
+const PROTOCOL = 2;
 const STATUS_DESCRIPTION: string = __AED_STATUS_DESCRIPTION__;
 const REQUEST_DESCRIPTION: string = __AED_REQUEST_DESCRIPTION__;
 /** AED's instructions, appended to the system prompt of every run. Pi's own
@@ -33,21 +33,20 @@ const AED_TOOLS = new Set(["aed_status", "aed_request_resources"]);
  * grep and find, which can download a search tool when it is missing. */
 const READ_ONLY = new Set(["read", "ls"]);
 
-/** Whether a read stays in the working directory, following symbolic links. */
+/** Whether a read stays in the working directory, following symbolic links.
+ * A path that cannot be resolved, such as a missing file or a dangling link,
+ * is not known to stay inside, so it needs the operator. */
 function inWorkingDirectory(input: unknown, cwd: string): boolean {
 	const raw = (input as { path?: unknown } | undefined)?.path;
 	const target = typeof raw === "string" ? raw.replace(/^@/, "") : ".";
 	if (target.startsWith("~")) return false;
-	const real = (path: string): string => {
-		try {
-			return realpathSync(path);
-		} catch {
-			return resolve(path);
-		}
-	};
-	const root = real(cwd);
-	const inside = relative(root, real(resolve(cwd, target)));
-	return inside === "" || (!inside.startsWith("..") && !isAbsolute(inside));
+	try {
+		const root = realpathSync(cwd);
+		const inside = relative(root, realpathSync(resolve(cwd, target)));
+		return inside === "" || (!inside.startsWith("..") && !isAbsolute(inside));
+	} catch {
+		return false;
+	}
 }
 
 type Answer = { ok: boolean; text: string };
@@ -124,6 +123,18 @@ export default function aed(pi: ExtensionAPI) {
 		);
 		if (approved === true) return undefined;
 		return { block: true, reason: "Declined by the AED operator." };
+	});
+
+	// Each model request waits for AED: Pi takes the model and the thinking
+	// level in separate commands and reads both when a request starts, so a
+	// request between the two would run on half a change. AED answers at
+	// once unless a change is in flight. Without an answer the request goes
+	// ahead after the timeout, and AED sees what it used.
+	pi.on("turn_start", async (_event, ctx) => {
+		await ctx.ui.input("aed:turn", JSON.stringify({ protocol: PROTOCOL }), {
+			signal: ctx.signal,
+			timeout: 15_000,
+		});
 	});
 
 	pi.on("before_agent_start", async (event) => ({

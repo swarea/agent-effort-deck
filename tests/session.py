@@ -452,7 +452,7 @@ def pi_fixture():
 
     if scenario != "noext":
         ui("setStatus", statusKey="aed", statusText=json.dumps({
-            "protocol": 1, "event": "ready", "version": "1.7.0-fixture", "sessionId": session_id,
+            "protocol": 2, "event": "ready", "version": "1.7.0-fixture", "sessionId": session_id,
             "tools": ["read", "bash", "edit", "write", "aed_status", "aed_request_resources"]}))
     ui("notify", message="fire and forget", notifyType="info")
 
@@ -508,6 +508,16 @@ def pi_fixture():
     emit(type="agent_start")
     emit(type="turn_start")
 
+    def turn():
+        """The extension asks before a model request starts."""
+        return ui("input", title="aed:turn", placeholder=json.dumps({"protocol": 2}),
+                  timeout=15000)
+
+    # Nothing is changing, so AED lets the request go at once.
+    first = turn()
+    answer = read("extension_ui_response")
+    assert (answer["id"], answer["value"]) == (first, "go"), answer
+
     def reply(content, stop, served):
         provider, model = state["model"].split("/")
         message = {"role": "assistant", "content": content, "api": "openai-completions",
@@ -521,7 +531,7 @@ def pi_fixture():
         emit(type="message_end", message=message)
 
     def ask(tool, arguments=None):
-        payload = {"protocol": 1, "toolCallId": "call-0"}
+        payload = {"protocol": 2, "toolCallId": "call-0"}
         if arguments is not None:
             payload["arguments"] = arguments
         request_id = ui("input", title=f"aed:{tool}", placeholder=json.dumps(payload),
@@ -551,25 +561,33 @@ def pi_fixture():
 
     def approval(command):
         request_id = ui("confirm", title="aed:approve", message=json.dumps({
-            "protocol": 1, "toolCallId": "call-1", "toolName": "bash",
+            "protocol": 2, "toolCallId": "call-1", "toolName": "bash",
             "input": {"command": command}}))
         answer = read("extension_ui_response")
         assert answer["id"] == request_id, answer
         return answer
 
     assert approval("printf fixture-only")["confirmed"] is True
-    # The deck runs out of grace while the run works; Pi takes the new
-    # target between model requests.
-    set_model("fixture/small")
+    # The deck runs out of grace while the run works. A model request that
+    # starts while the change is half applied is held until AED has the
+    # whole target confirmed: AED must send the level and read the state
+    # before it answers.
+    cmd = read("set_model")
+    assert f"{cmd['provider']}/{cmd['modelId']}" == "fixture/small", cmd
+    state["model"] = "fixture/small"
+    respond(cmd, pi_model("fixture/small"))
+    held = turn()
     set_level("off")
     get_state()
+    answer = read("extension_ui_response")
+    assert (answer["id"], answer["value"]) == (held, "go"), answer
     emit(type="message_update", assistantMessageEvent={
         "type": "text_delta", "contentIndex": 0, "delta": "fixture first"})
     reply([{"type": "text", "text": "fixture first result"},
            {"type": "toolCall", "id": "call-2", "name": "bash", "arguments": {}}],
           "toolUse", "served-small")
     request_id = ui("confirm", title="aed:approve", message=json.dumps({
-        "protocol": 1, "toolCallId": "call-2", "toolName": "bash",
+        "protocol": 2, "toolCallId": "call-2", "toolName": "bash",
         "input": {"command": "sleep 60"}}))
     abort = read("abort")
     emit(type="tool_execution_end", toolCallId="call-2", toolName="bash", isError=True,

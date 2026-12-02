@@ -203,6 +203,9 @@ pub struct HostState {
     pub turn_settings: Option<Capability>,
     /// The model the host reported serving, when it reports one.
     pub observed_model: Option<String>,
+    /// The effort the host reported using, for hosts that report one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_effort: Option<String>,
     pub observation_count: u64,
     pub transition_rejected: bool,
     pub pending: bool,

@@ -399,3 +399,20 @@ model or real provider was contacted.
   A level Pi clamps was seen in Pi's RPC directly (`max` became `xhigh`)
   and under AED only in the fixture, because AED requests only levels Pi
   listed. Native Windows was not tried.
+
+### 2026-12-02 · Pi 1.7.0 · a model request between two settings commands
+
+- **Checked** with the real Pi 1.7.0 binary, offline, against a local
+  stand-in that answers slowly and over several model requests, and a
+  proxy that delayed `set_thinking_level` by 2.5 seconds. Before this
+  change, three model requests during a downgrade went out on the new
+  model with no reasoning effort while AED's target was `high`, and AED
+  showed no mismatch. With the extension holding each request until AED
+  confirms the whole target, the first request after the change waited
+  for the confirmation and went out on the new model at `high`, and a
+  later change to `medium` held its request the same way. The level Pi
+  picks for a model switch was seen to follow the user's Pi settings
+  (`defaultThinkingLevel` or a per-model level).
+- **Not available.** This machine has no Pi command on its path and no
+  Pi credentials, so no run with a real provider or model has been made.
+

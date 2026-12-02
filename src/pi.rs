@@ -38,7 +38,7 @@ pub fn environment(selected: Option<&Path>) -> Result<NativeEnvironment> {
 /// The extension's source. AED fills in the tool descriptions at launch.
 const EXTENSION: &str = include_str!("pi/aed.ts");
 /// The extension protocol this adapter speaks.
-const PROTOCOL: u64 = 1;
+const PROTOCOL: u64 = 2;
 const AED_TOOLS: [&str; 2] = ["aed_status", "aed_request_resources"];
 const NOTE: &str = "Pi applies settings from its next model request and confirms them through get_state. observed_model is the provider/model Pi recorded for each response. Effort as the provider executed it is not observable.";
 
@@ -299,6 +299,9 @@ pub struct Live {
     /// The prompt command waiting for Pi's response.
     starting: Option<(String, String)>,
     running: bool,
+    /// Model requests the extension is holding until a settings change is
+    /// confirmed, by their dialog IDs.
+    held_turns: Vec<Value>,
     queued: Option<String>,
     config: Option<Config>,
     requested: Option<Capability>,
@@ -368,6 +371,7 @@ impl Live {
             models: Vec::new(),
             starting: None,
             running: false,
+            held_turns: Vec::new(),
             queued: None,
             config: None,
             requested: None,
@@ -559,6 +563,18 @@ impl Live {
             );
             self.refused = Some(config.target);
         }
+        self.release_turns()
+    }
+
+    /// Lets held model requests go once no settings change is in flight.
+    fn release_turns(&mut self) -> Result<()> {
+        if self.config.is_some() {
+            return Ok(());
+        }
+        for id in std::mem::take(&mut self.held_turns) {
+            self.pipe
+                .send(json!({"type":"extension_ui_response","id":id,"value":"go"}))?;
+        }
         Ok(())
     }
 
@@ -723,6 +739,13 @@ impl Live {
                 }
                 Ok(())
             }
+            // Pi takes model and level in separate commands, and reads them
+            // when a model request starts; the extension holds each request
+            // here so none runs on half a change.
+            "input" if title == "aed:turn" => {
+                self.held_turns.push(id);
+                self.release_turns()
+            }
             "input"
                 if title
                     .strip_prefix("aed:")
@@ -792,11 +815,14 @@ impl Live {
             self.observation_count += 1;
             // The first response after a confirmation may have started before it.
             let settled = self.config.is_none() && self.calls_since_confirm >= 2;
-            let mismatch = observed.model != self.confirmed.model;
+            // Pi records the level each response used, so a response on the
+            // confirmed model at another level is a mismatch too.
+            let mismatch = observed.model != self.confirmed.model
+                || (!observed.effort.is_empty() && observed.effort != self.confirmed.effort);
             if mismatch && settled && !self.observed_mismatch {
                 self.ui.notice = format!(
-                    "Pi used {} while confirmed for {}.",
-                    observed.model, self.confirmed.model
+                    "Pi used {} / {} while confirmed for {} / {}.",
+                    observed.model, observed.effort, self.confirmed.model, self.confirmed.effort
                 );
             }
             self.observed_mismatch = mismatch && (settled || self.observed_mismatch);
@@ -936,6 +962,10 @@ impl Agent for Live {
                 .observed
                 .as_ref()
                 .map(|observed| observed.model.clone()),
+            observed_effort: self
+                .observed
+                .as_ref()
+                .map(|observed| observed.effort.clone()),
             observation_count: self.observation_count,
             transition_rejected: self.ui.rejected,
             pending: self.config.is_some() || self.confirmed != deck.target(),

@@ -986,6 +986,7 @@ impl Agent for Live {
             confirmed: self.confirmed.clone(),
             turn_settings: self.turn_settings.clone(),
             observed_model: self.reroute.clone(),
+            observed_effort: None,
             observation_count: self.observation_count,
             transition_rejected: self.ui.rejected,
             pending: self.turn_settings.as_ref().unwrap_or(&self.confirmed) != &deck.target(),
