@@ -571,6 +571,37 @@ Haiku deck, 10% initial charge, a 30-second cycle and a 3-second grace.
 
 ## Native host investigations
 
+### 2026-12-02 · More hosts, from source and offline binaries
+
+No adapter followed from these, except as noted, and no model call was
+made: each binary ran with an empty home, no credentials and a dead or
+stand-in endpoint. Versions are the latest releases on this date.
+
+- **Copilot CLI 1.0.119** (`copilot --headless --stdio`, JSON-RPC). The
+  most promising: it lists models with their efforts, sets both in one
+  request, reads them back, reports for each call the model and effort it
+  used and the provider's model name, takes client tools and answers
+  approvals, and a session can drop its delegation tools and allow only
+  chosen models. A model switch applies at the next turn yet answers
+  `applied` at once, it accepted an effort and a model it does not list,
+  and every method is marked experimental in a closed-source client.
+- **Kimi Code 2.8.1** (its own HTTP and WebSocket API). Sets model and
+  thinking per session from the next turn and can disable delegation, but
+  reports no model per response, accepted an unlisted level, and has no
+  way to add a client's tools to one session.
+- **Qwen Code 0.29.2, Goose 1.61.1, Mistral Vibe 3.2.0.** Each can set a
+  model and an effort level, but the agent or its configuration can
+  change the model outside the client (skills, prompt prefixes, fallback
+  models, subagents or agent profiles), and only Goose reports the model
+  each response used.
+- **Gemini CLI 0.72.0.** Not governable: setting a nonexistent model
+  succeeded, there is no effort control at run time, and its router can
+  replace an explicit model.
+- **ACP** (schema 1.35). The specification now leaves when a setting
+  applies to the agent, reports no model or effort per request, lets the
+  agent change its own options, and has no way to switch off subagents.
+  A host's ACP mode is therefore no substitute for its native interface.
+
 ### 2026-12-02 · OpenCode 2.4.1 · local provider stand-in
 
 - The native HTTP API changed model and named variant at the next
