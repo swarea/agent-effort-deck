@@ -131,6 +131,16 @@ def fixture():
         {"name": "multi_agent", "enabled": bool(os.getenv("AED_TEST_DELEGATION"))},
         {"name": "multi_agent_v2", "enabled": False},
     ])
+    if os.getenv("AED_TEST_CODEX_SHORT_TURN"):
+        turn = next_request("turn/start")
+        assert (turn["params"]["model"], turn["params"]["effort"]) == ("model-b", "extra")
+        assert turn["params"]["input"][0]["text"] == "fixture prompt"
+        result(turn, turn={"id": "turn-1"})
+        note("item/agentMessage/delta", turnId="turn-1", itemId="message-1",
+             delta="native fixture reply")
+        note("turn/completed", turn={"id": "turn-1", "status": "completed"})
+        assert not sys.stdin.read()
+        return
     if os.getenv("AED_TEST_DELEGATION") or preferred:
         assert not sys.stdin.read()
         return

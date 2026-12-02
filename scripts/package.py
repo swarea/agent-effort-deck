@@ -45,7 +45,9 @@ def pack(archive, name, files, executable, epoch):
                 entry.external_attr = (0o100755 if path == executable else 0o100644) << 16
                 bundle.writestr(entry, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
     else:
-        with archive.open("wb") as target, gzip.GzipFile(fileobj=target, mtime=0, filename="") as zipped:
+        with archive.open("wb") as target, gzip.GzipFile(
+            fileobj=target, mode="wb", mtime=0, filename=""
+        ) as zipped:
             with tarfile.open(fileobj=zipped, mode="w", format=tarfile.USTAR_FORMAT) as bundle:
                 for path, data in sorted(files.items()):
                     entry = tarfile.TarInfo(f"{name}/{path}")

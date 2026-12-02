@@ -118,8 +118,8 @@ class WindowsTests(unittest.TestCase):
         (native_home / "AGENTS.md").write_text("Fixture native instruction.\n", encoding="utf-8")
         self.events = self.root / "events.jsonl"
 
-    def open(self, *args, size=(30, 100), **env):
-        terminal = Terminal(args, {**self.env, **env}, self.cwd, size)
+    def open(self, *args, size=(30, 100), cwd=None, **env):
+        terminal = Terminal(args, {**self.env, **env}, cwd or self.cwd, size)
         self.addCleanup(terminal.close)
         return terminal
 
@@ -184,6 +184,31 @@ class WindowsTests(unittest.TestCase):
         owner.finish(1)
         child = int(marker.read_text())
         wait_for(lambda: process_exited(child), "job did not reap the descendant")
+
+    def test_record_resumes_from_the_same_windows_directory(self):
+        owner = self.open("run", "codex", "--instrument", "accumulator",
+                          AED_TEST_CODEX_PREFERRED="1", AED_TEST_CODEX_SHORT_TURN="1")
+        owner.expect("LIVE")
+        owner.send("\r")
+        owner.expect("Enter Send")
+        owner.send("fixture prompt")
+        owner.expect("fixture prompt")
+        owner.send("\r")
+        owner.expect("native fixture reply")
+        owner.send(" ")
+        owner.expect("PRESSURISING")
+        owner.send("q")
+        owner.finish(0)
+        record_file = self.home / "Local" / "aed" / "sessions" / "codex-thread-1.json"
+        record = json.loads(record_file.read_text(encoding="utf-8"))
+        self.assertEqual(record["instrument"], "accumulator")
+        self.assertGreater(record["instrument_state"]["stored_percent"], 0)
+        resumed = self.open("run", "codex", "--resume", "thread-1",
+                            cwd=self.cwd.with_name(self.cwd.name.upper()),
+                            AED_TEST_CODEX_PREFERRED="1", AED_TEST_CODEX_RESUME="1")
+        resumed.expect("VALVE SHUT")
+        resumed.send("q")
+        resumed.finish(0)
 
     def test_crash_releases_the_lock_and_kills_the_job(self):
         marker = self.root / "descendant"

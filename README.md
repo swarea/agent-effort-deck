@@ -41,8 +41,8 @@ aed
 
 The demo needs no account or agent. **Space** operates the instrument,
 **F5** switches mechanisms, and **Q** quits. Start directly on one with
-`aed demo --instrument stove|clockwork|flywheel|accumulator`, choosing
-one name.
+`aed demo --instrument stove`, or choose `clockwork`, `flywheel` or
+`accumulator`.
 `aed demo --initial 10 --cycle 15 --grace 5` reaches the critical state
 quickly. `aed --help` lists every option. To remove AED, run
 `cargo uninstall agent-effort-deck`.
