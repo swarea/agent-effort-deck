@@ -8,14 +8,15 @@ import json
 import os
 from pathlib import Path
 import re
-import select
 import signal
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+import warnings
 
 if os.name != "nt":
     import fcntl
@@ -626,6 +627,12 @@ def pi_fixture():
     assert not sys.stdin.read(), request_id
 
 
+# Each terminal's reader thread runs while the next one is forked. The child
+# only sets its size and environment before exec, so it takes no lock a
+# reader could hold.
+warnings.filterwarnings("ignore", r".*use of forkpty\(\) may lead to deadlocks",
+                        DeprecationWarning)
+
 # Seconds the pump's chamber takes to refill, with a margin: a stroke
 # after this delivers in full.
 PUMP_REFILL = 0.5
@@ -654,6 +661,14 @@ class Terminal:
             os.execv(BIN, [str(BIN), *args])
         self.raw = bytearray()
         self.checked = 0
+        self.closed = False
+        self.closing = False
+        self.arrived = threading.Condition()
+        # Read continuously, as a terminal emulator does. A pane left unread
+        # fills its pseudo-terminal's output buffer, which is small on
+        # macOS, and AED then waits in a write instead of working.
+        self.reader = threading.Thread(target=self._pump, daemon=True)
+        self.reader.start()
 
     def resize(self, rows, columns, fd=None):
         fcntl.ioctl(self.fd if fd is None else fd, termios.TIOCSWINSZ,
@@ -662,25 +677,35 @@ class Terminal:
     def send(self, data):
         os.write(self.fd, data)
 
-    def _read(self, timeout):
-        if not select.select([self.fd], [], [], timeout)[0]:
-            return
-        try:
-            data = os.read(self.fd, 65536)
-            if not data:
-                return False  # macOS reports a closed terminal as EOF, Linux as EIO.
-            self.raw.extend(data)
+    def _pump(self):
+        while not self.closing:
+            try:
+                data = os.read(self.fd, 65536)
+            except OSError:  # Linux reports a closed terminal as EIO.
+                data = b""
+            with self.arrived:
+                if not data:  # macOS reports it as EOF.
+                    self.closed = True
+                    self.arrived.notify_all()
+                    return
+                self.raw.extend(data)
+                self.arrived.notify_all()
             # Answer the keyboard protocol query as a terminal would.
             if b"\x1b[c" in data:
                 # "full" grants key event types (3); "partial", like some
                 # multiplexers, grants only disambiguation (1).
                 flags = {"full": b"\x1b[?3u", "partial": b"\x1b[?1u"}.get(self.kitty, b"")
-                os.write(self.fd, flags + b"\x1b[?62c")
-        except OSError as error:
-            if error.errno != errno.EIO:
-                raise
-            return False
-        return True
+                with contextlib.suppress(OSError):
+                    os.write(self.fd, flags + b"\x1b[?62c")
+
+    def _read(self, timeout):
+        """True when output arrives within the timeout, False once the terminal closed."""
+        with self.arrived:
+            size = len(self.raw)
+            self.arrived.wait_for(lambda: self.closed or len(self.raw) > size, timeout)
+            if len(self.raw) > size:
+                return True
+            return False if self.closed else None
 
     def threads(self):
         """What each thread of the AED process is doing, for a failure report."""
@@ -704,10 +729,9 @@ class Terminal:
                 return
             if self._read(0.05) is False:
                 break
-        # Unread output and blocked threads tell a stall from a lost input.
-        pending = select.select([self.fd], [], [], 0)[0] != []
+        # A closed terminal and blocked threads tell a stall from a lost input.
         raise AssertionError(f"Missing {needle!r} after {len(self.raw) - self.checked} new bytes "
-                             f"(more pending: {pending}); threads {self.threads()!r}; "
+                             f"(closed: {self.closed}); threads {self.threads()!r}; "
                              f"tail {ANSI.sub(b'', self.raw[-1200:])!r}")
 
     def prompt(self, text):
@@ -744,15 +768,32 @@ class Terminal:
         raise AssertionError(f"AED did not exit. Threads: {self.threads()!r}")
 
     def close(self):
+        if self.closing:
+            return
         if self.pid:
-            os.kill(self.pid, signal.SIGKILL)
-            os.waitpid(self.pid, 0)
-        # macOS can block closing a terminal while its output is unread.
-        os.set_blocking(self.fd, False)
-        with contextlib.suppress(OSError):
-            while os.read(self.fd, 65536):
-                pass
-        os.close(self.fd)
+            # Ask first, as a closing terminal would, so AED stops its own
+            # host. A killed AED leaves its host holding this terminal.
+            os.kill(self.pid, signal.SIGTERM)
+            deadline = time.monotonic() + 5
+            while self.pid and time.monotonic() < deadline:
+                with contextlib.suppress(OSError):
+                    self._read(0.05)
+                if os.waitpid(self.pid, os.WNOHANG)[0]:
+                    self.pid = None
+            if self.pid:
+                os.kill(self.pid, signal.SIGKILL)
+                os.waitpid(self.pid, 0)
+                self.pid = None
+        # The reader ends when the terminal closes. It stops before the
+        # descriptor is released, so it never reads a reused number.
+        self.reader.join(2)
+        self.closing = True
+        # macOS blocks closing a terminal another process still holds.
+        closing = threading.Thread(target=os.close, args=(self.fd,), daemon=True)
+        closing.start()
+        closing.join(5)
+        if closing.is_alive():
+            raise AssertionError("another process still holds the closed terminal")
 
 
 class SessionTests(unittest.TestCase):
@@ -764,7 +805,7 @@ class SessionTests(unittest.TestCase):
         self.addCleanup(faulthandler.cancel_dump_traceback_later)
         # macOS's per-user temporary directory is too long for the socket
         # paths these tests expect beside the session records.
-        base = "/tmp" if sys.platform == "darwin" else None
+        base = os.path.realpath("/tmp") if sys.platform == "darwin" else None
         self.tmp = self.enterContext(tempfile.TemporaryDirectory(dir=base))
         for host in ("codex", "claude", "pi"):
             Path(self.tmp, host).symlink_to(Path(__file__).resolve())
@@ -791,7 +832,9 @@ class SessionTests(unittest.TestCase):
 
     def read_events(self):
         """State lines of the event log, without its header."""
-        rows = [json.loads(row) for row in self.event_path.read_text().splitlines()]
+        # The last line may still be being written.
+        rows = [json.loads(row) for row in self.event_path.read_text().splitlines(True)
+                if row.endswith("\n")]
         return [row for row in rows if row.get("event") != "run"]
 
     def test_headless_and_terminal_restore(self):
@@ -1666,19 +1709,28 @@ class SessionTests(unittest.TestCase):
         terminal.finish(130)
 
     def test_a_paste_split_at_both_markers_then_enter_submits(self):
-        terminal = self.open("run", "codex", "--events", str(self.event_path), env=self.env)
-        terminal.expect("LIVE")
-        terminal.send(b"\r")
-        terminal.expect("Enter Send")
         # Both markers split just after their escape bytes; the Enter that
-        # follows the paste is a real key press.
-        terminal.send(b"\x1b")
-        time.sleep(0.01)
-        terminal.send(b"[200~first confidential prompt\x1b")
-        time.sleep(0.01)
-        terminal.send(b"[201~\r")
+        # follows the paste is a real key press. A terminal delivers such a
+        # split within microseconds. A busy machine can stretch the pause
+        # past AED's 50 ms window, which is a different input, so try again.
+        for attempt in range(3):
+            self.event_path.unlink(missing_ok=True)
+            terminal = self.open("run", "codex", "--events", str(self.event_path), env=self.env)
+            terminal.expect("LIVE")
+            terminal.send(b"\r")
+            terminal.expect("Enter Send")
+            gaps = []
+            for part in (b"\x1b", b"[200~first confidential prompt\x1b", b"[201~\r"):
+                if gaps:
+                    time.sleep(0.01)
+                gaps.append(time.monotonic())
+                terminal.send(part)
+            widest = max(b - a for a, b in zip(gaps, gaps[1:]))
+            if widest < 0.04:
+                break
+            terminal.close()
         terminal.expect("CODEX APPROVAL")
-        self.assertEqual(self.read_events()[-1]["state"]["strokes"], 0)
+        self.assertEqual(self.read_events()[-1]["state"]["strokes"], 0, f"widest gap {widest:.3f} s")
         terminal.send(b"\x03")
         terminal.finish(130)
 
