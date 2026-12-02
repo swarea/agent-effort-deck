@@ -3042,9 +3042,10 @@ fn instrument_action(
 
 /// A handle shown held longer than this has lost its release.
 const HELD_AT_MOST: Duration = Duration::from_secs(5);
-/// Terminal autorepeat sends presses about 25–50 ms apart, faster than a
-/// person taps. A held key therefore supplies one stroke.
-const REPEAT_WINDOW: Duration = Duration::from_millis(70);
+/// Terminal autorepeat sends presses 25–50 ms apart on Linux and Windows
+/// and about 90 ms apart at macOS's default rate, faster than a person
+/// taps. A held key therefore supplies one stroke.
+const REPEAT_WINDOW: Duration = Duration::from_millis(120);
 
 fn is_repeat(last: Option<Instant>, now: Instant) -> bool {
     last.is_some_and(|last| now.saturating_duration_since(last) < REPEAT_WINDOW)
@@ -3300,7 +3301,9 @@ mod tests {
         // A hold: every press arrives inside the window of the previous one.
         assert!(is_repeat(Some(at(0)), at(33)));
         assert!(is_repeat(Some(at(500)), at(533)));
-        // Deliberate taps at up to about 14 per second each count.
-        assert!(!is_repeat(Some(at(0)), at(75)));
+        // macOS repeats a held key about every 90 ms by default.
+        assert!(is_repeat(Some(at(0)), at(90)));
+        // Deliberate taps at up to about 8 per second each count.
+        assert!(!is_repeat(Some(at(0)), at(125)));
     }
 }

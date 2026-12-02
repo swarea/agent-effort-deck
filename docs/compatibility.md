@@ -75,7 +75,7 @@ with a local stand-in in place of the provider (see the dated entry).
 | Herdr panes | Observed: rendering, keyboard pumping in a 45-column pane, kitty keyboard protocol reported |
 | Small panes (40×16 and below) | Tested in a pseudo-terminal capture |
 | Terminals with the kitty keyboard protocol | Tested (repeat and release events) |
-| Terminals without it | Tested (70 ms repeat heuristic) |
+| Terminals without it | Tested (120 ms repeat heuristic, which covers macOS's default repeat rate) |
 | Static Linux archive (`x86_64-unknown-linux-musl`) | Tested by `scripts/package.sh`: runs outside the checkout with an empty environment |
 | Static Linux archive (`aarch64-unknown-linux-musl`) | Cross-built and packaged; not run |
 | macOS ARM64 (macos-15, CI) | Rust 1.88 formatting, Clippy and 51 unit tests pass natively. The terminal fixtures stall where closing a pseudo-terminal blocks, so CI reports them without failing. Not run interactively. |
