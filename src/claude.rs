@@ -23,13 +23,14 @@ use std::{
     collections::{BTreeMap, VecDeque},
     process::Command,
     sync::{Arc, atomic::AtomicUsize},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 pub fn environment(selected: Option<&std::path::Path>) -> Result<NativeEnvironment> {
     NativeEnvironment::resolve(selected, "CLAUDE_CONFIG_DIR", ".claude")
 }
 /// Tools that run work under a model or effort the session does not govern.
+const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(75);
 const DELEGATION_TOOLS: [&str; 3] = ["Agent", "Task", "Workflow"];
 /// Operator commands that change capability outside the deck.
 const CAPABILITY_COMMANDS: [&str; 6] = [
@@ -226,7 +227,9 @@ impl Live {
             },
             "sdkMcpServers":["aed"]
         }))?;
-        let reply = live.wait_reply(&id, "initialize")?;
+        // Claude Code answers once the user's SessionStart hooks have run,
+        // and each hook may take up to its own timeout, 60 s by default.
+        let reply = live.wait_reply_within(&id, "initialize", INITIALIZE_TIMEOUT)?;
         ensure!(
             reply["hooks_applied"] == true && reply["hook_on_failure_supported"] == true,
             "Claude Code did not register AED's model switch guard"
@@ -324,7 +327,11 @@ impl Live {
     }
 
     fn wait_reply(&mut self, id: &str, what: &str) -> Result<Value> {
-        let deadline = Instant::now() + RPC_TIMEOUT;
+        self.wait_reply_within(id, what, RPC_TIMEOUT)
+    }
+
+    fn wait_reply_within(&mut self, id: &str, what: &str, limit: Duration) -> Result<Value> {
+        let deadline = Instant::now() + limit;
         loop {
             let message = self.pipe.next_until(deadline, what)?;
             if message["type"] == "control_response" && message["response"]["request_id"] == id {
