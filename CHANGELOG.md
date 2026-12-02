@@ -4,6 +4,9 @@
 
 The first version, not yet released.
 
+- Set a slower deck for long sessions with `[deck]` in the configuration
+  file, or per preset: `cycle`, `grace` and `idle_drain` apply to new
+  managed sessions, and a flag given for the run still takes precedence.
 - When a demo closes, it prints how long the deck held each model and
   effort, the time spent critical and the operator's action count, so a
   person can compare instruments by trying each with the same settings.

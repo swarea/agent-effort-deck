@@ -17,6 +17,8 @@ use std::{
 pub struct Config {
     pub appearance: Appearance,
     pub controls: Controls,
+    /// The pace of every new managed session's deck.
+    pub deck: Pace,
     pub presets: BTreeMap<String, Preset>,
     /// Named appearance overlays chosen with --look.
     pub looks: BTreeMap<String, Look>,
@@ -233,6 +235,35 @@ pub struct Preset {
     /// its own unless --instrument says otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instrument: Option<crate::instrument::Kind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grace: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_drain: Option<f64>,
+}
+
+impl Preset {
+    pub fn pace(&self) -> Pace {
+        Pace {
+            cycle: self.cycle,
+            grace: self.grace,
+            idle_drain: self.idle_drain,
+        }
+    }
+}
+
+/// How fast a new managed session's deck runs. The demo keeps its own
+/// quick defaults, and a resumed session keeps the pace it was saved with.
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Pace {
+    /// Seconds a full range lasts while the agent works.
+    pub cycle: Option<f64>,
+    /// Seconds to recover once the charge reaches zero.
+    pub grace: Option<f64>,
+    /// Percent of the working drain while the agent waits for a prompt.
+    pub idle_drain: Option<f64>,
 }
 
 fn path() -> Option<PathBuf> {

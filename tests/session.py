@@ -1168,7 +1168,10 @@ class SessionTests(unittest.TestCase):
         native_home.mkdir()
         native_env = {**self.env, "CLAUDE_CONFIG_DIR": str(native_home)}
         self.config_file.parent.mkdir(parents=True)
-        self.config_file.write_text('[presets.work]\nhost = "claude"\ntiers = ["big", "small"]\n')
+        # A flag sets this run's pace over a preset's, and a preset's over [deck].
+        self.config_file.write_text('[deck]\ncycle = 1200\ngrace = 20\nidle_drain = 10\n'
+                                    '[presets.work]\nhost = "claude"\ntiers = ["big", "small"]\n'
+                                    'grace = 30\n')
         terminal = self.open("run", "claude", "--preset", "work", "--cycle", "3600",
                              "--instrument-only", "--events", str(self.event_path), env=native_env)
         terminal.expect("LIVE · CLAUDE CODE")
@@ -1192,6 +1195,9 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(host["confirmed"], {"model": "m-big", "effort": "high"})
         self.assertEqual(host["observed_model"], "m-served")
         self.assertEqual(host["blocked_switches"], 1)
+        header = json.loads(self.event_path.read_text().splitlines()[0])
+        self.assertEqual((header["tuning"]["cycle_seconds"], header["tuning"]["grace_seconds"],
+                          header["idle_drain"]), (3600, 30, 0.1))
         self.assertEqual(host["host_version"], "9.9.9-fixture")
         self.assertEqual(host["unguarded_switches"], 1)
         # The rate-limit retry passed once a response arrived.
@@ -1206,7 +1212,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(events[-1]["state"]["agent"]["usage_total"], {
             "source": "result.usage", "input_tokens": 3, "output_tokens": 4})
         drains = {row["state"]["drain"] for row in events}
-        self.assertEqual(drains, {0.0, 0.25, 1.0})
+        self.assertEqual(drains, {0.0, 0.1, 1.0})  # idle_drain = 10 in [deck]
         self.assertNotIn("confidential", self.event_path.read_text())
         session_id = self.session_file.read_text()
         listed = json.loads(subprocess.check_output([BIN, "sessions", "--json"], env={

@@ -240,6 +240,7 @@ fn with_look(args: &[String], config: &config::Config) -> Result<config::Appeara
 fn parse_options(args: &[String], host: Option<Host>) -> Result<Options> {
     let live = host.is_some();
     let config = config::Config::load()?;
+    let given = |flag: &str| args.iter().any(|arg| arg == flag);
     let mut options = Options {
         tuning: Tuning::default(),
         tiers: Vec::new(),
@@ -358,6 +359,32 @@ fn parse_options(args: &[String], host: Option<Host>) -> Result<Options> {
         // A resumed session keeps its own instrument and stored supply.
         if options.instrument.is_none() && options.resume.is_none() {
             options.instrument = preset.instrument;
+        }
+    }
+    if live {
+        // [deck] sets every session's pace, a preset its own, and a flag
+        // this run's.
+        let preset = options
+            .preset
+            .as_ref()
+            .and_then(|name| config.presets.get(name));
+        for pace in [Some(config.deck), preset.map(config::Preset::pace)]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(cycle) = pace.cycle.filter(|_| !given("--cycle")) {
+                options.tuning.cycle_seconds = cycle;
+            }
+            if let Some(grace) = pace.grace.filter(|_| !given("--grace")) {
+                options.tuning.grace_seconds = grace;
+            }
+            if let Some(percent) = pace.idle_drain.filter(|_| !given("--idle-drain")) {
+                ensure!(
+                    (0.0..=100.0).contains(&percent),
+                    "idle_drain in aed/config.toml must be 0–100 percent"
+                );
+                options.idle_drain_percent = Some(percent);
+            }
         }
     }
     options.tuning.validate()?;
@@ -896,6 +923,9 @@ fn catalog_command(args: &[String]) -> Result<i32> {
                 host,
                 tiers,
                 instrument,
+                cycle: None,
+                grace: None,
+                idle_drain: None,
             },
         )?;
         format!("--preset {name}")

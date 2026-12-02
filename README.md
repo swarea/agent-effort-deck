@@ -214,9 +214,15 @@ Use the advertised IDs or aliases from `aed models HOST`, in the order
 you want the deck to use them.
 
 ```toml
+[deck]                  # the pace of every new managed session
+cycle = 600             # seconds a full range lasts while the agent works
+grace = 20              # seconds to recover at zero charge
+idle_drain = 10         # percent of that drain while it waits for you
+
 [presets.standard]
 host = "claude"
 tiers = ["sonnet", "haiku"]
+cycle = 300             # a preset may set its own pace
 
 [appearance]
 gauge = "auto"          # auto, horizontal, vertical
@@ -293,7 +299,11 @@ deck policy and native agent settings intact.
 - Each model has its own full range and its own effort levels. Entering a
   model starts it at full charge.
 - A full range drains in 90 seconds while the agent works and at a quarter
-  of that rate while it waits on you (`--cycle`, `--idle-drain`).
+  of that rate while it waits on you (`--cycle`, `--idle-drain`). That
+  pace suits a demonstration; for a long working session, set a slower
+  one under `[deck]` in the configuration file. At ten minutes, a Pump
+  stroke lasts about half a minute and a Stove log about three and a half.
+  A resumed session keeps its own pace.
   A reported provider block such as a rate limit pauses drain and grace.
   Instrument input still works and affects only AED charge.
 - At zero you have ten seconds to recover (`--grace`). Then the deck enters
