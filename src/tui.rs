@@ -1713,6 +1713,7 @@ pub fn run(
         })
         .transpose()?;
     let mut events: Vec<(Event, Instant)> = Vec::new();
+    let mut rejoin = crate::input::Rejoin::new();
     let mut approval_id = None;
     let mut controls = Controls::default();
     let mut last_model = deck.tier().model.clone();
@@ -1956,13 +1957,22 @@ pub fn run(
                 125
             };
             // Take every waiting event, each stamped when it was read, so the
-            // repeat filter sees arrival gaps rather than drawing delays.
-            if event::poll(Duration::from_millis(interval))? {
-                events.push((event::read()?, Instant::now()));
+            // repeat filter sees arrival gaps rather than drawing delays. A
+            // held Esc is released once its window has passed.
+            let wait = rejoin
+                .deadline()
+                .map_or(Duration::from_millis(interval), |deadline| {
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(interval))
+                });
+            if event::poll(wait)? {
+                events.extend(rejoin.push(event::read()?, Instant::now()));
                 while events.len() < 256 && event::poll(Duration::ZERO)? {
-                    events.push((event::read()?, Instant::now()));
+                    events.extend(rejoin.push(event::read()?, Instant::now()));
                 }
             }
+            events.extend(rejoin.flush(Instant::now()));
         };
         Ok(code)
     })();

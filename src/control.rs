@@ -710,6 +710,7 @@ pub fn run(selector: Option<&str>, appearance: &Appearance, mouse: bool) -> Resu
         let mut ever_paired = false;
         // A code typed quickly waits until the owner will accept it.
         let mut requested_at = Instant::now();
+        let mut rejoin = crate::input::Rejoin::new();
         let mut typed: Option<String> = None;
         loop {
             if let Some(code) = signals.exit_code() {
@@ -816,11 +817,15 @@ pub fn run(selector: Option<&str>, appearance: &Appearance, mouse: bool) -> Resu
                 lines.push(Line::quiet("Esc Leave"));
                 screen.draw(size, lines)?;
             }
-            if !event::poll(Duration::from_millis(20))? {
-                continue;
+            let mut inputs = Vec::new();
+            if event::poll(Duration::from_millis(20))? {
+                inputs.extend(rejoin.push(event::read()?, Instant::now()));
+                while event::poll(Duration::ZERO)? {
+                    inputs.extend(rejoin.push(event::read()?, Instant::now()));
+                }
             }
-            while event::poll(Duration::ZERO)? {
-                let input = event::read()?;
+            inputs.extend(rejoin.flush(Instant::now()));
+            for (input, _) in inputs {
                 let leave = match &input {
                     Event::Key(KeyEvent {
                         code: KeyCode::Esc | KeyCode::Char('q' | 'Q'),

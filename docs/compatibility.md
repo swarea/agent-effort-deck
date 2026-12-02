@@ -54,6 +54,14 @@ confirmation is missing.
 Whether a held key in a particular outer terminal arrives as repeat events
 through Herdr has not been checked by hand.
 
+A terminal can deliver one write in two reads, and the input library
+reports an escape byte that ends a read as the Esc key. AED holds such an
+Esc for 50 ms. A paste whose start was split that way stays a paste, an
+Alt combination keeps its Alt, and other split sequences are dropped
+instead of being typed as commands. A fixture splits a paste after its
+first byte to test this. A paste that also loses its end marker ends at
+the end of its burst of keys.
+
 ## Live evidence
 
 All runs used WSL2 on Linux x86_64, an existing subscription sign-in, and

@@ -3,6 +3,7 @@ mod codex;
 mod config;
 mod control;
 mod engine;
+mod input;
 mod instrument;
 mod mechanism;
 mod process;

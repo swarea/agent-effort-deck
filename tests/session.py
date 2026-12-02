@@ -437,7 +437,12 @@ class Terminal:
         self.checked = len(self.raw)
         self.send(b"\r")
         self.expect("Enter Send")
-        self.send(b"\x1b[200~" + text.encode() + b"\x1b[201~\r")
+        # Press Enter once the paste is in the draft, as a person would; a
+        # paste the kernel splits must not take the Enter with it.
+        self.checked = len(self.raw)
+        self.send(b"\x1b[200~" + text.encode() + b"\x1b[201~")
+        self.expect(text[:12])
+        self.send(b"\r")
 
     def finish(self, code, restored=True):
         deadline = time.monotonic() + 6
@@ -1113,6 +1118,24 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(list(sessions.iterdir()), [])
         self.assertEqual(list(sockets.iterdir()), [])
         self.assertEqual(oct(sockets.stat().st_mode & 0o777), "0o700")
+
+    def test_a_paste_split_after_its_escape_is_still_a_paste(self):
+        terminal = self.open("run", "codex", "--events", str(self.event_path), env=self.env)
+        terminal.expect("LIVE")
+        terminal.send(b"\r")
+        terminal.expect("Enter Send")
+        # The kernel can deliver one write in two reads; here the first ends
+        # just after the escape that starts the paste.
+        terminal.send(b"\x1b")
+        time.sleep(0.01)
+        terminal.send(b"[200~first confidential prompt\x1b[201~")
+        terminal.expect("first confidential prompt")
+        # Its text was not typed as commands: no stroke, still composing.
+        self.assertEqual(self.read_events()[-1]["state"]["strokes"], 0)
+        terminal.send(b"\r")
+        terminal.expect("CODEX APPROVAL")
+        terminal.send(b"\x03")
+        terminal.finish(130)
 
     def test_disconnect_restores_terminal(self):
         terminal = self.open("run", "codex", env=self.env)
