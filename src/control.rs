@@ -61,8 +61,23 @@ pub fn socket_path(host: &str, native_id: &str) -> Result<PathBuf> {
                 .all(|ch| ch.is_ascii_alphanumeric() || ch == '-'),
         "invalid session {host}:{native_id}"
     );
-    Ok(store::dir()?.join(format!("{host}-{native_id}.control")))
+    Ok(socket_dir()?.join(format!("{host}-{native_id}.control")))
 }
+
+/// Sockets live in the user's runtime directory, which is private, short
+/// and cleared at logout, or beside the session records without one.
+fn socket_dir() -> Result<PathBuf> {
+    match std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute() && dir.is_dir())
+    {
+        Some(runtime) => Ok(runtime.join("aed")),
+        None => store::dir(),
+    }
+}
+
+/// The longest socket path every supported platform accepts.
+const SOCKET_PATH_LIMIT: usize = 100;
 
 /// How the controller's own pane wants the instrument drawn. These change
 /// presentation only.
@@ -222,6 +237,20 @@ impl Server {
     /// was left by an owner that has closed.
     pub fn bind(host: &str, native_id: &str, mut description: Value) -> Result<Self> {
         let path = socket_path(host, native_id)?;
+        ensure!(
+            path.as_os_str().len() <= SOCKET_PATH_LIMIT,
+            "{} is too long for a Unix socket; set XDG_RUNTIME_DIR to a shorter directory",
+            path.display()
+        );
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let dir = path.parent().context("socket directory")?;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .with_context(|| format!("create {}", dir.display()))?;
+        }
         match fs::remove_file(&path) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -580,7 +609,7 @@ fn discover(selector: Option<&str>) -> Result<(String, String)> {
         );
         return Ok((host.into(), id.into()));
     }
-    let entries = match fs::read_dir(store::dir()?) {
+    let entries = match fs::read_dir(socket_dir()?) {
         Ok(entries) => entries.flatten().collect(),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
         Err(error) => return Err(error).context("read AED sessions"),

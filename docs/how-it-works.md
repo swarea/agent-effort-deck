@@ -274,8 +274,10 @@ connection.
 An open session and a resumable one are different things. AED knows the
 native session or thread it runs from launch: Claude Code's session ID is
 chosen by AED, and Codex starts its thread before the first prompt. From
-then on AED holds that session's lock and listens on a socket beside it,
-readable and writable only by its user. The session record, which
+then on AED holds that session's lock and listens on a socket readable
+and writable only by its user. The socket is in `$XDG_RUNTIME_DIR/aed`,
+which is private and short enough for Unix socket paths, or beside the
+lock when there is no runtime directory. The session record, which
 `aed sessions`, `watch` and `--resume` use, is written only once a turn
 has started and the host has something to resume. An instance that
 closes without a turn removes its lock and socket and leaves no record.

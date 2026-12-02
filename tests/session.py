@@ -466,7 +466,9 @@ class SessionTests(unittest.TestCase):
         env_path = str(Path(self.tmp)) + ":" + os.environ["PATH"]
         self.session_file = Path(self.tmp, "session-id")
         self.config_file = Path(self.tmp, "config", "aed", "config.toml")
+        Path(self.tmp, "run").mkdir(mode=0o700)
         self.env = {"PATH": env_path, "XDG_STATE_HOME": str(Path(self.tmp, "state")),
+                    "XDG_RUNTIME_DIR": str(Path(self.tmp, "run")),
                     "XDG_CONFIG_HOME": str(self.config_file.parents[1]), "NO_COLOR": "",
                     "AED_TEST_SESSION_FILE": str(self.session_file)}
         self.event_path = Path(self.tmp, "events.jsonl")
@@ -1004,8 +1006,9 @@ class SessionTests(unittest.TestCase):
         owner = self.open("run", "codex", "--events", str(self.event_path), env=self.env)
         owner.expect("LIVE")
         sessions = Path(self.tmp, "state", "aed", "sessions")
+        sockets = Path(self.tmp, "run", "aed")
         # The instance can be operated before its native thread is resumable.
-        self.wait_for(lambda: any(sessions.glob("codex-*.control")))
+        self.wait_for(lambda: any(sockets.glob("codex-*.control")))
         self.assertFalse(any(sessions.glob("*.json")))
         shown_code = self.pairing(owner)
 
@@ -1040,15 +1043,16 @@ class SessionTests(unittest.TestCase):
         owner.finish(0)
         final = self.read_events()[-1]["state"]
         self.assertEqual((final["strokes"], final["remote_strokes"]), (1, 1))
-        self.assertFalse(any(sessions.glob("*.control")))
+        self.assertFalse(any(sockets.iterdir()))
 
     def test_controller_finds_open_sessions_and_waits_for_a_reopened_one(self):
         sessions = Path(self.tmp, "state", "aed", "sessions")
+        sockets = Path(self.tmp, "run", "aed")
         claude = self.open("run", "claude", "--tiers", "big", env=self.env)
         claude.expect("LIVE")
         codex = self.open("run", "codex", env=self.env)
         codex.expect("LIVE")
-        self.wait_for(lambda: len(list(sessions.glob("*.control"))) == 2)
+        self.wait_for(lambda: len(list(sockets.glob("*.control"))) == 2)
         ambiguous = subprocess.run([BIN, "control"], env={**os.environ, **self.env},
                                    capture_output=True, text=True)
         self.assertIn("more than one AED session is open here", ambiguous.stderr)
@@ -1069,6 +1073,8 @@ class SessionTests(unittest.TestCase):
         claude.send(b"\x03")
         claude.finish(130)
         self.assertEqual(list(sessions.iterdir()), [])
+        self.assertEqual(list(sockets.iterdir()), [])
+        self.assertEqual(oct(sockets.stat().st_mode & 0o777), "0o700")
 
     def test_disconnect_restores_terminal(self):
         terminal = self.open("run", "codex", env=self.env)

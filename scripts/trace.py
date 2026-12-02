@@ -151,6 +151,8 @@ def summarise(header, rows):
         last_model = model
 
     strokes = rows[-1]["state"].get("strokes", 0) - rows[0]["state"].get("strokes", 0)
+    # Actions from a paired controller pane are part of strokes as well.
+    remote = rows[-1]["state"].get("remote_strokes", 0) - rows[0]["state"].get("remote_strokes", 0)
     actions_by_activity = defaultdict(int)
     for before, after in zip(rows, rows[1:]):
         count = after["state"].get("strokes", 0) - before["state"].get("strokes", 0)
@@ -171,6 +173,7 @@ def summarise(header, rows):
         "run": header or {"schema": 0},
         "duration_s": round(duration, 2),
         "operator_actions": strokes,
+        "operator_actions_from_controller": remote,
         "operator_actions_by_activity": dict(actions_by_activity),
         "operator_actions_per_minute": round(strokes / (duration / 60), 2),
         "residency_share": {view: share(table) for view, table in residency.items() if table},
@@ -303,8 +306,10 @@ def main(argv):
     if "--json" in argv:
         print(json.dumps(summary, indent=1))
         return
+    remote = summary["operator_actions_from_controller"]
     print(f'{summary["duration_s"]} s · {summary["operator_actions"]} operator actions '
-          f'({summary["operator_actions_per_minute"]}/min)')
+          f'({summary["operator_actions_per_minute"]}/min)'
+          + (f', {remote} from a controller pane' if remote else ''))
     if summary["operator_actions_by_activity"]:
         print("  actions: " + ", ".join(f"{activity} {n}" for activity, n in summary["operator_actions_by_activity"].items()))
     for view, table in summary["residency_share"].items():

@@ -280,3 +280,26 @@ cycle and no operator.
   stroke as remote and removed the socket on exit. Both panes were
   inspected at 90×24 and 40×16. No live model turn was run with a
   controller attached.
+
+### 2026-12-02 · A real task operated from a second pane
+
+- **Observed.** Claude Code 2.1.331 with a Sonnet → Haiku deck, and Codex
+  CLI 0.172.0 on its native default model, each fixed a deliberately
+  broken `median` in a scratch project while a scripted operator worked
+  the instrument only from a paired `aed control` pane: a Flywheel for
+  Claude and a Stove for Codex. In both runs the controller paired before
+  the first prompt, the session pane switched to the conversation, the
+  agent's change passed the project's tests when rerun afterwards, the
+  controller detached and paired again, and the event log counted every
+  operator action as remote. During Codex's command approval the
+  controller showed that an approval was waiting in the session pane,
+  and the approval was answered there. Rising charge raised the target
+  effort during both turns. Claude Code confirmed its change within
+  0.082 s. Codex kept running the turn at its starting effort and showed
+  the new target as pending until a next turn, which this run did not
+  start. The scripted operator was not a person, and each task was a
+  single short run.
+- **Fixed.** The control socket first lived beside the session records.
+  Under a long `XDG_STATE_HOME` its path exceeded the Unix socket limit
+  and the session could not accept a controller. It now lives in
+  `$XDG_RUNTIME_DIR/aed`.
