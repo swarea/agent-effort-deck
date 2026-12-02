@@ -4,6 +4,17 @@
 
 The first version, not yet released.
 
+- Govern a GitHub Copilot CLI session with `aed run copilot`,
+  `aed models copilot` and `aed choose copilot` (experimental). AED starts
+  Copilot's headless server with the user's sign-in, offers the agent
+  only the built-in tools AED accepts, without delegation, built-in
+  subagents or the GitHub MCP server, and reads the tool list back,
+  holds the session to the deck's model with an allowlist, switches
+  models between turns and changes effort from the next model call, and
+  confirms a switch only by Copilot's change event and a read of the
+  session. Copilot's background model calls are counted outside the
+  deck. Tested against fixtures and the real Copilot CLI 1.0.119 with a
+  local stand-in, without a sign-in or a real model.
 - Name the levels a tier governs with `--tiers MODEL=LEVEL/LEVEL`, lowest
   first, on every host, for a subset of a model's levels or for variants
   that do not run from least to most effort.

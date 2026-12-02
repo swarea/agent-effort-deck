@@ -230,6 +230,8 @@ pub struct Approval {
 pub enum Boundary {
     NextTurn,
     NextModelCall,
+    /// A model from the next turn, an effort from the next model call.
+    ModelNextTurn,
 }
 
 #[derive(Serialize)]

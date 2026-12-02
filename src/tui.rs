@@ -1386,9 +1386,11 @@ fn instrument(
 
 fn host_label(agent: &Live, deck: &Deck) -> Line {
     let host = agent.state(deck);
-    // A next-model-call host runs the confirmed configuration from its next call.
+    // A next-model-call host runs the confirmed configuration from its next
+    // call. A turn that keeps its model shows the settings it runs on, which
+    // that host keeps current as an effort change applies within the turn.
     let turn = match host.applies_at {
-        Boundary::NextTurn => host.turn_settings.as_ref(),
+        Boundary::NextTurn | Boundary::ModelNextTurn => host.turn_settings.as_ref(),
         Boundary::NextModelCall => None,
     };
     let settings = turn.unwrap_or(&host.confirmed);
@@ -1456,7 +1458,7 @@ fn response(
     {
         let label = match host.applies_at {
             Boundary::NextTurn => "Rerouted to",
-            Boundary::NextModelCall => "Served by",
+            Boundary::NextModelCall | Boundary::ModelNextTurn => "Served by",
         };
         frame.lines.push(Line::new(
             Tone::Quiet,

@@ -50,7 +50,7 @@ def report_child_environment():
         return
     names = (*INHERITED_IDENTITY, "HERDR_ENV", "HERDR_BIN_PATH", "TERM", "PATH", "HTTPS_PROXY",
              "CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR", "OPENCODE_CONFIG_DIR",
-             "ANTHROPIC_BASE_URL",
+             "COPILOT_HOME", "ANTHROPIC_BASE_URL",
              "OPENAI_BASE_URL")
     Path(path).write_text(json.dumps({name: os.getenv(name) for name in names}))
 
@@ -1092,6 +1092,352 @@ def opencode_fixture():
     os._exit(0)
 
 
+# Copilot CLI's catalog: reasoning efforts as `models.list` reports them,
+# one model without efforts and one the user's policy disables.
+COPILOT_MODELS = [
+    {"id": "fixture-big", "name": "Fixture Big",
+     "supportedReasoningEfforts": ["low", "medium", "high"], "defaultReasoningEffort": "medium"},
+    {"id": "fixture-small", "name": "Fixture Small", "supportedReasoningEfforts": ["low", "high"]},
+    {"id": "fixture-plain", "name": "Fixture Plain"},
+    {"id": "fixture-off", "name": "Fixture Off", "policy": {"state": "disabled"},
+     "supportedReasoningEfforts": ["low"]},
+]
+COPILOT_DELEGATION = ["task", "read_agent", "write_agent", "list_agents", "run_dynamic_workflow",
+                      "dynamic_workflows_manage"]
+
+
+def copilot_fixture():
+    """A strict `copilot --headless --stdio` fixture in the shapes Copilot CLI 1.0.119 produced."""
+    report_child_environment()
+    assert sys.argv[1:] == ["--headless", "--no-auto-update", "--stdio"], sys.argv
+    scenario = os.getenv("AED_TEST_COPILOT", "default")
+    buffer = bytearray()
+
+    def read(timeout=None):
+        """The next framed message, or None when nothing arrives in time."""
+        while True:
+            head, sep, rest = bytes(buffer).partition(b"\r\n\r\n")
+            if sep:
+                length = int(head.decode().split(":")[1])
+                if len(rest) >= length:
+                    del buffer[:len(head) + 4 + length]
+                    return json.loads(rest[:length])
+            if timeout is not None and not select.select([0], [], [], timeout)[0]:
+                return None
+            data = os.read(0, 65536)
+            if not data:
+                return {"eof": True}
+            buffer.extend(data)
+
+    def write(**message):
+        body = json.dumps({"jsonrpc": "2.0", **message}).encode()
+        sys.stdout.buffer.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+        sys.stdout.buffer.flush()
+
+    def expect(method):
+        request = read()
+        assert request.get("method") == method, (method, request)
+        return request
+
+    def answer(request, result=None, error=None):
+        if error:
+            write(id=request["id"], error={"code": -32603, "message": error})
+        else:
+            write(id=request["id"], result={} if result is None else result)
+
+    def nothing(seconds):
+        assert (late := read(seconds)) is None, late
+
+    state = {"session": None, "model": None, "effort": None}
+
+    def emit(kind, agent=None, **data):
+        event = {"type": kind, "data": data, "id": f"ev-{time.monotonic_ns()}",
+                 "timestamp": "2026-12-02T00:00:00Z", "parentId": None}
+        if agent:
+            event["agentId"] = agent
+        write(method="session.event", params={"sessionId": state["session"], "event": event})
+
+    def current():
+        request = expect("session.model.getCurrent")
+        assert request["params"]["sessionId"] == state["session"], request
+        answer(request, {"modelId": state["model"], "reasoningEffort": state["effort"]})
+
+    def allowed(models):
+        request = expect("session.model.setAllowedModels")
+        assert request["params"]["allowedModels"] == models, request
+        answer(request, {"allowedModels": models, "effectiveAllowedModels": models,
+                         "fallbackModel": models[-1], "modelId": state["model"]})
+
+    def usage(model, effort, kind="conversation-agent", agent=None):
+        emit("assistant.usage", agent=agent, model=model, responseModel=f"served-{model}",
+             reasoningEffort=effort, initiator="agent", interactionType=kind, inputTokens=10,
+             outputTokens=2, cacheReadTokens=5, maxPromptTokens=1000, duration=7)
+
+    def tool(request_id, name, arguments):
+        emit("external_tool.requested", requestId=request_id, sessionId=state["session"],
+             toolCallId=f"call-{request_id}", toolName=name, arguments=arguments)
+        request = expect("session.tools.handlePendingToolCall")
+        assert request["params"]["requestId"] == request_id, request
+        answer(request, {"success": True})
+        return request["params"]
+
+    def permission(request_id, command):
+        emit("tool.execution_start", toolCallId=f"call-{request_id}", toolName="bash",
+             arguments={"command": command})
+        emit("permission.requested", requestId=request_id, permissionRequest={
+            "kind": "shell", "toolCallId": f"call-{request_id}", "fullCommandText": command,
+            "intention": "fixture", "readOnly": False})
+
+    if scenario == "plaintext":
+        # A failure before the protocol starts is plain text.
+        print("Error: fixture cannot start", flush=True)
+        return
+    answer(expect("connect"), {"ok": True, "protocolVersion": 4, "version": "1.0.119-fixture"})
+    listed = expect("models.list")
+    if scenario == "signin":
+        answer(listed, error="Request models.list failed with message: Not authenticated. "
+                             "Please authenticate first.")
+        assert read() == {"eof": True}
+        return
+    answer(listed, {"models": [{"capabilities": {}, **model} for model in COPILOT_MODELS]})
+    if scenario == "catalog":
+        assert read() == {"eof": True}
+        return
+
+    def governed(request):
+        params = request["params"]
+        assert params["tools"]["excludedTools"] == COPILOT_DELEGATION, params
+        # Only the tools AED accepts: a tool Copilot adds later stays out.
+        available = params["tools"]["availableTools"]
+        assert {"bash", "view", "edit", "aed_status", "aed_request_resources"} <= set(available)
+        assert not set(available) & {*COPILOT_DELEGATION, "manage_schedule", "ask_user"}, params
+        assert [tool["name"] for tool in params["tools"]["definitions"]] == [
+            "aed_status", "aed_request_resources"], params
+        assert all(tool["skipPermission"] for tool in params["tools"]["definitions"])
+        assert params["agents"] == {"includedBuiltinAgents": []}, params
+        assert params["mcp"] == {"disabledServers": ["github-mcp-server"]}, params
+        assert params["permissions"] == {"request": True}, params
+        assert "This session runs under Agent Effort Deck" in params["systemMessage"]["content"]
+        assert params["systemMessage"]["mode"] == "append"
+        assert params["interaction"]["requestUserInput"] is False
+        # Copilot discovers no plugins, extensions or custom agents for AED.
+        assert "enableConfigDiscovery" not in params and "extensions" not in params, params
+        state["session"] = params["sessionId"]
+        return params
+
+    if scenario == "resume":
+        request = expect("session.resume")
+        params = governed(request)
+        assert params["sessionId"] == os.environ["AED_TEST_SESSION"], params
+        assert "model" not in params, params
+        state.update(model="fixture-small", effort="high")
+        answer(request, {"sessionId": state["session"]})
+    else:
+        request = expect("session.create")
+        params = governed(request)
+        assert re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+                            params["sessionId"]), params
+        Path(os.environ["AED_TEST_SESSION_FILE"]).write_text(params["sessionId"])
+        if scenario == "default":
+            # Without --tiers, the model Copilot selects for a new session.
+            assert "model" not in params and "inference" not in params, params
+            state.update(model="fixture-big", effort="medium")
+            answer(request, {"sessionId": state["session"], "modelState": {}})
+            current()
+        else:
+            # These scenarios start with an empty deck, at the lowest effort.
+            effort = "low" if scenario in ("main", "refused", "dropped") else "high"
+            assert (params["model"], params["inference"]) == (
+                "fixture-big", {"reasoningEffort": effort}), params
+            state.update(model="fixture-big", effort=effort)
+            answer(request, {"sessionId": state["session"],
+                             "modelState": {"modelId": "fixture-big", "reasoningEffort": effort}})
+    current()
+    if scenario == "default":
+        effort = expect("session.model.setReasoningEffort")
+        assert effort["params"]["reasoningEffort"] == "high", effort
+        state["effort"] = "high"
+        answer(effort, {"reasoningEffort": "high"})
+    allowed([state["model"]])
+    current()
+    answer(expect("session.tools.initializeAndValidate"))
+    tools = ["bash", "view", "edit", "aed_status", "aed_request_resources"]
+    if scenario == "delegation":
+        tools.append("task")
+    answer(expect("session.tools.getCurrentMetadata"),
+           {"tools": [{"name": name, "description": ""} for name in tools]})
+    if scenario in ("delegation", "resume", "default"):
+        if scenario != "delegation":
+            answer(expect("runtime.shutdown"))
+        assert read() == {"eof": True}
+        return
+    if scenario == "closing":
+        # A turn still running when AED closes is interrupted first.
+        answer(expect("session.send"), {"messageId": "m-1"})
+        emit("user.message", content="long task", interactionId="i-1", turnId="0")
+        emit("assistant.turn_start", turnId="0", interactionId="i-1")
+        abort = expect("session.abort")
+        emit("session.idle", aborted=True, mode="interactive")
+        answer(abort, {"success": True})
+        answer(expect("runtime.shutdown"))
+        assert read() == {"eof": True}
+        Path(os.environ["AED_TEST_COPILOT_CLOSED"]).write_text("interrupted")
+        return
+
+    def switch_to(model, effort, reply):
+        allowed(["fixture-big", "fixture-small"])
+        switch = expect("session.model.switchTo")
+        assert switch["params"]["modelId"] == model, switch
+        assert switch["params"]["reasoningEffort"] == effort, switch
+        answer(switch, reply)
+
+    if scenario == "refused":
+        # Answered without an error, yet not applied: a refusal, not a wait.
+        switch_to("fixture-small", "high", {
+            "status": "confirmation_required", "deferred": False, "modelId": "fixture-big",
+            "message": "Switching to fixture-small needs the conversation compacted first."})
+        current()
+        allowed(["fixture-big"])
+        answer(expect("runtime.shutdown"))
+        assert read() == {"eof": True}
+        return
+    if scenario == "dropped":
+        # Queued behind a turn that ends interrupted: Copilot drops it and
+        # reports no change. AED reads the session and asks again.
+        switch_to("fixture-small", "high", {
+            "status": "applied", "deferred": True, "queueId": "1", "modelId": "fixture-big"})
+        emit("session.idle", aborted=True, mode="interactive")
+        current()
+        allowed(["fixture-big"])
+        switch_to("fixture-small", "high", {"status": "applied", "deferred": False,
+                                            "modelId": "fixture-small"})
+        state.update(model="fixture-small", effort="high")
+        emit("session.model_change", source="sdk", previousModel="fixture-big",
+             newModel="fixture-small", previousReasoningEffort="low", reasoningEffort="high")
+        current()
+        allowed(["fixture-small"])
+        answer(expect("runtime.shutdown"))
+        assert read() == {"eof": True}
+        return
+
+    assert scenario == "main", scenario
+    prompt = expect("session.send")
+    assert prompt["params"] == {"sessionId": state["session"],
+                                "prompt": "first confidential prompt"}, prompt
+    answer(prompt, {"messageId": "m-1"})
+    emit("user.message", content="first confidential prompt", interactionId="i-1", turnId="0")
+    emit("assistant.turn_start", turnId="0", interactionId="i-1")
+    # A provider block, cleared by the next call that succeeds.
+    emit("session.error", errorType="rate_limit", errorCode="user_model_rate_limited",
+         message="fixture slow down")
+    time.sleep(0.3)
+    usage("fixture-big", "low")
+    emit("assistant.message", content="", toolRequests=[{"name": "aed_status"}], turnId="0")
+    emit("tool.execution_start", toolCallId="call-t1", toolName="aed_status", arguments={})
+    reply = tool("t1", "aed_status", {})
+    assert reply["result"]["resultType"] == "success", reply
+    status = json.loads(reply["result"]["textResultForLlm"])
+    assert status["host"]["host"] == "copilot", status
+    assert status["host"]["applies_at"] == "model_next_turn", status
+    assert status["host"]["confirmed"] == {"model": "fixture-big", "effort": "low"}, status
+    assert status["host"]["host_version"] == "1.0.119-fixture"
+    assert tool("t2", "aed_request_resources", {"reason": "malformed"})["result"][
+        "resultType"] == "failure"
+    assert tool("t3", "aed_request_resources", {
+        "capability": "extra effort", "reason": "fixture private reason"})["result"][
+        "resultType"] == "success"
+    # No AED tool adds charge.
+    assert tool("t4", "aed_charge", {})["error"] == "AED tool unavailable."
+    # Copilot's own background work runs on a model of its choosing, outside the deck.
+    usage("fixture-small", None, kind="conversation-background")
+    permission("p1", "printf fixture-only")
+    decision = expect("session.permissions.handlePendingPermissionRequest")
+    assert decision["params"]["requestId"] == "p1", decision
+    assert decision["params"]["result"] == {"kind": "approve-once"}, decision
+    answer(decision, {"success": True})
+    emit("permission.completed", requestId="p1", result={"kind": "approved"})
+    # The deck runs out of grace while the turn works. Copilot would only
+    # queue a model switch behind the running turn, so AED sends nothing.
+    nothing(2.5)
+    emit("assistant.turn_start", turnId="1", interactionId="i-1")
+    usage("fixture-big", "low")
+    emit("assistant.message_delta", messageId="m-2", deltaContent="fixture first")
+    emit("assistant.message", content="fixture first result", toolRequests=[], turnId="1")
+    emit("session.idle", mode="interactive")
+    # After every turn AED reads the session again, then switches.
+    current()
+    allowed(["fixture-big"])
+    allowed(["fixture-big", "fixture-small"])
+    switch = expect("session.model.switchTo")
+    assert switch["params"]["modelId"] == "fixture-small", switch
+    assert switch["params"]["reasoningEffort"] == "high", switch
+    # Copilot answers `applied` before it reports the change. Neither the
+    # answer nor this pause may count as confirmation.
+    answer(switch, {"status": "applied", "deferred": False, "modelId": "fixture-small",
+                    "modelState": {"modelId": "fixture-small", "reasoningEffort": "high"}})
+    nothing(1.0)
+    state.update(model="fixture-small", effort="high")
+    emit("session.model_change", source="sdk", previousModel="fixture-big",
+         newModel="fixture-small", previousReasoningEffort="low", reasoningEffort="high")
+    current()
+    allowed(["fixture-small"])
+
+    prompt = expect("session.send")
+    assert prompt["params"]["prompt"] == "second prompt", prompt
+    answer(prompt, {"messageId": "m-3"})
+    emit("user.message", content="second prompt", interactionId="i-2", turnId="0")
+    emit("assistant.turn_start", turnId="0", interactionId="i-2")
+    usage("fixture-small", "high")
+    # A change from another source: counted, read and undone within the
+    # turn, since an effort applies from the next model call.
+    state["effort"] = "low"
+    emit("session.model_change", source="automatic", previousModel="fixture-small",
+         newModel="fixture-small", previousReasoningEffort="high", reasoningEffort="low")
+    current()
+    allowed(["fixture-small"])
+    effort = expect("session.model.setReasoningEffort")
+    assert effort["params"]["reasoningEffort"] == "high", effort
+    emit("session.model_change", source="sdk", previousModel="fixture-small",
+         newModel="fixture-small", previousReasoningEffort="low", reasoningEffort="high")
+    # Another change on the same model after AED's own was reported, even
+    # one through the SDK as an extension's would be, is not AED's: it is
+    # counted and undone, not taken as a refusal.
+    emit("session.model_change", source="sdk", previousModel="fixture-small",
+         newModel="fixture-small", previousReasoningEffort="high", reasoningEffort="low")
+    answer(effort, {"reasoningEffort": "high"})
+    current()
+    allowed(["fixture-small"])
+    current()
+    allowed(["fixture-small"])
+    effort = expect("session.model.setReasoningEffort")
+    assert effort["params"]["reasoningEffort"] == "high", effort
+    # This time Copilot reports no change, as it did for an effort it
+    # already had. The read settles AED's change all the same.
+    state["effort"] = "high"
+    answer(effort, {"reasoningEffort": "high"})
+    current()
+    allowed(["fixture-small"])
+    # So a later change to that same value is not mistaken for AED's.
+    emit("session.model_change", source="sdk", previousModel="fixture-small",
+         newModel="fixture-small", previousReasoningEffort="high", reasoningEffort="high")
+    current()
+    allowed(["fixture-small"])
+    emit("assistant.turn_start", turnId="1", interactionId="i-2")
+    usage("fixture-small", "high")
+    emit("assistant.message", content="second result", toolRequests=[], turnId="1")
+    permission("p2", "sleep 60")
+    abort = expect("session.abort")
+    emit("agent.interrupted", activity="tool_call", turn=1)
+    emit("permission.completed", requestId="p2", result={"kind": "cancelled"})
+    emit("abort", reason="user_initiated")
+    emit("session.idle", aborted=True, mode="interactive")
+    answer(abort, {"success": True})
+    current()
+    allowed(["fixture-small"])
+    answer(expect("runtime.shutdown"))
+    assert read() == {"eof": True}
+
+
 # Seconds the pump's chamber takes to refill, with a margin: a stroke
 # after this delivers in full.
 PUMP_REFILL = 0.5
@@ -1277,7 +1623,7 @@ class SessionTests(unittest.TestCase):
         # paths these tests expect beside the session records.
         base = os.path.realpath("/tmp") if sys.platform == "darwin" else None
         self.tmp = self.enterContext(tempfile.TemporaryDirectory(dir=base))
-        for host in ("codex", "claude", "pi", "opencode"):
+        for host in ("codex", "claude", "pi", "opencode", "copilot"):
             Path(self.tmp, host).symlink_to(Path(__file__).resolve())
         env_path = str(Path(self.tmp)) + ":" + os.environ["PATH"]
         self.session_file = Path(self.tmp, "session-id")
@@ -1884,7 +2230,7 @@ class SessionTests(unittest.TestCase):
             "OPENAI_BASE_URL": "https://codex.fixture.invalid",
         }
         homes = {"claude": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME", "pi": "PI_CODING_AGENT_DIR",
-                 "opencode": "OPENCODE_CONFIG_DIR"}
+                 "opencode": "OPENCODE_CONFIG_DIR", "copilot": "COPILOT_HOME"}
         for host, variable in homes.items():
             with self.subTest(host=host):
                 path = Path(self.tmp, f"{host}-environment")
@@ -2243,6 +2589,166 @@ class SessionTests(unittest.TestCase):
         terminal.finish(1)
         self.assertIn(b"(/fixture/plugin); closing the managed session", ANSI.sub(b"", terminal.raw))
 
+    def settled_hosts(self):
+        """The host state of every event line, once the last is idle and settled."""
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            host = self.read_events()[-1]["state"]["agent"]["state"]
+            if host["phase"] == "idle" and not host["pending"]:
+                break
+            time.sleep(0.05)
+        return [row["state"]["agent"]["state"] for row in self.read_events()]
+
+    def test_copilot_catalog_lists_efforts_and_refuses_what_it_cannot_govern(self):
+        env = {**os.environ, **self.env, "AED_TEST_COPILOT": "catalog"}
+        listed = subprocess.check_output([BIN, "models", "copilot"], env=env, text=True)
+        self.assertEqual(listed.splitlines(), [
+            "fixture-big (Fixture Big)  low  medium  high",
+            "fixture-small (Fixture Small)  low  high",
+            "fixture-plain (Fixture Plain)  effort unreported",
+        ])
+        catalog = json.loads(subprocess.check_output([BIN, "models", "copilot", "--json"], env=env))
+        self.assertEqual([(row["id"], row["supportedReasoningEfforts"]) for row in catalog], [
+            ("fixture-big", ["low", "medium", "high"]), ("fixture-small", ["low", "high"]),
+            ("fixture-plain", [])])
+        terminal = self.open("choose", "copilot", env={**self.env, "AED_TEST_COPILOT": "catalog"})
+        terminal.expect("Tier numbers in order")
+        terminal.send(b"3\r")
+        terminal.expect("Choose distinct numbered models")
+        terminal.send(b"1 2\r")
+        terminal.expect("aed run copilot --tiers 'fixture-big,fixture-small'")
+        terminal.finish(0, restored=False)
+        # Copilot accepts any effort it is sent, so AED checks the catalog itself.
+        for tiers, reason in (
+            ("fixture-big=extreme", 'fixture-big offers low, medium, high, not "extreme"'),
+            ("fixture-plain", "lists no reasoning efforts for fixture-plain"),
+            ("fixture-off", "does not list fixture-off"),
+        ):
+            with self.subTest(tiers=tiers):
+                terminal = self.open("run", "copilot", "--tiers", tiers,
+                                     env={**self.env, "AED_TEST_COPILOT": "catalog"})
+                terminal.expect(reason)
+                terminal.finish(1, restored=False)
+        terminal = self.open("run", "copilot", env={**self.env, "AED_TEST_COPILOT": "signin"})
+        terminal.expect("sign in with copilot login")
+        terminal.finish(1, restored=False)
+        terminal = self.open("run", "copilot", env={**self.env, "AED_TEST_COPILOT": "plaintext"})
+        terminal.expect("Copilot CLI: Error: fixture cannot start")
+        terminal.finish(1, restored=False)
+
+    def copilot_switch(self, scenario, notice):
+        """A downgrade due while idle, with Copilot answering it as `scenario` does."""
+        terminal = self.open("run", "copilot", "--tiers", "fixture-big,fixture-small",
+                             "--initial", "0", "--grace", "0.5", "--cycle", "3600",
+                             "--idle-drain", "100", "--events", str(self.event_path),
+                             env={**self.env, "AED_TEST_COPILOT": scenario})
+        terminal.expect("LIVE · COPILOT")
+        terminal.expect(notice)
+        hosts = self.settled_hosts()
+        terminal.send(b"q")
+        terminal.finish(0)
+        return hosts
+
+    def test_copilot_holds_a_switch_answered_but_not_applied_as_refused(self):
+        hosts = self.copilot_switch("refused", "Settings rejected. Switching")
+        self.assertTrue(all(host["confirmed"] == {"model": "fixture-big", "effort": "low"}
+                            for host in hosts))
+        self.assertEqual(hosts[-1]["requested"], {"model": "fixture-small", "effort": "high"})
+        self.assertTrue(hosts[-1]["transition_rejected"] and hosts[-1]["pending"])
+
+    def test_copilot_asks_again_for_a_queued_switch_it_dropped(self):
+        hosts = self.copilot_switch("dropped", "dropped the queued switch")
+        self.assertEqual(hosts[-1]["confirmed"], {"model": "fixture-small", "effort": "high"})
+        self.assertFalse(any(host["transition_rejected"] for host in hosts))
+        self.assertEqual(hosts[-1]["unguarded_switches"], 0)
+
+    def test_copilot_interrupts_a_running_turn_before_it_closes(self):
+        record = Path(self.tmp, "copilot-closed")
+        terminal = self.open("run", "copilot", "--tiers", "fixture-big",
+                             env={**self.env, "AED_TEST_COPILOT": "closing",
+                                  "AED_TEST_COPILOT_CLOSED": str(record)})
+        terminal.expect("LIVE · COPILOT")
+        terminal.prompt("long task")
+        terminal.expect("long task")
+        time.sleep(0.3)
+        terminal.send(b"\x03")
+        terminal.finish(130)
+        self.wait_for(record.exists)
+        self.assertEqual(record.read_text(), "interrupted")
+
+    def test_copilot_refuses_a_session_that_keeps_delegation(self):
+        terminal = self.open("run", "copilot", "--tiers", "fixture-big",
+                             env={**self.env, "AED_TEST_COPILOT": "delegation"})
+        terminal.expect("kept its delegation tools (task)")
+        terminal.finish(1, restored=False)
+
+    def test_copilot_governs_switches_tools_approvals_and_interrupt(self):
+        terminal = self.open("run", "copilot", "--tiers", "fixture-big,fixture-small",
+                             "--initial", "0", "--grace", "1.5", "--cycle", "30",
+                             "--idle-drain", "0", "--events", str(self.event_path),
+                             env={**self.env, "AED_TEST_COPILOT": "main"})
+        terminal.expect("LIVE · COPILOT")
+        terminal.prompt("first confidential prompt")
+        terminal.expect("printf fixture-only")
+        terminal.send(b"y")
+        terminal.expect("Turn complete.")
+        self.settled_hosts()
+        terminal.prompt("second prompt")
+        terminal.expect("sleep 60")
+        terminal.send(b"\x1b")
+        terminal.expect("Turn interrupted.")
+        self.settled_hosts()
+        terminal.send(b"q")
+        terminal.finish(0)
+        agents = [row["state"]["agent"] for row in self.read_events()]
+        hosts = [agent["state"] for agent in agents]
+        final = agents[-1]
+        host = final["state"]
+        self.assertEqual(host["confirmed"], {"model": "fixture-small", "effort": "high"})
+        self.assertEqual((host["observed_model"], host["observed_effort"]),
+                         ("fixture-small", "high"))
+        self.assertEqual(host["applies_at"], "model_next_turn")
+        self.assertEqual(host["host_version"], "1.0.119-fixture")
+        self.assertFalse(host["observed_mismatch"])
+        # Three changes AED did not make; none was taken as a refusal.
+        self.assertEqual(host["unguarded_switches"], 3)
+        self.assertFalse(any(h["transition_rejected"] for h in hosts))
+        self.assertEqual(final["turn_result"], "interrupted")
+        # The switch came due inside the first turn and waited for its end.
+        self.assertTrue(any(h["phase"] in ("running", "approval") and h["pending"]
+                            and h["confirmed"]["model"] == "fixture-big" for h in hosts))
+        # Copilot's `applied` answer is never taken as confirmation.
+        self.assertTrue(any(h["requested"] == {"model": "fixture-small", "effort": "high"}
+                            and h["confirmed"] == {"model": "fixture-big", "effort": "low"}
+                            for h in hosts))
+        # The foreign effort change is shown as Copilot reported it, then undone.
+        self.assertTrue(any(h["confirmed"] == {"model": "fixture-small", "effort": "low"}
+                            for h in hosts))
+        self.assertTrue(any((h["host_issue"] or {}).get("native") == "user_model_rate_limited"
+                            for h in hosts))
+        self.assertIsNone(host["host_issue"])
+        # Usage keeps Copilot's names; the background call is not the agent's.
+        self.assertEqual(final["usage_latest"], {
+            "source": "assistant.usage", "inputTokens": 10, "outputTokens": 2,
+            "cacheReadTokens": 5})
+        self.assertEqual(host["observation_count"], 4)
+        self.assertEqual((final["resource_request_count"], final["status_read_count"]), (1, 1))
+        log = self.event_path.read_text()
+        self.assertNotIn("confidential", log)
+        self.assertNotIn("fixture private reason", log)
+
+        session_id = self.session_file.read_text()
+        listed = json.loads(subprocess.check_output([BIN, "sessions", "--json"], env={
+            **os.environ, **self.env}))
+        self.assertEqual([(row["host"], row["native_id"]) for row in listed],
+                         [("copilot", session_id)])
+        terminal = self.open("run", "copilot", "--resume",
+                             env={**self.env, "AED_TEST_COPILOT": "resume",
+                                  "AED_TEST_SESSION": session_id})
+        terminal.expect("LIVE · COPILOT")
+        terminal.send(b"\x03")
+        terminal.finish(130)
+
     def test_exited_host_with_inherited_stdout_is_detected_and_reaped(self):
         marker = Path(self.tmp, "descendant")
         terminal = self.open("run", "codex", "--events", str(self.event_path),
@@ -2517,5 +3023,7 @@ if __name__ == "__main__":
         pi_fixture()
     elif host == "opencode":
         opencode_fixture()
+    elif host == "copilot":
+        copilot_fixture()
     else:
         unittest.main()

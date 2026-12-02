@@ -14,7 +14,7 @@ RUSTUP_TOOLCHAIN=1.88.0 scripts/check.sh   # the minimum supported Rust
 
 The script runs formatting, Clippy, unit tests and terminal fixtures with
 no account or model. Linux and macOS use `tests/session.py` for Claude Code,
-Codex, Pi and OpenCode. Windows uses `tests/windows.py` for the demo, Codex fixture,
+Codex, Pi, OpenCode and Copilot CLI. Windows uses `tests/windows.py` for the demo, Codex fixture,
 controller and process lifecycle. Install `pywinpty==3.1.2` for the Windows
 fixtures. Run the script in Git Bash, or run it from PowerShell using
 `bash scripts/check.sh`. CI uses Rust 1.88 on all three platforms.
@@ -32,8 +32,8 @@ models and settings, and what the run does not establish.
 | `src/instrument.rs` | How operator actions become charge over time. |
 | `src/mechanism.rs` | Drawings of each instrument's working parts, read from its state. |
 | `src/session.rs` | Operator-facing session state, AED's agent tools, and the `Agent` trait. |
-| `src/process.rs` | Native child environment, protocol pipes, and process lifetime. |
-| `src/claude.rs`, `src/codex.rs`, `src/pi.rs`, `src/opencode.rs` | Everything host-specific: launch, catalog, configuration and confirmation, protocol messages, usage, versions. |
+| `src/process.rs` | Native child environment, protocol pipes and their framing, and process lifetime. |
+| `src/claude.rs`, `src/codex.rs`, `src/pi.rs`, `src/opencode.rs`, `src/copilot.rs` | Everything host-specific: launch, catalog, configuration and confirmation, protocol messages, usage, versions. |
 | `src/pi/aed.ts` | AED's Pi extension: AED's tools and tool approvals over Pi's extension UI protocol. AED writes it to a private file at launch. |
 | `src/opencode/http.rs` | The loopback HTTP, event-stream and WebSocket client for the OpenCode server AED starts. |
 | `src/store.rs` | Session records for `--resume`. |
@@ -47,7 +47,7 @@ Host knowledge belongs to its adapter and its fixture, so an update
 usually touches only those:
 
 1. Read the host's changelog or generated protocol types for the version,
-   and run `aed models claude|codex|pi|opencode` to see the catalog it now
+   and run `aed models claude|codex|pi|opencode|copilot` to see the catalog it now
    reports.
 2. Adjust the adapter. Prefer a capability check (a field the host
    reports, a confirmation it sends) over a version comparison, and stop

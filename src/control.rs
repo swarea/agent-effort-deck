@@ -64,7 +64,7 @@ const CLOSED: &str = "The session closed in AED.";
 
 fn endpoint(host: &str, native_id: &str) -> Result<PathBuf> {
     ensure!(
-        matches!(host, "claude" | "codex" | "pi" | "opencode")
+        matches!(host, "claude" | "codex" | "pi" | "opencode" | "copilot")
             && !native_id.is_empty()
             && native_id
                 .chars()

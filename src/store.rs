@@ -153,7 +153,7 @@ pub fn dir() -> Result<PathBuf> {
 }
 
 fn file_name(host: &str, session_id: &str) -> Result<String> {
-    if !matches!(host, "claude" | "codex" | "pi" | "opencode")
+    if !matches!(host, "claude" | "codex" | "pi" | "opencode" | "copilot")
         || session_id.is_empty()
         || !session_id
             .chars()

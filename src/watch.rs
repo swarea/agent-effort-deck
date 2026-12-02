@@ -36,6 +36,7 @@ pub fn find(id: Option<&str>) -> Result<Record> {
         crate::Host::Codex,
         crate::Host::Pi,
         crate::Host::OpenCode,
+        crate::Host::Copilot,
     ]
     .map(|host| Ok((host.name(), host.environment(None)?)))
     .into_iter()

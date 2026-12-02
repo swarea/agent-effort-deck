@@ -9,7 +9,7 @@ Each claim below carries the strongest evidence it has reached.
 | **Host-reported** | The host confirmed a configuration. That is not proof of what the provider executed. |
 | **Not observable** | The host gives AED no signal for it. |
 | **Not verified** | Neither tested nor observed. |
-| **Checked** | The real host binary did it under AED with a local stand-in in place of a provider, so no model ran. Used for Pi and OpenCode. |
+| **Checked** | The real host binary did it under AED with a local stand-in in place of a provider, so no model ran. Used for Pi, OpenCode and Copilot CLI. |
 
 ## Hosts
 
@@ -99,6 +99,46 @@ AED with a local stand-in in place of the provider (see the dated entry).
 | Host usage kept under its native field names | Tested, Checked |
 | Provider problems shown with the host's error type | Tested |
 | Account and rate-limit details | Not offered |
+
+### Copilot CLI (experimental)
+
+Copilot CLI has not run under AED with a real model or a sign-in, so no
+Copilot claim is **Observed**. **Checked** below means the real Copilot
+CLI did it under AED with a local stand-in in place of the provider,
+through a scratch relay described in the dated entry. "Protocol only"
+means the real binary did it when driven directly, not under AED.
+
+| Capability | Copilot CLI 1.0.119 |
+| --- | --- |
+| Catalog with per-model reasoning efforts (`models.list`) | Tested; refused without a sign-in, Checked |
+| A tier whose model or effort the catalog does not list refused by AED | Tested |
+| Model switch between turns, confirmed by `session.model_change` and a read | Tested, Checked |
+| A switch answered `applied` not reported as confirmed before both | Tested |
+| A switch answered with another status (`confirmation_required`) held as refused | Tested |
+| A queued switch dropped with an interrupted turn read and asked for again | Tested; the drop Protocol only |
+| An effort change Copilot reports no event for, confirmed by the read | Tested; no event Protocol only |
+| A model switch that comes due inside a turn held until the turn ends | Tested, Checked |
+| Effort applied from the next model call, inside a turn | Tested, Checked |
+| Configuration confirmed by the host | Host-reported |
+| Model and effort Copilot reported for each of the agent's calls | Tested, Checked |
+| Model name reported by the provider | Shown, not compared |
+| Effort executed by the backend | Not observable |
+| Copilot's background calls counted outside the deck | Tested |
+| Only the tools AED accepts offered (`availableTools`), delegation and built-in subagents removed, read back from the tool list | Tested, Checked |
+| Built-in GitHub MCP server disabled | Sent, Checked as accepted; its effect needs a sign-in, Not verified |
+| Another model refused while the allowlist holds | Protocol only |
+| `/model` in a prompt not run as a command | Protocol only |
+| Changes AED did not make counted and undone, also one reported during AED's own change | Tested |
+| Turns Copilot starts by itself | Not verified |
+| A running turn interrupted before AED closes (Ctrl+C) | Tested |
+| `aed_status` and `aed_request_resources` as external tools | Tested, Checked |
+| Transition note to the agent | Not offered |
+| One-time tool approvals and declines | Tested, Checked |
+| Interrupt with `session.abort` | Tested, Checked |
+| Resume with the same deck | Tested, Checked |
+| Host usage kept under its native field names | Tested, Checked |
+| Provider problems shown with the host's error code | Tested |
+| Account and quota details | Not offered |
 
 ## Terminals and platforms
 
@@ -568,6 +608,81 @@ Haiku deck, 10% initial charge, a 30-second cycle and a 3-second grace.
   SIGTERM, and AED exits within a second with 129 or 143 and its host
   gone. A deliberately stuck build showed the new backstop ending AED and
   its host 3.1 s after SIGTERM.
+
+### 2026-12-02 · Copilot CLI 1.0.119 · managed sessions without a model
+
+The installed `@github/copilot` 1.0.119 Linux x86-64 binary, in a scratch
+directory with an empty home, scratch XDG directories and no sign-in or
+token. `COPILOT_OFFLINE=true` kept it off the network; offline mode
+requires a provider variable, so `COPILOT_PROVIDER_BASE_URL` and
+`COPILOT_MODEL` named a local OpenAI-compatible stand-in that answers
+from a fixed script (call `aed_status`, run a shell command, or reply)
+and records each request's model, reasoning effort and tools. No model
+or real provider was contacted.
+
+- **Checked, the binary alone.** `aed models copilot` started Copilot,
+  which answered `connect` with its version and refused `models.list`
+  with "Not authenticated"; AED stopped with that reason and a hint to
+  sign in.
+- **Checked, through a relay.** Copilot's headless server lists models
+  only for a signed-in user and takes providers only from its client:
+  `providers.resolveContext` refused a client that is not its own
+  terminal interface, and a `providers.json` in `COPILOT_HOME` was not
+  used. A scratch relay between AED and the real binary therefore
+  answered `models.list` with a two-model stand-in catalog and added the
+  stand-in provider to `session.create` and `session.resume`, and passed
+  every other message through unchanged. Under AED the real binary then
+  created the session with AED's ID; listed no delegation tool and both
+  AED tools, in the tool list AED read back and in every provider
+  request; confirmed a downgrade made while idle, after which every
+  request named the second model at `high`; answered `aed_status`; ran an
+  approved shell command; passed a declined one to the agent as
+  "denied-interactively-by-user" with AED's message, and the turn
+  completed; ended a turn on Esc after `session.abort` with `session.idle`
+  `aborted`; resumed the recorded session with its
+  history, and its request used the recorded tier; applied an effort
+  raised by pumping while a shell approval waited to the next request of
+  the same turn (`medium`, then `high`); held a downgrade that came due
+  during a three-second request until the turn ended, then switched, so
+  the next turn's request used the new model; and, without `--tiers`,
+  started on the model the session reported. Usage arrived under
+  Copilot's names.
+- **Protocol only.** Driven directly by a probe, the same binary refused
+  `session.model.switchTo` to a model outside `allowedModels`, sent a
+  `/model` prompt to the provider as text without switching, reported a
+  switch made inside a turn as `applied` with `deferred: true` before it
+  applied at the turn's end, and accepted an unknown effort and an
+  unregistered model id without an error.
+- **Not established.** Anything with a sign-in or a real provider: the
+  real catalog and its efforts, whether a provider honours the effort,
+  Copilot's provider errors and limits, and the background helpers that
+  run under server-side feature flags, which the stand-in session never
+  started. Turns Copilot starts by itself were not exercised, and the
+  interrupt at close only in a fixture. Native Windows and macOS were not tried.
+
+### 2026-12-03 · Copilot CLI 1.0.119 · tool allowlist and unreported changes
+
+The same binary and offline setup as the entry above, after a review of
+the adapter.
+
+- **Protocol only.** `session.tools.getBuiltinDescriptors` listed 31
+  built-in tools, among them `manage_schedule`, `context_board`,
+  `send_inbox`, `read_inbox`, `ask_user`, `exit_plan_mode` and tool
+  search beside the delegation tools. With `tools.availableTools` set at
+  session creation, the session's tool list and every provider request
+  held only listed tools, and Copilot reported an unknown name in the
+  list as a `session.info`, without an error. A `setReasoningEffort` to
+  the effort the session already had was answered without a
+  `session.model_change`; a `switchTo` to the current model and effort
+  reported one. A switch queued behind a running turn and then
+  `session.abort` left the session on its old model, with no
+  `session.model_change`, and the next turn ran on the old model.
+- **Checked.** Under AED through the relay, with the allowlist and the
+  GitHub MCP server disabled in `session.create` and `session.resume`,
+  every provider request offered only tools from AED's list, and the
+  earlier checks gave the same results. Offline, Copilot starts no
+  GitHub MCP server either way, so the effect of disabling it was not
+  seen.
 
 ## Native host investigations
 

@@ -17,13 +17,14 @@ on. Keep the instruments playful and the engineering exact.
   computation or quota. Tier order is the operator's policy.
 - Instruments (`src/instrument.rs`) differ in mechanics, not appearance.
 - Host knowledge lives only in `src/claude.rs`, `src/codex.rs`,
-  `src/pi.rs` (with Pi's extension, `src/pi/aed.ts`) and `src/opencode.rs`
-  (with its loopback client, `src/opencode/http.rs`) and their fixtures in
-  `tests/session.py`. Use the host's own terms, field names and boundaries:
-  Claude Code, Pi and OpenCode apply settings from the next model call,
-  Codex from the next turn. Do not normalize unlike measurements. Pi and
-  OpenCode support is experimental until a live run with a real model is
-  recorded.
+  `src/pi.rs` (with Pi's extension, `src/pi/aed.ts`), `src/opencode.rs`
+  (with its loopback client, `src/opencode/http.rs`) and `src/copilot.rs`
+  and their fixtures in `tests/session.py`. Use the host's own terms,
+  field names and boundaries: Claude Code, Pi and OpenCode apply settings
+  from the next model call, Codex from the next turn, and Copilot CLI a
+  model from the next turn and an effort from the next model call. Do not
+  normalize unlike measurements. Pi, OpenCode and Copilot CLI support is
+  experimental until a live run with a real model is recorded.
 - Keep target, requested, confirmed and observed state apart. Never report
   a configuration the host did not confirm.
 - The managed agent may read the deck and ask for resources. It never adds

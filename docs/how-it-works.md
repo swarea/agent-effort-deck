@@ -9,7 +9,7 @@ flowchart LR
     operator(["Operator"]) -- "keys, mouse" --> instrument["Instrument<br/>pump · stove · clockwork"]
     instrument -- "charge over time" --> deck["Deck<br/>tiers, effort, grace, promotion"]
     deck -- "target model and effort" --> adapter["Host adapter"]
-    adapter -- "settings, notes" --> host["Agent CLI<br/>claude -p · codex app-server · pi --mode rpc · opencode serve"]
+    adapter -- "settings, notes" --> host["Agent CLI<br/>claude -p · codex app-server · pi --mode rpc · opencode serve · copilot --headless"]
     host -- "confirmed settings, served model, usage" --> adapter
     host -- "aed_status, aed_request_resources" --> adapter
     adapter -- "requests, approvals" --> operator
@@ -159,7 +159,7 @@ The instrument still advances in elapsed time. A real response clears the
 block. The provider manages its own retry and usage policy.
 
 **A host adapter** (`src/claude.rs`, `src/codex.rs`, `src/pi.rs`,
-`src/opencode.rs`) turns the deck's
+`src/opencode.rs`, `src/copilot.rs`) turns the deck's
 target into host settings, confirms what the host applied, and reports
 what it observed. The readout keeps four things apart:
 
@@ -183,7 +183,8 @@ also keeps its own terms: Claude Code has sessions and effort levels
 (`effortLevel`), Codex has threads and reasoning effort
 (`reasoningEffort`), Pi has sessions, runs and thinking levels
 (`thinkingLevel`), OpenCode has sessions, turns, steps and variants
-(`variant`). A setting with the same name, such as `high`, is not
+(`variant`), Copilot CLI has sessions, turns and model calls and
+reasoning effort (`reasoningEffort`). A setting with the same name, such as `high`, is not
 assumed to mean the same thing on another model or host.
 
 ## Claude Code
@@ -449,6 +450,148 @@ restores the deck's target, rather than assuming none can happen.
 - **Not offered.** Account, plan and rate-limit details, and transition
   notes to the agent.
 
+## Copilot CLI (experimental)
+
+Copilot CLI support is tested against protocol fixtures and was run with
+the real Copilot CLI 1.0.119 against a local stand-in for a provider,
+without a sign-in. It has not run with a real model. The findings behind
+it are in [Compatibility](compatibility.md).
+
+AED starts `copilot --headless --no-auto-update --stdio` and speaks
+Copilot's JSON-RPC protocol on its pipes, each message after a
+`Content-Length` header, as the Copilot SDK does. It is the server's only
+client. Copilot marks this protocol experimental and the CLI's source is
+not published; AED pins its method and field names to the SDK's generated
+types for the same CLI version. `connect` reports Copilot's version.
+
+- **What the launch keeps.** Copilot's own sign-in (its login or the
+  user's `gh` login) and settings in the selected `COPILOT_HOME`, and the
+  custom instructions Copilot loads by default, such as `AGENTS.md`. AED
+  never reads or passes credentials. AED leaves configuration discovery
+  and extensions off, as the SDK does by default: an extension could
+  switch the model and would report the switch as the SDK's own. So the
+  user's MCP servers, plugins, hooks and custom agents are not loaded.
+  AED also disables Copilot's built-in GitHub MCP server
+  (`github-mcp-server`), which a signed-in session would start; its tools
+  would not pass the tool allowlist below either. Whether a signed-in
+  Copilot honours the disable has not been seen, since no check signed in.
+  Copilot's headless server takes BYOK providers only from its client and
+  resolves `providers.json` only for its own terminal interface, so
+  models added there are not available.
+- **Catalog.** `models.list` lists the models the signed-in user may use,
+  with `supportedReasoningEfforts` in Copilot's order. It needs a sign-in;
+  without one AED stops with Copilot's reason. A model without efforts
+  cannot be a tier, and one the user's policy disables is left out.
+  Copilot accepted an effort no model lists, and a model it does not
+  know, without an error, so AED checks every tier against the catalog
+  itself. Without `--tiers`, AED creates the session without a model and
+  takes the one Copilot selected.
+- **The session.** AED creates it with an ID of its own and with a tool
+  allowlist (`tools.availableTools`): the built-in tools AED accepts (the
+  shell, files, search, fetching a URL, Copilot's documentation, its to-do
+  list, skills and the session database) and AED's own two. A tool
+  Copilot adds in a later version stays out until it is reviewed, so the
+  list fails closed; left out today are delegation, scheduling, plan
+  mode, questions, tool search and the background helpers' inbox. The
+  delegation tools are also excluded by name (`task`, `read_agent`,
+  `write_agent`, `list_agents`, `run_dynamic_workflow`,
+  `dynamic_workflows_manage`), and no built-in subagents run
+  (`includedBuiltinAgents: []`). AED's instructions are appended to
+  Copilot's system message, every permission request goes to AED, and no
+  questions, elicitations or mode switches are asked of a user. Before it
+  governs, AED has Copilot build the session's tool list and reads it
+  back (`session.tools.getCurrentMetadata`): it refuses to start if a
+  tool outside its list is offered or one of its own is missing, and
+  reads it again whenever Copilot reports that the tools changed. A
+  subagent that starts anyway closes the session.
+- **Applying a target.** Copilot queues a model switch behind a running
+  turn and applies it when the turn ends, and applies an effort change
+  from its next model call. AED therefore changes the model only between
+  turns: it widens the session's model allowlist (`allowedModels`) to the
+  current and the target model, sends `session.model.switchTo` with model
+  and effort, waits for Copilot's `session.model_change` reporting that
+  target and only then reads `session.model.getCurrent`, and narrows the
+  allowlist to the model the read shows. The switch request answers
+  `applied` also for a switch Copilot has only queued, so AED never takes
+  the answer as confirmation; an answer with another status, such as
+  `confirmation_required`, is a refusal. A switch Copilot queues anyway,
+  as when a turn it started itself is running, is dropped if that turn is
+  interrupted, and Copilot reports no change for it; when such a turn
+  ends without the change, AED reads the session and asks again. An
+  effort change goes out with `session.model.setReasoningEffort`, also
+  inside a running turn, and the read confirms it: Copilot reports no
+  `session.model_change` for an effort the session already had. A read
+  that differs from the request is shown as what Copilot applied and the
+  request is held as refused until the deck moves on, as is one Copilot
+  rejects, unless a change from elsewhere arrived meanwhile, which is
+  restored instead. A prompt waits until the whole target is confirmed.
+  AED reads the session again after every turn. The switch that brings a
+  new or resumed session to the deck's target happens before any turn,
+  must apply at once and is confirmed by the read.
+- **Other model switches.** The allowlist holds the session to the deck's
+  model: Copilot refused a switch to another model while it was in place.
+  `/model` and other commands in a prompt are sent as text, which Copilot
+  did not run. Copilot has no hook to refuse a switch before it happens,
+  so AED counts every `session.model_change` it did not ask for, reads the
+  session and restores the deck's target. Only a report with the source
+  `sdk` can be AED's own, and only the one report of each change AED
+  makes: an extension's change would also say `sdk`, so a second report
+  during AED's change counts as foreign. An effort change from elsewhere
+  is undone within the running turn.
+- **Agent awareness.** `aed_status` and `aed_request_resources` are
+  external tools of the session; Copilot asks AED to run them
+  (`external_tool.requested`) and AED answers with
+  `session.tools.handlePendingToolCall`. A request for any other tool is
+  answered with an error.
+- **Approvals.** A tool permission request (`permission.requested`)
+  reaches AED's approval with Copilot's kind and command or path. AED
+  answers `approve-once`, or `reject` with a short message, which the
+  agent reads before it continues. Requests Copilot settles itself, as on
+  an interrupt, are withdrawn.
+- **Turns.** A turn runs from the prompt (`session.send`) until Copilot
+  reports `session.idle`. Copilot's own `assistant.turn_start` marks each
+  model call within it. A turn Copilot starts by itself, for example when
+  background work finishes, is shown and governed like the operator's; if
+  the deck is exhausted, AED interrupts it.
+- **Interruption.** AED sends `session.abort`; Copilot settles pending
+  permission requests and reports `session.idle` with `aborted`.
+- **Closing.** When AED closes in order it interrupts a running turn
+  (`session.abort`) and asks the server to shut down
+  (`runtime.shutdown`) before it closes the server's input; Copilot
+  handles them in that order. Unless a signal is ending AED, it waits up
+  to three seconds for the turn to settle. Whether Copilot would resume
+  a turn cut off otherwise has not been checked.
+- **Observation.** Each model call reports `assistant.usage` with the
+  model and `reasoningEffort` Copilot used, the provider's own model name
+  (`responseModel`) and token counts. For the agent's own calls
+  (`interactionType` `conversation-agent`, no subagent), AED shows the
+  model and effort as observed and flags a difference from the confirmed
+  settings after the first call following a change, and shows the
+  provider's model name in the details view without comparing it. A
+  provider's model is named `provider/id` in the session and `id` in the
+  call; AED compares them as such. Usage is kept under Copilot's names:
+  the call's token counts (`inputTokens`, `outputTokens`,
+  `cacheReadTokens`, and so on). That is Copilot's record, not the
+  provider's execution.
+- **Requests outside the deck.** Copilot runs background helpers under
+  server-side feature flags, such as context sidekicks on small models it
+  names itself, and compacts a long conversation in the background. AED
+  found no session option for the sidekicks. `infiniteSessions` with
+  `enabled: false` would stop background compaction, but also Copilot's
+  own handling of a full context window in a long session, so AED leaves
+  it as the user has it. Calls that report an `interactionType` other than
+  the agent's (`conversation-background`, `conversation-compaction` and
+  the like) or an agent ID of their own are counted, the latest is shown
+  in the details view, and none is taken as the agent's observation. A
+  `subagent.started` event closes the session instead, whoever started
+  the subagent: the SDK's types and an offline run do not show whether
+  Copilot's own helpers announce themselves that way, and if they do, AED
+  stops rather than let a subagent run. The rubber-duck critic is defined
+  among Copilot's built-in agents, which `includedBuiltinAgents: []`
+  turns off.
+- **Not offered.** Account, plan and quota details, and transition notes
+  to the agent.
+
 ## Host problems and shutdown
 
 Claude Code and Codex report provider and account problems in their own terms: Claude
@@ -461,6 +604,9 @@ retry with its message text only, so AED shows that text unclassified.
 OpenCode reports a failed step or turn with its own error type, such as
 `provider.rate-limit`, and a retry with `session.retry.scheduled`; AED
 groups the types it knows and shows the rest as host errors.
+Copilot CLI reports a problem with `session.error`, an `errorType` such as
+`rate_limit` or `authentication` and often an `errorCode`; AED shows the
+code, or the type when there is none, grouped the same way.
 Claude defers automatic settings
 changes during a provider block. When work can resume, AED takes the
 current deck target. The operator can retry a failed turn with a new
@@ -573,7 +719,7 @@ switches. A controller pane can switch too.
 
 Resume uses the original working directory and native configuration
 location. `--host-home` sets `CLAUDE_CONFIG_DIR`, `CODEX_HOME`,
-`PI_CODING_AGENT_DIR` or `OPENCODE_CONFIG_DIR` in the child process. AED also checks the reported provider and, for Codex, the
+`PI_CODING_AGENT_DIR`, `OPENCODE_CONFIG_DIR` or `COPILOT_HOME` in the child process. AED also checks the reported provider and, for Codex, the
 authentication kind when available. Account identity within the same
 native environment remains under the host's control. Older records
 acquire this metadata on their next save. Select an older record
@@ -700,6 +846,14 @@ changed there, and runs with the user's plugins and without AED's tools.
 Because AED interrupts a running turn before it closes, reopening the
 session, with AED or with `opencode`, does not continue a turn on its
 own.
+
+Copilot CLI keeps a managed session in its own session state under
+`COPILOT_HOME`. AED's tools, instructions, tool exclusions, subagent
+setting and model allowlist are launch-scoped: Copilot keeps none of
+them across a restart, so AED sends them again on resume, and the same
+session opened with `copilot --resume` runs with the user's own tools,
+agents and models and without AED's tools or approvals. Copilot restored
+a resumed session's model and effort.
 
 AED starts and owns its protocol child. Native CLI attachment and App
 Server thread subscriptions do not transfer a running process into that

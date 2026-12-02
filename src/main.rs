@@ -2,6 +2,7 @@ mod claude;
 mod codex;
 mod config;
 mod control;
+mod copilot;
 mod engine;
 mod input;
 mod instrument;
@@ -31,12 +32,13 @@ Agent Effort Deck • Govern agent capability with a terminal instrument
 Usage
   aed [demo] [OPTIONS]             Open the credential-free instrument
   aed demo --json [OPTIONS]        Print the initial simulation state
-  aed models [claude|codex|pi|opencode] [--json]
+  aed models [claude|codex|pi|opencode|copilot] [--json]
                                    List a host's advertised catalog (default: codex)
   aed run claude [OPTIONS]         Open a managed Claude Code session
   aed run codex [OPTIONS]          Open a managed Codex thread
   aed run pi [OPTIONS]             Open a managed Pi session (experimental)
   aed run opencode [OPTIONS]       Open a managed OpenCode session (experimental)
+  aed run copilot [OPTIONS]        Open a managed Copilot CLI session (experimental)
   aed choose HOST [--save NAME] [--instrument KIND]
                                    Choose and order tiers from a native catalog
   aed presets [--json]             List named tier policies
@@ -103,6 +105,7 @@ enum Host {
     Pi,
     #[serde(rename = "opencode")]
     OpenCode,
+    Copilot,
 }
 
 impl Host {
@@ -112,6 +115,7 @@ impl Host {
             Self::Codex => "codex",
             Self::Pi => "pi",
             Self::OpenCode => "opencode",
+            Self::Copilot => "copilot",
         }
     }
 
@@ -121,6 +125,7 @@ impl Host {
             "codex" => Some(Self::Codex),
             "pi" => Some(Self::Pi),
             "opencode" => Some(Self::OpenCode),
+            "copilot" => Some(Self::Copilot),
             _ => None,
         }
     }
@@ -131,6 +136,7 @@ impl Host {
             Self::Codex => codex::environment(selected),
             Self::Pi => pi::environment(selected),
             Self::OpenCode => opencode::environment(selected),
+            Self::Copilot => copilot::environment(selected),
         }
     }
 }
@@ -426,9 +432,9 @@ fn run() -> Result<i32> {
         Some("run") => {
             let host = match args.get(1).map(String::as_str) {
                 Some(name) => Host::parse(name).with_context(|| {
-                    format!("aed run supports claude, codex, pi and opencode, not {name}")
+                    format!("aed run supports claude, codex, pi, opencode and copilot, not {name}")
                 })?,
-                None => bail!("usage: aed run claude|codex|pi|opencode [OPTIONS]"),
+                None => bail!("usage: aed run claude|codex|pi|opencode|copilot [OPTIONS]"),
             };
             args.drain(..2);
             Some(host)
@@ -554,7 +560,7 @@ fn run() -> Result<i32> {
                 println!("{}", serde_json::to_string_pretty(&records)?);
             } else if records.is_empty() && unstarted.is_empty() {
                 println!(
-                    "No managed sessions. Start one with aed run claude, codex, pi or opencode."
+                    "No managed sessions. Start one with aed run claude, codex, pi, opencode or copilot."
                 );
             } else {
                 for record in records {
@@ -659,7 +665,7 @@ fn run() -> Result<i32> {
                 .or_else(|| instrument::Kind::parse(&record.instrument));
             Some(record)
         }
-        (None, Some(_)) => bail!("--resume applies to aed run claude|codex|pi|opencode"),
+        (None, Some(_)) => bail!("--resume applies to aed run claude|codex|pi|opencode|copilot"),
     };
     ensure!(
         io::stdin().is_terminal() && io::stdout().is_terminal(),
@@ -703,6 +709,16 @@ fn run() -> Result<i32> {
             }
             Some(Host::OpenCode) => {
                 let (agent, deck) = opencode::Live::start(
+                    &options.tiers,
+                    options.tuning,
+                    record.as_ref(),
+                    environment.expect("live environment"),
+                    signals.flag(),
+                )?;
+                (deck, Some(Box::new(agent)))
+            }
+            Some(Host::Copilot) => {
+                let (agent, deck) = copilot::Live::start(
                     &options.tiers,
                     options.tuning,
                     record.as_ref(),
@@ -779,7 +795,7 @@ fn catalog_command(args: &[String]) -> Result<i32> {
         }
         None if !choose => Host::Codex,
         None => bail!(
-            "usage: aed choose claude|codex|pi|opencode [--save NAME] [--host-home DIRECTORY]"
+            "usage: aed choose claude|codex|pi|opencode|copilot [--save NAME] [--host-home DIRECTORY]"
         ),
     };
     let mut machine = false;
@@ -912,6 +928,26 @@ fn catalog_command(args: &[String]) -> Result<i32> {
                         efforts: model.variants,
                         excludes_ultra: false,
                     }
+                })
+                .collect()
+        }
+        Host::Copilot => {
+            let models = copilot::models(&environment)?;
+            if machine {
+                println!("{}", serde_json::to_string_pretty(&models)?);
+                return Ok(0);
+            }
+            models
+                .into_iter()
+                .map(|model| CatalogRow {
+                    label: if model.name == model.id {
+                        model.id.clone()
+                    } else {
+                        format!("{} ({})", model.id, model.name)
+                    },
+                    efforts: model.supported_reasoning_efforts,
+                    id: model.id,
+                    excludes_ultra: false,
                 })
                 .collect()
         }

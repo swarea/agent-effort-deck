@@ -1,4 +1,4 @@
-//! Owned native child processes and their JSON-line pipes.
+//! Owned native child processes and their JSON protocol pipes.
 
 use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
@@ -95,7 +95,17 @@ pub fn command(program: &str) -> Command {
     Command::new(program)
 }
 
-/// A child process that speaks newline-delimited JSON on stdio.
+/// How a protocol pipe separates its JSON messages.
+#[derive(Clone, Copy)]
+pub enum Framing {
+    /// One message per line.
+    Lines,
+    /// Each message after a `Content-Length` header block, as in the
+    /// Language Server Protocol's base protocol.
+    ContentLength,
+}
+
+/// A child process that speaks JSON on stdio.
 pub struct Pipe {
     name: &'static str,
     child: Child,
@@ -113,8 +123,17 @@ pub struct Pipe {
 impl Pipe {
     pub fn spawn(
         name: &'static str,
+        command: Command,
+        shutdown: Option<Arc<AtomicUsize>>,
+    ) -> Result<Self> {
+        Self::spawn_framed(name, command, shutdown, Framing::Lines)
+    }
+
+    pub fn spawn_framed(
+        name: &'static str,
         mut command: Command,
         shutdown: Option<Arc<AtomicUsize>>,
+        framing: Framing,
     ) -> Result<Self> {
         for key in INHERITED_IDENTITY {
             command.env_remove(key);
@@ -180,10 +199,20 @@ impl Pipe {
         let write_errors = reads.clone();
         pipe.workers.push(thread::spawn(move || {
             for message in writes {
-                let result = serde_json::to_writer(&mut stdin, &message)
-                    .map_err(io::Error::other)
-                    .and_then(|_| stdin.write_all(b"\n"))
-                    .and_then(|_| stdin.flush());
+                let result = match framing {
+                    Framing::Lines => serde_json::to_writer(&mut stdin, &message)
+                        .map_err(io::Error::other)
+                        .and_then(|_| stdin.write_all(b"\n")),
+                    Framing::ContentLength => serde_json::to_vec(&message)
+                        .map_err(io::Error::other)
+                        .and_then(|body| {
+                            stdin.write_all(
+                                format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes(),
+                            )?;
+                            stdin.write_all(&body)
+                        }),
+                }
+                .and_then(|_| stdin.flush());
                 if let Err(error) = result {
                     let _ = write_errors.send(Err(error.into()));
                     break;
@@ -191,6 +220,17 @@ impl Pipe {
             }
         }));
         pipe.workers.push(thread::spawn(move || {
+            if let Framing::ContentLength = framing {
+                let mut started = false;
+                loop {
+                    let message = read_framed(&mut stdout, name, &mut started);
+                    let stop = message.is_err();
+                    if reads.send(message).is_err() || stop {
+                        break;
+                    }
+                }
+                return;
+            }
             let mut line = Vec::new();
             loop {
                 line.clear();
@@ -299,6 +339,59 @@ impl Pipe {
             }
         }
     }
+}
+
+/// Reads one message framed by a `Content-Length` header block. `started`
+/// records that a whole message has arrived: until then, a line that is
+/// not one of the protocol's headers is the host's own text, such as an
+/// error it printed before its protocol started, and is reported as such.
+fn read_framed(stdout: &mut impl BufRead, name: &str, started: &mut bool) -> Result<Value> {
+    let mut length: Option<u64> = None;
+    let mut headers = false;
+    let mut header = Vec::new();
+    loop {
+        header.clear();
+        if (&mut *stdout).take(1024).read_until(b'\n', &mut header)? == 0 {
+            return Err(anyhow!("{name} closed its protocol stream"));
+        }
+        let line = String::from_utf8_lossy(&header);
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.is_empty() {
+            if headers {
+                break;
+            }
+            continue;
+        }
+        let text = || {
+            let text: String = line.trim().chars().take(300).collect();
+            anyhow!("{name}: {text}")
+        };
+        match line.split_once(':') {
+            Some((field, value)) if field.eq_ignore_ascii_case("content-length") => {
+                let value = value
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|_| anyhow!("{name} sent an invalid message length"))?;
+                if length.is_some_and(|length| length != value) {
+                    return Err(anyhow!("{name} sent conflicting message lengths"));
+                }
+                length = Some(value);
+            }
+            Some((field, _)) if *started || field.eq_ignore_ascii_case("content-type") => {}
+            _ => return Err(text()),
+        }
+        headers = true;
+    }
+    let length = length.with_context(|| format!("{name} sent a message without a length"))?;
+    if length > MESSAGE_LIMIT {
+        return Err(anyhow!("{name} protocol message exceeds 8 MiB"));
+    }
+    let mut body = vec![0; length as usize];
+    stdout.read_exact(&mut body)?;
+    let message = serde_json::from_slice(&body)
+        .with_context(|| format!("{name} sent a malformed message"))?;
+    *started = true;
+    Ok(message)
 }
 
 impl Pipe {
@@ -459,5 +552,57 @@ mod unix {
         fn flush(&mut self) -> io::Result<()> {
             self.inner.flush()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frames(input: &[u8]) -> Vec<Result<Value>> {
+        let mut reader = BufReader::new(input);
+        let mut started = false;
+        let mut read = Vec::new();
+        loop {
+            let message = read_framed(&mut reader, "Host", &mut started);
+            let stop = message.is_err();
+            read.push(message);
+            if stop {
+                return read;
+            }
+        }
+    }
+
+    fn error(result: &Result<Value>) -> String {
+        format!("{:#}", result.as_ref().unwrap_err())
+    }
+
+    #[test]
+    fn framed_messages_follow_their_headers() {
+        let read = frames(
+            b"Content-Length: 7\r\nContent-Type: application/json\r\n\r\n{\"a\":1}\
+              Content-Length: 2\r\nX-Later: kept\r\n\r\n{}",
+        );
+        assert_eq!(read[0].as_ref().unwrap(), &serde_json::json!({"a": 1}));
+        assert_eq!(read[1].as_ref().unwrap(), &serde_json::json!({}));
+        assert_eq!(error(&read[2]), "Host closed its protocol stream");
+    }
+
+    #[test]
+    fn a_header_block_without_a_valid_length_is_an_error() {
+        let read = frames(b"Content-Length: many\r\n\r\n{}");
+        assert_eq!(error(&read[0]), "Host sent an invalid message length");
+        let read = frames(b"Content-Length: 2\r\nContent-Length: 3\r\n\r\n{}");
+        assert_eq!(error(&read[0]), "Host sent conflicting message lengths");
+        let read = frames(b"Content-Length: 2\r\n\r\n{}Content-Type: x\r\n\r\n{}");
+        assert_eq!(error(&read[1]), "Host sent a message without a length");
+    }
+
+    #[test]
+    fn text_before_the_protocol_is_the_hosts_error() {
+        let read = frames(b"Error: Not authenticated\nContent-Length: 2\r\n\r\n{}");
+        assert_eq!(error(&read[0]), "Host: Error: Not authenticated");
+        let read = frames(b"Offline mode requires a provider\n");
+        assert_eq!(error(&read[0]), "Host: Offline mode requires a provider");
     }
 }
