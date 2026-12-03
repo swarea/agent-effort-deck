@@ -15,7 +15,7 @@ size = "42x26"
 size = "32x22"
 
 [profiles.shallow]
-size = "66x12"
+size = "66x8"
 
 [profiles.compact]
 size = "38x11"
