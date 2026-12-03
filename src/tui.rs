@@ -6,7 +6,7 @@ use crate::{
     Options,
     config::{Appearance, Colors, GaugeFill, GaugeStyle, MechanismStyle, Motion, Palette},
     engine::{Capability, Condition, Deck, PROMOTION_FLOOR, effort_threshold},
-    instrument::{Instrument, Kind, LOG_PERCENT, Response},
+    instrument::{Instrument, Kind, LOG_PERCENT, Response, Valve},
     session::Activity,
     store,
 };
@@ -872,13 +872,13 @@ fn spring(instrument: &Instrument) -> Option<Line> {
 fn tank(instrument: &Instrument, drain: f64) -> Option<Line> {
     let Instrument::Accumulator {
         stored_percent,
-        valve_open,
         output_per_second,
         ..
     } = instrument
     else {
         return None;
     };
+    let valve = instrument.valve()?;
     let cells = 8;
     let filled = ((instrument.load() * cells as f64).round() as usize).min(cells);
     let mut line = Line::new(Tone::Quiet, "TANK    [");
@@ -887,13 +887,18 @@ fn tank(instrument: &Instrument, drain: f64) -> Option<Line> {
     if *stored_percent > 0.05 {
         line.add(Tone::Accent, format!("  {stored_percent:.0}"));
     }
-    if *valve_open && *output_per_second > 0.005 {
+    if valve != Valve::Shut && *output_per_second > 0.005 {
         line.add(
             mechanism::outpaces(*output_per_second, drain),
             format!("  out +{output_per_second:.1}%/s"),
         );
     } else {
-        line.add(Tone::Quiet, if *valve_open { "  open" } else { "  shut" });
+        let state = match valve {
+            Valve::Shut => "  shut",
+            Valve::Open => "  open",
+            Valve::Metered => "  metered",
+        };
+        line.add(Tone::Quiet, state);
     }
     Some(line)
 }
@@ -1628,13 +1633,7 @@ fn response(
     }
     if let Some(open) = &agent.ui().resource_request {
         let request = &open.request;
-        let label = if open.met_at.is_some() {
-            "REQUEST MET"
-        } else if request.urgent {
-            "URGENT REQUEST"
-        } else {
-            "RESOURCE REQUEST"
-        };
+        let label = open.label();
         let repeats = if open.repeats > 0 {
             format!(" ×{}", open.repeats + 1)
         } else {
@@ -1954,7 +1953,7 @@ fn layout(
                 .ui()
                 .resource_request
                 .as_ref()
-                .is_some_and(|request| request.met_at.is_none())
+                .is_some_and(|request| request.confirmed_at.is_none())
             {
                 flags.push("Request");
             }
@@ -1965,15 +1964,10 @@ fn layout(
             }
         }
         frame.lines.push(Line::new(tone, status));
-        if let Instrument::Accumulator { valve_open, .. } = gauge.instrument {
-            let label = if *valve_open {
-                "Valve open"
-            } else {
-                "Valve shut"
-            };
+        if let Some(valve) = gauge.instrument.valve() {
             frame.lines.push(Line::new(
                 Tone::Quiet,
-                hints(view, &[(&[Action::Secondary], label)]),
+                hints(view, &[(&[Action::Secondary], valve.label())]),
             ));
         }
     } else {
@@ -2097,11 +2091,7 @@ fn layout(
                     if available > 0 && view.instrument_focus {
                         let host = agent.state(deck);
                         let blocked = host.activity == Activity::Blocked;
-                        let request = agent
-                            .ui()
-                            .resource_request
-                            .as_ref()
-                            .filter(|request| request.met_at.is_none());
+                        let request = agent.ui().resource_request.as_ref();
                         let approval = view.remote && !agent.ui().approvals.is_empty();
                         if available <= 2
                             && (blocked || host.pending || request.is_some() || approval)
@@ -2139,14 +2129,23 @@ fn layout(
                                     .lines
                                     .push(Line::new(Tone::Warning, issue.notice(agent.name())));
                             }
+                            if let Some(request) = request {
+                                let text = format!(
+                                    "{}  {} · {}",
+                                    request.label(),
+                                    clean(&request.request.capability),
+                                    clean(&request.request.reason),
+                                );
+                                let space = (height - 1).saturating_sub(frame.lines.len());
+                                frame.lines.extend(
+                                    wrap(&text, width)
+                                        .into_iter()
+                                        .take(space)
+                                        .map(|row| Line::new(Tone::Accent, row)),
+                                );
+                            }
                             if host.pending {
                                 frame.lines.push(host_label(agent, deck));
-                            }
-                            if let Some(request) = request {
-                                frame.lines.push(Line::new(
-                                    Tone::Accent,
-                                    format!("REQUEST  {}", clean(&request.request.capability)),
-                                ));
                             }
                         }
                     } else if available > 0 {
@@ -2624,7 +2623,10 @@ pub fn run(
             clock = first;
             if let Some(agent) = &mut agent {
                 agent.poll(&deck)?;
-                agent.ui_mut().track_request(&deck);
+                if agent.ui().resource_request.is_some() {
+                    let host = agent.state(&deck);
+                    agent.ui_mut().track_request(&deck, &host);
+                }
                 keeper.lock_session(&deck, agent.as_ref())?;
                 keeper.keep(&deck, &instrument, idle_drain, agent.as_mut(), false);
                 if let Some(server) = &mut control {
@@ -3050,7 +3052,7 @@ fn operate_mouse(
         MouseEventKind::Down(MouseButton::Left)
             if hit(controls.secondary, mouse.row, mouse.column) =>
         {
-            instrument.operate_secondary();
+            instrument_action(Action::Secondary, at, deck, instrument, view);
         }
         MouseEventKind::Drag(MouseButton::Left) => {
             if !hit(controls.pump, mouse.row, mouse.column) {

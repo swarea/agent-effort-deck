@@ -23,8 +23,8 @@ on. Keep the instruments playful and the engineering exact.
   field names and boundaries: Claude Code, Pi and OpenCode apply settings
   from the next model call, Codex from the next turn, and Copilot CLI a
   model from the next turn and an effort from the next model call. Do not
-  normalize unlike measurements. Pi, OpenCode and Copilot CLI support is
-  experimental until a live run with a real model is recorded.
+  normalize unlike measurements. Record the scope of experimental host
+  verification in `docs/compatibility.md`.
 - Keep target, requested, confirmed and observed state apart. Never report
   a configuration the host did not confirm.
 - The managed agent may read the deck and ask for resources. It never adds

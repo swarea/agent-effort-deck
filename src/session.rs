@@ -72,20 +72,35 @@ pub struct ResourceRequest {
     pub urgent: bool,
 }
 
-/// A request the operator has seen, until a recovery meets it.
+/// A request shown to the operator until the host confirms a higher deck target.
 pub struct OpenRequest {
     pub request: ResourceRequest,
     pub at: Instant,
     /// The deck's capability rank when the agent asked.
     pub rank: usize,
     pub repeats: u64,
-    pub met_at: Option<Instant>,
-    /// The agent has been told the request was met.
+    pub deck_raised: bool,
+    pub confirmed_at: Option<Instant>,
+    /// The agent has been told about the confirmed recovery.
     pub told: bool,
 }
 
-/// How long a met request stays on the instrument.
-const MET_DISPLAY: Duration = Duration::from_secs(6);
+/// How long a confirmed recovery stays on the instrument.
+const RECOVERY_DISPLAY: Duration = Duration::from_secs(6);
+
+impl OpenRequest {
+    pub fn label(&self) -> &'static str {
+        if self.confirmed_at.is_some() {
+            "REQUEST · HOST CONFIRMED"
+        } else if self.deck_raised {
+            "REQUEST · AWAITING HOST"
+        } else if self.request.urgent {
+            "URGENT REQUEST"
+        } else {
+            "RESOURCE REQUEST"
+        }
+    }
+}
 
 /// Whether the agent is working or waiting on the operator.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
@@ -307,14 +322,19 @@ impl Session {
         self.usage_latest = None;
     }
 
-    /// Marks an open request met once the deck rises above where it stood,
-    /// and clears it after a short display.
-    pub fn track_request(&mut self, deck: &Deck) {
+    /// Tracks a recovery at the host's configuration boundary.
+    pub fn track_request(&mut self, deck: &Deck, host: &HostState) {
         if let Some(open) = &mut self.resource_request {
-            if open.met_at.is_none() && deck.rank() > open.rank {
-                open.met_at = Some(Instant::now());
+            if open.confirmed_at.is_none() {
+                open.deck_raised = deck.rank() > open.rank;
+                if open.deck_raised && !host.pending && host.confirmed == deck.target() {
+                    open.confirmed_at = Some(Instant::now());
+                }
             }
-            if open.met_at.is_some_and(|at| at.elapsed() >= MET_DISPLAY) {
+            if open
+                .confirmed_at
+                .is_some_and(|at| at.elapsed() >= RECOVERY_DISPLAY)
+            {
                 self.resource_request = None;
             }
         }
@@ -327,7 +347,13 @@ impl Session {
                 "capability": open.request.capability,
                 "age_seconds": open.at.elapsed().as_secs(),
                 "repeats": open.repeats,
-                "status": if open.met_at.is_some() { "met" } else { "open" },
+                "status": if open.confirmed_at.is_some() {
+                    "host_confirmed"
+                } else if open.deck_raised {
+                    "deck_raised"
+                } else {
+                    "open"
+                },
             }),
         }
     }
@@ -442,7 +468,7 @@ impl Session {
                 Some(request) => {
                     self.resource_requests += 1;
                     let reply = match &mut self.resource_request {
-                        Some(open) if open.met_at.is_none() => {
+                        Some(open) if open.confirmed_at.is_none() => {
                             open.request = request;
                             open.repeats += 1;
                             format!(
@@ -456,10 +482,11 @@ impl Session {
                                 at: Instant::now(),
                                 rank: deck.rank(),
                                 repeats: 0,
-                                met_at: None,
+                                deck_raised: false,
+                                confirmed_at: None,
                                 told: false,
                             });
-                            "Delivered to the operator. Charge and capability are unchanged. aed_status shows when a recovery meets it.".into()
+                            "Delivered to the operator. Charge and capability are unchanged. aed_status tracks whether the deck rises and the host confirms the new settings.".into()
                         }
                     };
                     (true, reply)
@@ -472,6 +499,24 @@ impl Session {
             _ => (false, "AED tool unavailable.".into()),
         }
     }
+}
+
+/// A saved policy retains its own effort order and subset.
+pub fn saved_tiers_offered(
+    saved: &[crate::engine::Tier],
+    select: impl FnOnce(&[String]) -> Result<Vec<crate::engine::Tier>>,
+) -> bool {
+    let models: Vec<_> = saved.iter().map(|tier| tier.model.clone()).collect();
+    select(&models).is_ok_and(|offered| {
+        offered.len() == saved.len()
+            && saved.iter().zip(offered).all(|(saved, offered)| {
+                saved.model == offered.model
+                    && saved
+                        .efforts
+                        .iter()
+                        .all(|effort| offered.efforts.contains(effort))
+            })
+    })
 }
 
 /// Restore the recorded policy, or explicitly rebase it on a new selection.
@@ -501,7 +546,7 @@ pub fn resumed_deck(
             .map(|tier| tier.model.as_str())
             .collect();
         return Err(anyhow!(
-            "{host} no longer offers the recorded tiers ({}) with the same effort levels; resume with --tiers or --preset to choose new ones",
+            "{host} is missing a recorded model or effort from ({}); resume with --tiers or --preset to choose new ones",
             models.join(", ")
         ));
     }

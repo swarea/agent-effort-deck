@@ -40,7 +40,8 @@ Usage
   aed run opencode [OPTIONS]       Open a managed OpenCode session (experimental)
   aed run copilot [OPTIONS]        Open a managed Copilot CLI session (experimental)
   aed choose HOST [--save NAME] [--instrument KIND]
-                                   Choose and order tiers from a native catalog
+                                   Build a policy from a native catalog
+                                   Also accepts --cycle, --grace and --idle-drain
   aed presets [--json]             List named tier policies
   aed looks                        List appearance looks for --look
   aed keys                         List actions and the keys bound to them
@@ -56,7 +57,7 @@ Options
                           Pump strokes charge at once, stove logs burn down
                           over time, a wound clockwork releases at a steady
                           rate, a flywheel supplies from momentum, an
-                          accumulator holds charge until its valve opens,
+                          accumulator holds charge for a burst or metered flow,
                           and a pendulum rewards pushes timed to its swing
                           (default: pump)
   --tiers MODEL,MODEL,...  Host model tiers in the order the deck uses them;
@@ -64,7 +65,7 @@ Options
                           (default: one model from the current native configuration)
   --preset NAME            Use an ordered tier policy from aed/config.toml
   --host-home DIRECTORY   Use a native config directory for this invocation
-                          (also supported by aed models)
+                          (also supported by aed models and aed choose)
   --cycle SECONDS         Time to drain a full tier while the agent works (default: 90)
   --idle-drain PERCENT    Drain rate while the agent waits for the operator,
                           as a share of the working rate (default: 25)
@@ -561,17 +562,27 @@ fn run() -> Result<i32> {
             if machine {
                 println!("{}", serde_json::to_string_pretty(&presets)?);
             } else if presets.is_empty() {
-                println!("No presets. Add one to aed/config.toml in your user config directory.");
+                println!("No presets. Use aed choose HOST --save NAME or edit aed/config.toml.");
             } else {
                 for (name, preset) in presets {
-                    let instrument = preset
-                        .instrument
-                        .map_or(String::new(), |kind| format!("  · {}", kind.name()));
-                    println!(
-                        "{name}  {}  {}{instrument}",
+                    print!(
+                        "{name}  {}  {}",
                         preset.host.name(),
                         preset.tiers.join(" → ")
                     );
+                    if let Some(kind) = preset.instrument {
+                        print!("  · {}", kind.name());
+                    }
+                    for (label, value, unit) in [
+                        ("cycle", preset.cycle, "s"),
+                        ("grace", preset.grace, "s"),
+                        ("idle", preset.idle_drain, "%"),
+                    ] {
+                        if let Some(value) = value {
+                            print!("  · {value}{unit} {label}");
+                        }
+                    }
+                    println!();
                 }
             }
             return Ok(0);
@@ -809,9 +820,39 @@ impl CatalogRow {
         !self.efforts.is_empty()
             && !self.id.is_empty()
             && self.id.trim() == self.id
-            && !self.id.contains([',', '\0'])
+            && !self.id.contains([',', '='])
             && !self.id.chars().any(char::is_control)
     }
+}
+
+fn catalog_tiers(line: &str, rows: &[CatalogRow]) -> Result<Vec<String>> {
+    let mut seen = std::collections::HashSet::new();
+    line.split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let (number, efforts) = part
+                .split_once('=')
+                .map_or((part, None), |(number, levels)| (number, Some(levels)));
+            let row = number
+                .parse::<usize>()
+                .ok()
+                .and_then(|index| index.checked_sub(1))
+                .and_then(|index| rows.get(index))
+                .filter(|row| row.selectable())
+                .context("Choose distinct numbered models with reported effort.")?;
+            ensure!(
+                seen.insert(&row.id),
+                "Choose distinct numbered models. {} is already selected.",
+                row.id
+            );
+            let Some(efforts) = efforts else {
+                return Ok(row.id.clone());
+            };
+            let tier = format!("{}={efforts}", row.id);
+            crate::session::tier_efforts(&tier, &row.efforts)?;
+            Ok(tier)
+        })
+        .collect()
 }
 
 fn catalog_command(args: &[String]) -> Result<i32> {
@@ -823,14 +864,13 @@ fn catalog_command(args: &[String]) -> Result<i32> {
             host
         }
         None if !choose => Host::Codex,
-        None => bail!(
-            "usage: aed choose claude|codex|pi|opencode|copilot [--save NAME] [--host-home DIRECTORY]"
-        ),
+        None => bail!("usage: aed choose HOST [OPTIONS]; see aed --help"),
     };
     let mut machine = false;
     let mut home = None;
     let mut save = None;
     let mut instrument = None;
+    let mut pace = config::Pace::default();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--json" if !choose => machine = true,
@@ -849,10 +889,34 @@ fn catalog_command(args: &[String]) -> Result<i32> {
                         )?,
                 )
             }
+            "--cycle" | "--grace" | "--idle-drain" if choose => {
+                let value = args
+                    .next()
+                    .with_context(|| format!("missing value for {arg}"))?
+                    .parse()
+                    .with_context(|| format!("enter a number for {arg}"))?;
+                match arg.as_str() {
+                    "--cycle" => pace.cycle = Some(value),
+                    "--grace" => pace.grace = Some(value),
+                    _ => pace.idle_drain = Some(value),
+                }
+            }
             _ => bail!("unknown option {arg}; see aed --help"),
         }
     }
     if choose {
+        let defaults = Tuning::default();
+        Tuning {
+            cycle_seconds: pace.cycle.unwrap_or(defaults.cycle_seconds),
+            grace_seconds: pace.grace.unwrap_or(defaults.grace_seconds),
+            ..defaults
+        }
+        .validate()?;
+        ensure!(
+            pace.idle_drain
+                .is_none_or(|percent| (0.0..=100.0).contains(&percent)),
+            "--idle-drain must be 0–100 percent"
+        );
         ensure!(
             io::stdin().is_terminal() && io::stdout().is_terminal(),
             "aed choose needs an interactive terminal"
@@ -1003,6 +1067,7 @@ fn catalog_command(args: &[String]) -> Result<i32> {
         rows.iter().any(CatalogRow::selectable),
         "the catalog contains no governable models"
     );
+    println!("Use NUMBER=LEVEL/LEVEL to select and order efforts within a model.");
     let tiers = loop {
         print!("Tier numbers in order, or Enter to cancel > ");
         io::stdout().flush()?;
@@ -1011,20 +1076,11 @@ fn catalog_command(args: &[String]) -> Result<i32> {
         if line.trim().is_empty() {
             return Ok(0);
         }
-        let mut seen = std::collections::HashSet::new();
-        let choices: Option<Vec<_>> = line
-            .split(|c: char| c == ',' || c.is_whitespace())
-            .filter(|part| !part.is_empty())
-            .map(|part| {
-                let index = part.parse::<usize>().ok()?.checked_sub(1)?;
-                let row = rows.get(index).filter(|row| row.selectable())?;
-                seen.insert(&row.id).then(|| row.id.clone())
-            })
-            .collect();
-        if let Some(choices) = choices.filter(|choices| !choices.is_empty()) {
-            break choices;
+        match catalog_tiers(&line, &rows) {
+            Ok(choices) if !choices.is_empty() => break choices,
+            Ok(_) => println!("Choose at least one numbered model."),
+            Err(error) => println!("{}", error.to_string().replace(char::is_control, " ")),
         }
-        println!("Choose distinct numbered models with reported effort.");
     };
     let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
     let selection = if let Some(name) = save {
@@ -1034,9 +1090,9 @@ fn catalog_command(args: &[String]) -> Result<i32> {
                 host,
                 tiers,
                 instrument,
-                cycle: None,
-                grace: None,
-                idle_drain: None,
+                cycle: pace.cycle,
+                grace: pace.grace,
+                idle_drain: pace.idle_drain,
             },
         )?;
         format!("--preset {name}")
@@ -1044,7 +1100,17 @@ fn catalog_command(args: &[String]) -> Result<i32> {
         let instrument = instrument.map_or(String::new(), |kind| {
             format!(" --instrument {}", kind.name())
         });
-        format!("--tiers {}{instrument}", quote(&tiers.join(",")))
+        let mut selection = format!("--tiers {}{instrument}", quote(&tiers.join(",")));
+        for (flag, value) in [
+            ("--cycle", pace.cycle),
+            ("--grace", pace.grace),
+            ("--idle-drain", pace.idle_drain),
+        ] {
+            if let Some(value) = value {
+                selection.push_str(&format!(" {flag} {value}"));
+            }
+        }
+        selection
     };
     let home = home.map_or_else(String::new, |path| {
         format!(

@@ -68,7 +68,7 @@ const TOOLS: [&str; 2] = ["aed_status", "aed_request_resources"];
 /// for delegation, scheduling, plan mode, questions, tool search and the
 /// background helpers' inbox are left out, as is anything Copilot adds
 /// later until it is reviewed here.
-const ACCEPTED: [&str; 20] = [
+const ACCEPTED: [&str; 21] = [
     "bash",
     "read_bash",
     "stop_bash",
@@ -83,6 +83,7 @@ const ACCEPTED: [&str; 20] = [
     "apply_patch",
     "str_replace_editor",
     "grep",
+    "rg",
     "glob",
     "web_fetch",
     "fetch_copilot_cli_documentation",
@@ -460,9 +461,9 @@ impl Live {
         let mut params = governance(&session_id);
         let deck = match resume {
             Some(record) => {
-                let recorded: Vec<_> = record.tiers.iter().map(|tier| tier.model.clone()).collect();
-                let offered =
-                    select_tiers(&models, &recorded).is_ok_and(|tiers| tiers == record.tiers);
+                let offered = crate::session::saved_tiers_offered(&record.tiers, |names| {
+                    select_tiers(&models, names)
+                });
                 let deck =
                     crate::session::resumed_deck(record, "Copilot CLI", offered, names, |names| {
                         select_tiers(&models, names)

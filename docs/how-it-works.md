@@ -74,21 +74,22 @@ stops subdividing once the rotor is at rest. At the default timing, a
 full-speed rotor initially supplies three times working drain and holds
 about 27 points of potential charge.
 
-The accumulator stores charge in a tank of 120 points; a stroke adds 10
-and a full tank refuses more. The tank always leaks with a time constant
-of three cycles, and with the valve open it also discharges into the deck
-with a time constant of 10/90 of the cycle, so the open valve's share of
-what leaves, about 96%, reaches the deck. Both are exponential and
-computed exactly; AED splits advancement where the discharge falls to the
-drain rate, as for the stove. The other instruments supply when they are
-worked or on their own schedule. The accumulator is the one whose
-operator chooses when stored charge is delivered. In a scripted run from
-60% charge at working drain, twelve strokes at the start lifted the Pump
-deck at once, and its surplus was lost at the top tier, while the
-accumulator held the same strokes, shut, until a valve opened at 40
-seconds raised the effort from low to high within ten seconds. That is
-one scripted run; whether people use the reserve this way has not been
-measured.
+The accumulator stores up to 120 points and takes 10 per stroke.
+The valve cycles from shut to open to metered and back to shut. Open
+flow follows tank pressure, with a time constant of 10/90 of the cycle.
+Metered flow caps delivery at 1.8 times the working drain, then follows
+pressure once the tank holds fewer than 20 points. The leak is always
+present and has a time constant of three cycles. AED integrates the
+metered plateau and the exponential tail, splitting the tail near the
+point where flow matches drain.
+
+In paired 48-second demo runs at a 45-second cycle, each tank received
+twelve strokes before opening. From 32% initial charge, opening fully
+reached max effort for 49% of the run, while metering peaked at high.
+From 88%, both reached max and metering held it for 91% of the run,
+compared with 63% fully open. These scripted inputs compare recovery
+and sustained delivery under working drain. Human operating patterns
+and provider execution are outside the measurement.
 
 The pendulum keeps the bob's place and speed as one point turning at a
 fixed rate, a two-second swing whatever its width. A push adds a fixed
@@ -175,6 +176,12 @@ what it observed. The readout keeps four things apart:
 A target that differs from the confirmed settings is shown as pending.
 Nothing changes an inference request already in progress.
 
+An agent can ask for resources and give a reason. The request stays
+visible while a higher deck target awaits host confirmation, including
+in the controller when there is room. The host confirmation refers to
+the new configuration at that host's boundary. The request itself
+changes no charge or settings.
+
 The deck's terms are AED's own. Charge is a control quantity, not a
 measure of computation, tokens, quota or reasoning quality. A tier order
 is the operator's policy, not a ranking published by a provider. Models
@@ -244,18 +251,22 @@ edit text stay text; an instrument key that types nothing, such as F2,
 still works the instrument. Hints on screen follow the bindings.
 
 `aed choose claude`, `aed choose codex`, `aed choose pi`,
-`aed choose opencode` or `aed choose copilot` opens an optional numbered catalog. Enter model numbers in the order you want to govern them.
-`--save NAME` appends a new preset while retaining your existing
-preferences. The selector shows what the host advertises; whether your
-account can run a model is known only once the host accepts it.
+`aed choose opencode` or `aed choose copilot` opens a numbered catalog.
+Enter model numbers in tier order. For example, `2=low/high 1` selects
+two levels for model 2 and all advertised levels for model 1.
+`--save NAME` stores your selection alongside existing preferences.
+Add `--instrument`, `--cycle`, `--grace`, or `--idle-drain` to capture
+how you want to operate that policy. Execution access is checked by the host.
 
 `aed presets` lists the policies. Start one with
 `aed run claude --preset standard`. A preset sets the tier order and,
 with `instrument = "stove"`, the instrument a new session starts with.
 You select the native environment separately with `--host-home`.
 On resume, AED keeps the saved tiers unless you pass `--preset` or
-`--tiers`. An alias is resolved against the current catalog when you
-select a policy. Use a resolved ID when you want to pin a model.
+`--tiers`. It checks that the catalog still offers the recorded models
+and levels and preserves their saved order. An alias is resolved against
+the current catalog when you select a policy. Use a resolved ID when
+you want to pin a model.
 
 A look is a named set of appearance settings laid over your own for one
 session or pane: `aed run claude --look quiet`, `aed control --look

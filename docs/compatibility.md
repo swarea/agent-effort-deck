@@ -69,19 +69,21 @@ with a local stand-in in place of the provider (see the dated entry).
 
 ### OpenCode (experimental)
 
-OpenCode has not run under AED with a real model, so no OpenCode claim is
-**Observed**. **Checked** below means the real OpenCode server did it under
-AED with a local stand-in in place of the provider (see the dated entry).
+Live evidence covers effort changes within and between turns, one-time
+shell approval, and resume on one Anthropic model. **Checked** below
+refers to the real OpenCode server with a local stand-in provider.
 
 | Capability | OpenCode 2.4.1 |
 | --- | --- |
-| Catalog with per-model variants, read once plugins are active | Tested, Checked |
+| Catalog with per-model variants, read once plugins are active | Observed |
 | Model and variant set in one request, confirmed by a session read | Tested, Checked |
 | A read that differs from the request reported as applied, never as requested | Tested |
 | A rejected switch held as refused | Tested |
-| Target applied from the next model request, inside a turn | Tested, Checked |
+| Variant applied from the next model request, inside a turn | Observed |
+| Model switch inside a turn | Tested, Checked |
+| Variant changes between turns on an authenticated provider | Observed |
 | Configuration confirmed by the host | Host-reported |
-| Model and variant OpenCode selected for each step | Tested, Checked |
+| Model and variant OpenCode selected for each step | Observed |
 | Model name reported by the provider | Not observable |
 | Effort executed by the backend | Not observable |
 | Only OpenCode's built-in plugins loaded; startup refused otherwise | Tested, Checked |
@@ -93,45 +95,46 @@ AED with a local stand-in in place of the provider (see the dated entry).
 | A running turn interrupted before AED closes, so a later start does not resume it | Tested, Checked |
 | `aed_status` and `aed_request_resources` over client MCP | Tested, Checked (through Code Mode) |
 | Transition note to the agent | Not offered |
-| One-time tool approvals | Tested, Checked |
+| One-time tool approvals | Observed |
 | Interrupt | Tested, Checked |
-| Resume with the same deck | Tested, Checked |
+| Resume with the same deck | Observed |
 | Host usage kept under its native field names | Tested, Checked |
 | Provider problems shown with the host's error type | Tested |
 | Account and rate-limit details | Not offered |
 
 ### Copilot CLI (experimental)
 
-Copilot CLI has not run under AED with a real model or a sign-in, so no
-Copilot claim is **Observed**. **Checked** below means the real Copilot
-CLI did it under AED with a local stand-in in place of the provider,
-through a scratch relay described in the dated entry. "Protocol only"
-means the real binary did it when driven directly, not under AED.
+Live evidence covers model and effort changes between turns with an existing
+GitHub sign-in. **Checked** below refers to the real Copilot CLI with a
+local stand-in provider through the relay described in the dated entry.
+"Protocol only" means the real binary was driven directly.
 
 | Capability | Copilot CLI 1.0.119 |
 | --- | --- |
-| Catalog with per-model reasoning efforts (`models.list`) | Tested; refused without a sign-in, Checked |
+| Catalog with per-model reasoning efforts (`models.list`) | Observed |
 | A tier whose model or effort the catalog does not list refused by AED | Tested |
-| Model switch between turns, confirmed by `session.model_change` and a read | Tested, Checked |
+| Model switch between turns, confirmed by `session.model_change` and a read | Observed |
 | A switch answered `applied` not reported as confirmed before both | Tested |
 | A switch answered with another status (`confirmation_required`) held as refused | Tested |
 | A queued switch dropped with an interrupted turn read and asked for again | Tested; the drop Protocol only |
 | An effort change Copilot reports no event for, confirmed by the read | Tested; no event Protocol only |
 | A model switch that comes due inside a turn held until the turn ends | Tested, Checked |
 | Effort applied from the next model call, inside a turn | Tested, Checked |
+| Effort change between turns on an authenticated provider | Observed |
 | Configuration confirmed by the host | Host-reported |
-| Model and effort Copilot reported for each of the agent's calls | Tested, Checked |
+| Model and effort Copilot reported for each of the agent's calls | Observed |
 | Model name reported by the provider | Shown, not compared |
 | Effort executed by the backend | Not observable |
 | Copilot's background calls counted outside the deck | Tested |
-| Only the tools AED accepts offered (`availableTools`), delegation and built-in subagents removed, read back from the tool list | Tested, Checked |
+| Only accepted tool names in the native tool list | Observed |
+| Delegation tools excluded and no built-in subagents selected | Tested, Checked |
 | Built-in GitHub MCP server disabled | Sent, Checked as accepted; its effect needs a sign-in, Not verified |
 | Another model refused while the allowlist holds | Protocol only |
 | `/model` in a prompt not run as a command | Protocol only |
 | Changes AED did not make counted and undone, also one reported during AED's own change | Tested |
 | Turns Copilot starts by itself | Not verified |
 | A running turn interrupted before AED closes (Ctrl+C) | Tested |
-| `aed_status` and `aed_request_resources` as external tools | Tested, Checked |
+| External AED tools | `aed_status` Observed, `aed_request_resources` Tested and Checked |
 | Transition note to the agent | Not offered |
 | One-time tool approvals and declines | Tested, Checked |
 | Interrupt with `session.abort` | Tested, Checked |
@@ -708,6 +711,38 @@ the Clockwork supplied the deck. A separate short turn from a pasted
 parser example produced the [combined-view capture](live.png). The host
 reported usage under its native token field names.
 
+### 2026-12-03 · OpenCode 2.4.1 · authenticated Anthropic session
+
+In Linux under WSL, AED ran two turns on `anthropic/claude-haiku-4-5`
+with an existing Anthropic sign-in. A Pump stroke raised the target
+from `none` to `high` between turns. Each session read and step reported
+the selected model and variant. After closing and reopening AED,
+the same native session retained `high` and the next turn recalled the
+earlier reply. In a second session, a workspace permission rule
+required approval for a read-only shell command. AED raised the variant
+from `none` to `high` while the command waited. The confirming read
+reported `high` while the last observed step still showed `none`.
+After approving once, OpenCode reported `high` on the following step
+of the same turn. Live model switching between different IDs remains
+unverified. [OpenCode permissions](https://opencode.ai/docs/permissions)
+
+### 2026-12-03 · Copilot CLI 1.0.119 · authenticated GitHub session
+
+In Linux under WSL, AED listed 17 catalog rows through the signed-in
+CLI. Copilot advertised `rg` as its built-in search tool. AED now
+accepts that documented alias alongside `grep` and still reads back
+the full tool list. Two turns with `gpt-6-luna` completed at `none`
+and `low` after a Pump stroke. Copilot confirmed the settings and
+reported the corresponding effort on each call. The second turn
+recalled the first reply.
+
+A separate session called `aed_status` on `gpt-5.6-luna` at `low`.
+The operator promoted the deck to `gpt-6-luna` at `low`, and the next
+turn used the new model and recalled the earlier reply. Copilot had
+rejected a previous switch to `gpt-5.6-luna` at the advertised `none`
+level. AED kept the last confirmed model and surfaced the rejection.
+[Copilot command reference](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference)
+
 ## Native host investigations
 
 ### 2026-12-02 · OpenCode 1.2.27 · native Windows 11
@@ -779,3 +814,24 @@ delegation. All model requests in these experiments went to a
 fixed-response local provider. The experimental adapter that followed
 and its own evidence are recorded in the OpenCode table and in
 "OpenCode 2.4.1 · managed sessions without a model" above.
+
+### 2026-12-03 · Cursor Agent and Auggie
+
+Both Linux binaries answered ACP `initialize` over stdio without
+credentials. Cursor Agent `2026.12.02-8b70b6c` required login before
+`session/new`. Its CLI offers parameterized model selection,
+resumable chats and a JSON event stream in print mode. The local
+harness in `@cursor/sdk` 1.5.3 exposes a parameterized model catalog,
+a per-send selection, run model fields and tool allowlists. These
+declarations make it a candidate for next-turn control.
+[Cursor CLI](https://cursor.com/docs/cli/overview) · [Cursor SDK](https://www.npmjs.com/package/@cursor/sdk/v/1.5.3)
+
+Auggie `1.2.3` opened an offline ACP session with an empty model
+selector and advertised session load and resume. Its native CLI has
+per-model thinking selection and permission rules. The package is
+based on Pi and also offers a separate RPC mode. The offline CLI
+returned no selectable models.
+[Auggie CLI reference](https://docs.augmentcode.com/cli/reference) · [Auggie harness](https://www.augmentcode.com/blog/auggie-cli-harness-rebuild-53-percent-cheaper)
+
+Runtime read-back, application boundaries, and delegation controls
+remain unverified for both hosts. AED has no adapter for either.

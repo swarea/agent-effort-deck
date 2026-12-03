@@ -458,7 +458,7 @@ impl Action {
     pub fn about(self) -> &'static str {
         match self {
             Self::Operate => "stroke, add a log, wind, spin, charge or push the instrument",
-            Self::Secondary => "open or shut the stove's damper or the accumulator's valve",
+            Self::Secondary => "toggle the stove's damper or cycle the accumulator's valve",
             Self::NextInstrument => "switch to the next instrument",
             Self::Pump => "switch to the pump",
             Self::Stove => "switch to the stove",

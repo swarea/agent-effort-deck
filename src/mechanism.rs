@@ -9,6 +9,7 @@
 use crate::{
     instrument::{
         EMBER_PERCENT, EMBERS_BELOW, FIREBOX_PERCENT, Instrument, LOG_PERCENT, PUMP_REFILL_SECONDS,
+        Valve,
     },
     tui::{Line, Tone},
 };
@@ -502,13 +503,12 @@ pub fn draw(instrument: &Instrument, scene: &Scene, scale: usize) -> Vec<Line> {
         ),
         Instrument::Accumulator {
             stored_percent,
-            valve_open,
             leak_seconds,
             output_per_second,
             ..
         } => accumulator(
             (*stored_percent, instrument.load(), *leak_seconds),
-            *valve_open,
+            instrument.valve().expect("accumulator valve"),
             *output_per_second,
             instrument.next_gain(),
             scene,
@@ -584,7 +584,7 @@ pub fn outpaces(output: f64, drain_per_second: f64) -> Tone {
 /// A tank with its pressure, the valve and what leaves through it.
 fn accumulator(
     (stored_percent, load, leak_seconds): (f64, f64, f64),
-    valve_open: bool,
+    valve: Valve,
     output_per_second: f64,
     next_gain: Option<f64>,
     scene: &Scene,
@@ -592,17 +592,21 @@ fn accumulator(
 ) -> Vec<Line> {
     let inside = 10 * scale;
     let filled = ((load * inside as f64).round() as usize).min(inside);
-    let flowing = valve_open && output_per_second > 0.005;
+    let flowing = valve != Valve::Shut && output_per_second > 0.005;
     let mut middle = Line::new(Tone::Quiet, "│");
     middle.add(Tone::Accent, "▓".repeat(filled));
     middle.add(Tone::Quiet, format!("{}├─", "░".repeat(inside - filled)));
     middle.add(
-        if valve_open {
+        if valve != Valve::Shut {
             Tone::Bright
         } else {
             Tone::Quiet
         },
-        if valve_open { "○" } else { "⊗" },
+        match valve {
+            Valve::Shut => "⊗",
+            Valve::Open => "○",
+            Valve::Metered => "◐",
+        },
     );
     middle.add(Tone::Quiet, "─");
     middle.add(
@@ -619,8 +623,8 @@ fn accumulator(
             outpaces(output_per_second, scene.drain_per_second),
             format!("out {output_per_second:.1}/s"),
         )
-    } else if valve_open {
-        Line::new(Tone::Quiet, "open")
+    } else if valve != Valve::Shut {
+        Line::new(Tone::Quiet, valve.label())
     } else if stored_percent > 0.05 {
         Line::new(
             Tone::Quiet,

@@ -269,7 +269,12 @@ impl Live {
                 let offered = record.tiers.iter().all(|tier| {
                     models.iter().any(|model| {
                         model.id() == tier.model
-                            && model.supported_effort_levels.as_ref() == Some(&tier.efforts)
+                            && model
+                                .supported_effort_levels
+                                .as_ref()
+                                .is_some_and(|offered| {
+                                    tier.efforts.iter().all(|effort| offered.contains(effort))
+                                })
                     })
                 });
                 crate::session::resumed_deck(record, "Claude Code", offered, names, |names| {
@@ -747,14 +752,14 @@ impl Live {
     fn transition_note(&mut self, deck: &Deck) -> Option<String> {
         let state = deck.snapshot();
         if let Some(open) = &mut self.ui.resource_request
-            && open.met_at.is_some()
+            && open.confirmed_at.is_some()
             && !open.told
         {
             open.told = true;
-            return Some(format!(
-                "AED: the operator recovered the deck after your resource request; it now targets {} / {}.",
-                state.target.model, state.target.effort
-            ));
+            return Some(
+                "AED: after your resource request the host confirmed a higher deck setting. aed_status shows the current settings."
+                    .into(),
+            );
         }
         if state.target.model != self.told_model {
             let note = format!(

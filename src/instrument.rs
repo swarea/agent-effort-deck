@@ -34,6 +34,8 @@ const CHARGE_PERCENT: f64 = 10.0;
 /// share of the cycle: a full tank delivers most of its charge in a few
 /// seconds.
 const DISCHARGE_SHARE_OF_CYCLE: f64 = 10.0 / 90.0;
+/// The regulator limits flow to what the open valve delivers at this pressure.
+const METERED_PRESSURE: f64 = 20.0;
 /// A tank leaks with this time constant, as a share of the cycle, whether
 /// or not the valve is open: a reserve held for long loses some of itself.
 const LEAK_SHARE_OF_CYCLE: f64 = 3.0;
@@ -124,6 +126,29 @@ pub enum Response {
     Full,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Valve {
+    Shut,
+    Open,
+    Metered,
+}
+
+impl Valve {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Shut => "Valve shut",
+            Self::Open => "Valve open",
+            Self::Metered => "Valve metered",
+        }
+    }
+}
+
+/// Time at the regulated flow rate before the tank can no longer sustain it.
+fn metering_time(stored: f64, discharge: f64, leak: f64) -> f64 {
+    let cap = METERED_PRESSURE / discharge;
+    leak * ((stored - METERED_PRESSURE).max(0.0) / (METERED_PRESSURE + cap * leak)).ln_1p()
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "instrument", rename_all = "snake_case")]
 pub enum Instrument {
@@ -173,6 +198,9 @@ pub enum Instrument {
         stored_percent: f64,
         #[serde(default)]
         valve_open: bool,
+        /// Older records only stored whether the valve was open.
+        #[serde(default)]
+        metered: bool,
         discharge_seconds: f64,
         leak_seconds: f64,
         /// Charge released by the last advance, per second.
@@ -252,6 +280,7 @@ impl Instrument {
             Kind::Accumulator => Self::Accumulator {
                 stored_percent: 0.0,
                 valve_open: false,
+                metered: false,
                 discharge_seconds: tuning.cycle_seconds * DISCHARGE_SHARE_OF_CYCLE,
                 leak_seconds: tuning.cycle_seconds * LEAK_SHARE_OF_CYCLE,
                 output_per_second: 0.0,
@@ -345,14 +374,20 @@ impl Instrument {
             Self::Accumulator {
                 stored_percent,
                 valve_open: true,
+                metered,
                 discharge_seconds,
                 leak_seconds,
                 ..
-            } if *stored_percent > 0.0 => {
+            } if *stored_percent > 1e-9 && drain_per_second > 0.0 => {
+                if *metered && *stored_percent > METERED_PRESSURE + 1e-9 {
+                    let regulated =
+                        metering_time(*stored_percent, *discharge_seconds, *leak_seconds);
+                    return Duration::from_secs_f64(regulated.max(1e-9)).min(remaining);
+                }
                 let rate = 1.0 / discharge_seconds + 1.0 / leak_seconds;
                 let mut span = (1.0 / rate / 1000.0).max(0.05);
                 let output = stored_percent / discharge_seconds;
-                if output > drain_per_second && drain_per_second > 0.0 {
+                if output > drain_per_second {
                     // Split where the tank switches from net supply to net drain.
                     let balance = (output / drain_per_second).ln() / rate;
                     if balance > 1e-9 {
@@ -419,12 +454,15 @@ impl Instrument {
             }
             Self::Accumulator {
                 stored_percent,
+                valve_open,
+                metered,
                 discharge_seconds,
                 leak_seconds,
                 output_per_second,
                 ..
             } => {
                 (0.0..=TANK_PERCENT).contains(stored_percent)
+                    && (!metered || *valve_open)
                     && positive(*discharge_seconds)
                     && positive(*leak_seconds)
                     && output_per_second.is_finite()
@@ -577,13 +615,25 @@ impl Instrument {
         moved
     }
 
-    /// The instrument's second control, if it has one: the stove's damper.
+    pub fn valve(&self) -> Option<Valve> {
+        match self {
+            Self::Accumulator {
+                valve_open: false, ..
+            } => Some(Valve::Shut),
+            Self::Accumulator { metered: true, .. } => Some(Valve::Metered),
+            Self::Accumulator { .. } => Some(Valve::Open),
+            _ => None,
+        }
+    }
+
+    /// The instrument's second control, if it has one.
     pub fn secondary(&self) -> Option<&'static str> {
         match self {
             Self::Stove {
                 damper_open: true, ..
             } => Some("DAMPER OPEN"),
             Self::Stove { .. } => Some("DAMPER SHUT"),
+            Self::Accumulator { metered: true, .. } => Some("VALVE METERED"),
             Self::Accumulator {
                 valve_open: true, ..
             } => Some("VALVE OPEN"),
@@ -595,7 +645,17 @@ impl Instrument {
     pub fn operate_secondary(&mut self) {
         match self {
             Self::Stove { damper_open, .. } => *damper_open = !*damper_open,
-            Self::Accumulator { valve_open, .. } => *valve_open = !*valve_open,
+            Self::Accumulator {
+                valve_open,
+                metered,
+                ..
+            } => {
+                (*valve_open, *metered) = match (*valve_open, *metered) {
+                    (false, _) => (true, false),
+                    (true, false) => (true, true),
+                    (true, true) => (false, false),
+                };
+            }
             _ => {}
         }
     }
@@ -699,6 +759,7 @@ impl Instrument {
         if let Self::Accumulator {
             stored_percent,
             valve_open,
+            metered,
             discharge_seconds,
             leak_seconds,
             output_per_second,
@@ -712,10 +773,25 @@ impl Instrument {
             } else {
                 0.0
             };
+            let mut supplied = 0.0;
+            let mut remaining = seconds;
+            if *metered && *stored_percent > METERED_PRESSURE {
+                let cap = METERED_PRESSURE / *discharge_seconds;
+                let regulated = seconds.min(metering_time(
+                    *stored_percent,
+                    *discharge_seconds,
+                    *leak_seconds,
+                ));
+                let left = (*stored_percent + cap * *leak_seconds)
+                    * -(-regulated / *leak_seconds).exp_m1();
+                *stored_percent = (*stored_percent - left).max(METERED_PRESSURE);
+                supplied = cap * regulated;
+                remaining -= regulated;
+            }
             let rate = through_valve + 1.0 / *leak_seconds;
-            let left = *stored_percent * -(-seconds * rate).exp_m1();
+            let left = *stored_percent * -(-remaining * rate).exp_m1();
             *stored_percent = (*stored_percent - left).max(0.0);
-            let supplied = left * through_valve / rate;
+            supplied += left * through_valve / rate;
             if seconds > 0.0 {
                 *output_per_second = supplied / seconds;
             }
@@ -988,6 +1064,44 @@ mod tests {
         reference.operate_secondary();
         let expected = reference.release(Duration::from_secs(5));
         assert!((board.snapshot().charge_percent - before - expected).abs() < 1e-6);
+    }
+
+    #[test]
+    fn metering_holds_a_steady_flow_then_follows_pressure() {
+        let mut board = deck();
+        let mut tank = Instrument::new(Kind::Accumulator, Tuning::default());
+        for _ in 0..12 {
+            tank.actuate(&mut board);
+        }
+        tank.operate_secondary();
+        let mut open = tank.clone();
+        tank.operate_secondary();
+        assert_eq!(tank.valve(), Some(Valve::Metered));
+        let mut split = tank.clone();
+        let short = Duration::from_secs(20);
+        let long = Duration::from_secs(60);
+        let first = split.release(short);
+        assert!((first - 40.0).abs() < 1e-9);
+        assert!(open.release(short) > first);
+        assert!(open.stored_percent() < split.stored_percent());
+        let whole = tank.release(long);
+        let pieces = first + split.release(long - short);
+        assert!((whole - pieces).abs() < 1e-9);
+        assert!((tank.stored_percent() - split.stored_percent()).abs() < 1e-9);
+        assert!(tank.stored_percent() < METERED_PRESSURE);
+        tank.operate_secondary();
+        assert_eq!(tank.valve(), Some(Valve::Shut));
+        assert_eq!(tank.release(short), 0.0);
+    }
+
+    #[test]
+    fn a_saved_open_accumulator_without_regulation_stays_open() {
+        let mut tank = Instrument::new(Kind::Accumulator, Tuning::default());
+        tank.operate_secondary();
+        let mut saved = serde_json::to_value(&tank).unwrap();
+        saved.as_object_mut().unwrap().remove("metered");
+        let restored: Instrument = serde_json::from_value(saved).unwrap();
+        assert_eq!(restored, tank);
     }
 
     #[test]

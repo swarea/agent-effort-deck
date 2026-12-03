@@ -4,6 +4,14 @@
 
 The first version, not yet released.
 
+- The Accumulator valve adds a metered position for sustained flow, alongside
+  full discharge and holding a reserve.
+- Build presets with selected effort levels and pace in `aed choose`. Resume
+  retains the saved effort order as long as the native catalog offers those levels.
+- Resource requests show when the deck has risen and when the native host
+  confirms the higher settings.
+- Accept Copilot CLI's `rg` search alias in its managed tool list.
+
 - Tall panes show a scaled upright charge vessel. Shallow panes use a
   filled horizontal meter with effort marks and can move the controls
   alongside the mechanism. Wide panes use larger working parts.

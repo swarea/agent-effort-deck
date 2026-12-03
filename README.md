@@ -29,7 +29,7 @@ Cargo installs into its `bin` directory. If your terminal cannot find `aed`, add
 
 The demo needs no credentials. Press **Space** to operate the mechanism, **F5** to switch instruments, and **Q** to quit. AED prints how long the deck spent at each capability and how many actions you made.
 
-Try a reserve with `aed demo --instrument accumulator --initial 45 --cycle 60 --grace 8`. With the valve shut, press **Space** a few times. The tank fills as the deck drains. When **CRITICAL** appears, press **D** to open the valve and watch the deck recover. Close it again to save the remaining supply.
+Try a reserve with `aed demo --instrument accumulator --initial 45 --cycle 60 --grace 8`. With the valve shut, press **Space** a few times. The tank fills as the deck drains. When **CRITICAL** appears, press **D** for a burst. Press it again for a steadier flow, and once more to hold what's left.
 
 | Instrument | How it plays |
 | --- | --- |
@@ -37,7 +37,7 @@ Try a reserve with `aed demo --instrument accumulator --initial 45 --cycle 60 --
 | **Stove** | Add logs in advance. Open the damper with **D** for a hotter, shorter burn. |
 | **Clockwork** | Hold **Space** or drag the key to wind. The spring releases steadily and slows working drain. |
 | **Flywheel** | Tap or swipe right to build speed. A fast rotor supplies more charge, then coasts. Swipe left to brake. |
-| **Accumulator** | Pump into a reserve, then open the valve with **D** when the deck needs charge. |
+| **Accumulator** | Pump into a reserve. **D** cycles the valve through open, metered, and shut. |
 | **Pendulum** | Push with the swing as it crosses the center to build momentum. The timing cue previews a push, and the status shows whether it gained or lost energy. |
 
 Select a preview to see it in motion.
@@ -76,9 +76,11 @@ aed choose codex
 | `opencode` · OpenCode (experimental) | Next model request |
 | `copilot` · GitHub Copilot CLI (experimental) | Model on the next turn, reasoning effort on the next model call |
 
-Claude Code and Codex have been used with real models under AED. Pi, OpenCode, and Copilot CLI have run under AED with their real binaries and local stand-in providers. The compatibility table records the latest platform checks and the scope of the live evidence. [Compatibility details](docs/compatibility.md)
+Claude Code, Codex, OpenCode, and Copilot CLI have been used with real models under AED. Pi has run with its real binary and a local stand-in provider. [Compatibility details](docs/compatibility.md)
 
 Use advertised IDs from `aed models HOST`. Pi and OpenCode use `provider/id`. Add explicit levels with `MODEL=LEVEL/LEVEL`, lowest first, to choose the subset and order to govern. For example, `--tiers opus=high/max,sonnet` uses only high and max on Opus. Copilot CLI requires sign-in even for its model catalog.
+
+`aed choose HOST` accepts the same effort syntax with catalog numbers, such as `2=low/high 1`. Add `--save NAME` to reuse the policy, with optional `--instrument`, `--cycle`, `--grace`, and `--idle-drain`.
 
 ### Work in the session
 

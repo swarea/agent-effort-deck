@@ -552,9 +552,9 @@ impl Live {
         }
         let deck = match resume {
             Some(record) => {
-                let recorded: Vec<_> = record.tiers.iter().map(|tier| tier.model.clone()).collect();
-                let offered =
-                    select_tiers(&models, &recorded).is_ok_and(|tiers| tiers == record.tiers);
+                let offered = crate::session::saved_tiers_offered(&record.tiers, |names| {
+                    select_tiers(&models, names)
+                });
                 crate::session::resumed_deck(record, "OpenCode", offered, names, |names| {
                     select_tiers(&models, names)
                 })?

@@ -395,6 +395,15 @@ pub fn save_preset(name: &str, preset: &Preset) -> Result<()> {
     if let Some(kind) = preset.instrument {
         addition.push_str(&format!("instrument = \"{}\"\n", kind.name()));
     }
+    for (field, value) in [
+        ("cycle", preset.cycle),
+        ("grace", preset.grace),
+        ("idle_drain", preset.idle_drain),
+    ] {
+        if let Some(value) = value {
+            addition.push_str(&format!("{field} = {value}\n"));
+        }
+    }
     text.push_str(&addition);
     toml::from_str::<Config>(&text).context("validate the new preset")?;
     file.write_all(addition.as_bytes())?;

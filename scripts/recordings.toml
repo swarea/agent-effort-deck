@@ -72,7 +72,8 @@ profile = "upright"
 output = "accumulator.gif"
 args = ["demo", "--instrument", "accumulator", "--initial", "28", "--cycle", "38", "--grace", "5"]
 steps = [["see", "VALVE SHUT"], ["tap", "space", 6, 0.26], ["see", "CRITICAL"], ["key", "d"],
-         ["see", "DISCHARGING"], ["wait", 2], ["key", "d"], ["wait", 1.5]]
+         ["see", "DISCHARGING"], ["wait", 1.6], ["key", "d"], ["see", "VALVE METERED"],
+         ["wait", 3], ["key", "d"], ["see", "VALVE SHUT"], ["wait", 0.8]]
 
 [scenarios.pendulum]
 group = "animations"

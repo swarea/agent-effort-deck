@@ -107,6 +107,9 @@ def fixture():
         "id": "model-b", "model": "model-b", "displayName": "Model B",
         "supportedReasoningEfforts": [{"reasoningEffort": "extra"}],
     }
+    request_recovery = os.getenv("AED_TEST_REQUEST_RECOVERY")
+    if request_recovery:
+        model_a["supportedReasoningEfforts"].append({"reasoningEffort": "extra"})
     result(catalog, data=[model_a], nextCursor="page-2")
     catalog = next_request("model/list")
     assert catalog["params"]["cursor"] == "page-2"
@@ -271,6 +274,16 @@ def fixture():
     note("turn/completed", turn={"id": "turn-1", "status": "completed"})
 
     update = next_request("thread/settings/update")
+    if request_recovery:
+        assert update["params"] == {"model": "model-a", "effort": "extra", "threadId": "thread-1"}
+        note("thread/settings/updated", threadSettings={"model": "model-a", "effort": "extra"})
+        result(update)
+        turn = next_request("turn/start")
+        assert (turn["params"]["model"], turn["params"]["effort"]) == ("model-a", "extra")
+        result(turn, turn={"id": "turn-2"})
+        note("turn/completed", turn={"id": "turn-2", "status": "completed"})
+        assert not sys.stdin.read()
+        return
     assert update["params"] == {"model": "model-b", "effort": "extra", "threadId": "thread-1"}
     message(id=update["id"], error={"code": -32602, "message": "fixture rejection"})
     retry = next_request("thread/settings/update")
@@ -1292,7 +1305,7 @@ def copilot_fixture():
     allowed([state["model"]])
     current()
     answer(expect("session.tools.initializeAndValidate"))
-    tools = ["bash", "view", "edit", "aed_status", "aed_request_resources"]
+    tools = ["bash", "view", "edit", "rg", "aed_status", "aed_request_resources"]
     if scenario == "delegation":
         tools.append("task")
     answer(expect("session.tools.getCurrentMetadata"),
@@ -1982,6 +1995,21 @@ class SessionTests(unittest.TestCase):
         operations = self.read_events()[-1]["state"]["operations"]["local"]
         self.assertEqual(operations, {"charge": 3, "valve": 1})
 
+    def test_accumulator_valve_follows_its_drawn_control_after_resize(self):
+        terminal = self.open("demo", "--instrument", "accumulator", "--events", str(self.event_path),
+                             rows=14, columns=82)
+        terminal.click("VALVE SHUT")
+        terminal.expect("VALVE OPEN")
+        terminal.click("VALVE OPEN")
+        terminal.expect("VALVE METERED")
+        terminal.checked = len(terminal.raw)
+        terminal.resize(26, 42)
+        terminal.click("VALVE METERED")
+        terminal.expect("VALVE SHUT")
+        terminal.send(b"q")
+        terminal.finish(0)
+        self.assertEqual(self.read_events()[-1]["state"]["operations"]["local"], {"valve": 3})
+
     def test_pendulum_swings_from_a_push_and_shows_the_next_one(self):
         terminal = self.open("demo", "--instrument", "pendulum", "--initial", "50",
                              "--cycle", "3600", "--events", str(self.event_path),
@@ -2095,6 +2123,31 @@ class SessionTests(unittest.TestCase):
         terminal.expect("Codex left multi_agent enabled")
         terminal.finish(1, restored=False)
         self.assertNotIn(b"\x1b[?1049h", terminal.raw)
+
+    def test_resource_request_stays_pending_until_codex_confirms(self):
+        terminal = self.open("run", "codex", "--tiers", "model-a", "--initial", "35",
+                             "--cycle", "3600", "--stroke", "45", "--idle-drain", "0",
+                             "--events", str(self.event_path),
+                             env={**self.env, "AED_TEST_REQUEST_RECOVERY": "1"})
+        terminal.expect("LIVE · CODEX")
+        terminal.prompt("first confidential prompt")
+        terminal.expect("CODEX APPROVAL")
+        # The instrument works while that turn waits for the operator.
+        terminal.send(b" ")
+
+        def last_agent():
+            return self.read_events()[-1]["state"]["agent"]
+
+        self.wait_for(lambda: (last_agent()["resource_request"] or {}).get("status") == "deck_raised")
+        self.assertEqual(last_agent()["state"]["confirmed"]["effort"], "plain")
+        terminal.send(b"n")
+        terminal.expect("Turn complete.")
+        terminal.prompt("continue at the higher setting")
+        terminal.expect("REQUEST · HOST CONFIRMED")
+        self.wait_for(lambda: (last_agent()["resource_request"] or {}).get("status") == "host_confirmed")
+        self.assertEqual(last_agent()["state"]["confirmed"]["effort"], "extra")
+        terminal.send(b"q")
+        terminal.finish(0)
 
     def test_claude_guard_tools_approval_and_drift(self):
         native_home = Path(self.tmp, "native-home")
@@ -2240,17 +2293,22 @@ class SessionTests(unittest.TestCase):
         self.config_file.parent.mkdir(parents=True)
         self.config_file.write_text("# my preferences\n[appearance]\nview = 'instrument'\n")
         terminal = self.open("choose", "claude", "--save", "evening", "--instrument", "stove",
-                             env=self.env)
+                             "--cycle", "180", "--grace", "20", "--idle-drain", "0", env=self.env)
         terminal.expect("Tier numbers in order")
         terminal.send(b"3 1\r")
         terminal.expect("Choose distinct numbered models")
-        terminal.send(b"2 1\r")
+        terminal.send(b"2 1=missing\r")
+        terminal.expect('big offers low, high, not "missing"')
+        terminal.send(b"2 1=high/low\r")
         terminal.expect("aed run claude --preset evening")
         terminal.finish(0, restored=False)
         self.assertTrue(self.config_file.read_text().startswith("# my preferences"))
         presets = subprocess.check_output([BIN, "presets", "--json"], env={**os.environ, **self.env})
         self.assertEqual(json.loads(presets)["evening"],
-                         {"host": "claude", "tiers": ["small", "big"], "instrument": "stove"})
+                         {"host": "claude", "tiers": ["small", "big=high/low"],
+                          "instrument": "stove", "cycle": 180, "grace": 20, "idle_drain": 0})
+        listed = subprocess.check_output([BIN, "presets"], env={**os.environ, **self.env}, text=True)
+        self.assertIn("180s cycle  · 20s grace  · 0% idle", listed)
         # A new session starts on a preset's instrument.
         with self.config_file.open("a") as config:
             config.write('[presets.fire]\nhost = "claude"\ntiers = ["big"]\ninstrument = "stove"\n')
@@ -2500,7 +2558,7 @@ class SessionTests(unittest.TestCase):
         terminal.finish(0, restored=False)
 
     def test_opencode_governs_tools_approvals_and_interrupt(self):
-        terminal = self.open("run", "opencode", "--tiers", "fixture/big,small", "--initial", "0",
+        terminal = self.open("run", "opencode", "--tiers", "fixture/big=low/high,small", "--initial", "0",
                              "--grace", "1.5", "--cycle", "30", "--idle-drain", "0",
                              "--events", str(self.event_path), env=self.opencode_env("main"))
         terminal.expect("LIVE · OPENCODE")
