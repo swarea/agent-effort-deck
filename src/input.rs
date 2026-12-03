@@ -21,27 +21,52 @@ use std::{
 /// exit status, 128 + SIGHUP.
 pub const HANGUP: i32 = 129;
 
-/// Reads the events the terminal has delivered, waiting up to `timeout`
-/// for the first, and at most `limit` of them. Err(HANGUP) means the
-/// terminal is gone.
-///
-/// Crossterm 0.29 keeps reading a terminal that reports end of file or an
-/// error, so once the terminal hangs up its read never returns and no
-/// signal is acted on. AED therefore waits on the terminal itself and
-/// lets crossterm read only while the terminal is still there.
+/// Use a non-waiting read after Crossterm's poll, including when a partial
+/// input sequence runs out of bytes. Terminal raw-mode teardown restores the
+/// original settings. Unlike O_NONBLOCK, this leaves writes alone.
+#[cfg(unix)]
+pub fn prepare_terminal() -> io::Result<()> {
+    let mut settings = std::mem::MaybeUninit::<libc::termios>::uninit();
+    // SAFETY: tcgetattr initializes settings on success.
+    if unsafe { libc::tcgetattr(libc::STDIN_FILENO, settings.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut settings = unsafe { settings.assume_init() };
+    settings.c_cc[libc::VMIN] = 0;
+    settings.c_cc[libc::VTIME] = 0;
+    // SAFETY: settings is initialized and is read only for this call.
+    if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &settings) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Reads up to `limit` events, waiting up to `timeout` for the first.
+/// Err(HANGUP) means the terminal is gone.
 pub fn read_events(timeout: Duration, limit: usize) -> io::Result<Result<Vec<Event>, i32>> {
     let mut events = Vec::new();
-    if hung_up(Duration::ZERO)? {
-        return Ok(Err(HANGUP));
-    }
-    // Crossterm may hold events it has already read; take them first.
-    while events.len() < limit && event::poll(Duration::ZERO)? {
-        events.push(event::read()?);
-    }
-    if events.is_empty() && !timeout.is_zero() {
-        if hung_up(timeout)? {
-            return Ok(Err(HANGUP));
+    #[cfg(unix)]
+    {
+        // Drain Crossterm's parser before waiting for more terminal input.
+        // Its poll-based backend needs a positive budget even for cached events.
+        const IMMEDIATE: Duration = Duration::from_millis(1);
+        for wait in [Duration::ZERO, timeout] {
+            match poll_terminal(wait)? {
+                TerminalPoll::Closed => return Ok(Err(HANGUP)),
+                TerminalPoll::Interrupted => break,
+                TerminalPoll::Open => {}
+            }
+            while events.len() < limit && event::poll(IMMEDIATE)? {
+                events.push(event::read()?);
+            }
+            if !events.is_empty() || timeout.is_zero() {
+                break;
+            }
         }
+    }
+    #[cfg(windows)]
+    if limit > 0 && event::poll(timeout)? {
+        events.push(event::read()?);
         while events.len() < limit && event::poll(Duration::ZERO)? {
             events.push(event::read()?);
         }
@@ -49,23 +74,29 @@ pub fn read_events(timeout: Duration, limit: usize) -> io::Result<Result<Vec<Eve
     Ok(Ok(events))
 }
 
-/// The session's result, or the hangup status when it ended in an error
-/// because its terminal had gone: drawing to or sizing a hung-up terminal
-/// fails before AED reads it on some systems, such as macOS.
-pub fn or_hangup<T: From<i32>>(result: anyhow::Result<T>) -> anyhow::Result<T> {
+/// Terminal I/O can fail while a pane is closing, before the next input read.
+pub fn or_hangup(result: anyhow::Result<i32>, signal: Option<i32>) -> anyhow::Result<i32> {
     result.or_else(|error| {
-        if hung_up(Duration::ZERO).unwrap_or(true) {
-            Ok(T::from(HANGUP))
-        } else {
-            Err(error)
+        if let Some(code) = signal {
+            return Ok(code);
         }
+        #[cfg(unix)]
+        if matches!(poll_terminal(Duration::ZERO), Ok(TerminalPoll::Closed)) {
+            return Ok(HANGUP);
+        }
+        Err(error)
     })
 }
 
-/// Waits up to `timeout` for the terminal to have input, and says whether
-/// it hung up instead.
 #[cfg(unix)]
-fn hung_up(timeout: Duration) -> io::Result<bool> {
+enum TerminalPoll {
+    Open,
+    Closed,
+    Interrupted,
+}
+
+#[cfg(unix)]
+fn poll_terminal(timeout: Duration) -> io::Result<TerminalPoll> {
     let mut terminal = libc::pollfd {
         fd: libc::STDIN_FILENO,
         events: libc::POLLIN,
@@ -77,27 +108,15 @@ fn hung_up(timeout: Duration) -> io::Result<bool> {
         -1 => {
             let error = io::Error::last_os_error();
             if error.kind() == io::ErrorKind::Interrupted {
-                return Ok(false);
+                return Ok(TerminalPoll::Interrupted);
             }
             Err(error)
         }
-        _ if terminal.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 => Ok(true),
-        // macOS reports a terminal whose other side has closed as readable,
-        // with nothing to read: in raw mode that is end of file.
-        _ if terminal.revents & libc::POLLIN != 0 => {
-            let mut waiting: libc::c_int = 0;
-            // SAFETY: FIONREAD writes the count of readable bytes to `waiting`.
-            let status = unsafe { libc::ioctl(libc::STDIN_FILENO, libc::FIONREAD, &mut waiting) };
-            Ok(status != 0 || waiting == 0)
+        _ if terminal.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 => {
+            Ok(TerminalPoll::Closed)
         }
-        _ => Ok(false),
+        _ => Ok(TerminalPoll::Open),
     }
-}
-
-/// Windows reports a closed console through crossterm's own read.
-#[cfg(windows)]
-fn hung_up(timeout: Duration) -> io::Result<bool> {
-    event::poll(timeout).map(|_| false)
 }
 
 /// Bytes of one terminal write arrive well within this; a person cannot

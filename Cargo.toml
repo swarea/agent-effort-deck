@@ -21,6 +21,8 @@ unicode-segmentation = "1.12"
 toml = { version = "0.9", default-features = false, features = ["parse", "serde"] }
 
 [target.'cfg(unix)'.dependencies]
+# The poll-based reader returns on EOF and read errors.
+crossterm = { version = "0.29", default-features = false, features = ["use-dev-tty"] }
 libc = "0.2"
 signal-hook = "0.3"
 

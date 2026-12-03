@@ -950,7 +950,7 @@ pub fn run(
             }
         }
     })();
-    let result = crate::input::or_hangup(result);
+    let result = crate::input::or_hangup(result, signals.exit_code());
     signals.settle();
     drop(screen);
     result

@@ -210,6 +210,9 @@ fn granted_keyboard_flags() -> Option<u8> {
             }
             let mut byte = [0u8; 64];
             let read = io::stdin().lock().read(&mut byte).ok()?;
+            if read == 0 {
+                break;
+            }
             reply.extend_from_slice(&byte[..read]);
             let text = String::from_utf8_lossy(&reply);
             // The device-attributes reply ends with "c" after "\x1b[?".
@@ -248,6 +251,11 @@ pub(crate) struct Screen {
 impl Screen {
     pub(crate) fn open(mouse: bool, appearance: &Appearance) -> Result<Self> {
         terminal::enable_raw_mode()?;
+        #[cfg(unix)]
+        if let Err(error) = crate::input::prepare_terminal() {
+            let _ = terminal::disable_raw_mode();
+            return Err(error.into());
+        }
         let rgb_color = std::env::var("COLORTERM")
             .is_ok_and(|term| matches!(term.as_str(), "truecolor" | "24bit"))
             || std::env::var("TERM").is_ok_and(|term| term.contains("direct"));
@@ -2629,7 +2637,7 @@ pub fn run(
         };
         Ok(code)
     })();
-    let result = crate::input::or_hangup(result);
+    let result = crate::input::or_hangup(result, signals.exit_code());
     signals.settle();
     drop(screen);
     if agent.is_none() {

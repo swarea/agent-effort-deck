@@ -2968,8 +2968,13 @@ class SessionTests(unittest.TestCase):
         # end the session, stopping its host, rather than read it forever;
         # a signal sent then must still end it.
         for then in (None, signal.SIGTERM):
-            terminal = self.open("run", "claude", "--tiers", "big,small", env=self.env)
+            self.event_path.unlink(missing_ok=True)
+            terminal = self.open("run", "claude", "--tiers", "big,small",
+                                 "--events", str(self.event_path), env=self.env)
             terminal.expect("LIVE")
+            if then:
+                # An incomplete mouse sequence must return to the event loop too.
+                terminal.send(b"\x1b[<")
             terminal.hang_up()
             if then:
                 os.kill(terminal.pid, then)
@@ -2981,6 +2986,7 @@ class SessionTests(unittest.TestCase):
                 time.sleep(0.05)
             terminal.pid = None
             self.assertIn(os.waitstatus_to_exitcode(ended[1]), (129, 143))
+            self.assertEqual(self.read_events()[-1]["event"], "session_end")
             self.wait_for(lambda: subprocess.run(["pgrep", "-f", self.tmp],
                                                  capture_output=True).returncode == 1)
 
