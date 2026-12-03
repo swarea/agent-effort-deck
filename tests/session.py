@@ -1773,6 +1773,27 @@ class SessionTests(unittest.TestCase):
         terminal.finish(0)
         self.assertEqual(self.read_events()[-1]["state"]["strokes"], 2)
 
+    def test_pump_handle_springs_back_when_releases_never_arrive(self):
+        # Granted event types, but the releases are lost, as behind some
+        # multiplexers. The piston is the column of its rod's end.
+        terminal = self.open("demo", "--initial", "50", "--cycle", "3600", kitty="full")
+        terminal.expect("50%")
+        rest = terminal.position("╋")[0]
+        pistons = []
+        for shown in ("56%", "62%"):
+            terminal.checked = len(terminal.raw)
+            terminal.send(b"\x1b[32u")  # A press with no release after it.
+            terminal.expect(shown)
+            time.sleep(0.6)  # Longer than the spring-back of a released handle.
+            pistons.append(terminal.position("╋")[0])
+            time.sleep(PUMP_REFILL)
+        terminal.send(b"q")
+        terminal.finish(0)
+        # The first press holds the handle down, awaiting its release; the
+        # second shows the release is not coming and the handle springs back.
+        self.assertGreater(pistons[0], rest)
+        self.assertEqual(pistons[1], rest)
+
     def test_clockwork_winds_while_held(self):
         terminal = self.open("demo", "--instrument", "clockwork", "--initial", "50",
                              "--cycle", "3600", "--events", str(self.event_path))

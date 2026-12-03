@@ -669,6 +669,11 @@ struct View {
     /// The pump's handle is down: its key or pointer has not been released.
     /// Set only where the terminal reports releases.
     handle_held: bool,
+    /// The pump's key was pressed and its release has not arrived.
+    key_down: bool,
+    /// The terminal granted release reports but a second press came without
+    /// one, as behind some multiplexers. The handle then springs back.
+    releases_lost: bool,
     /// F5 was pressed once to switch to this instrument, which would lose
     /// what the current one stores.
     switch_to: Option<(Instant, Kind)>,
@@ -3093,6 +3098,7 @@ fn dispatch_remote(
         Remote::FocusLost => {
             view.crank = None;
             view.handle_held = false;
+            view.key_down = false;
         }
         Remote::Mouse(mouse) => operate_mouse(mouse, at, deck, instrument, view, controls),
         Remote::Action(action, kind) if action.instrument() => {
@@ -3102,6 +3108,7 @@ fn dispatch_remote(
                 KeyEventKind::Release => {
                     if action == Action::Operate {
                         view.handle_held = false;
+                        view.key_down = false;
                     }
                     return;
                 }
@@ -3126,6 +3133,7 @@ fn dispatch(
     if matches!(input, Event::FocusLost | Event::Resize(..)) {
         view.crank = None;
         view.handle_held = false;
+        view.key_down = false;
         return Ok(None);
     }
     if let Event::Mouse(mouse) = input {
@@ -3178,6 +3186,7 @@ fn dispatch(
         KeyEventKind::Release => {
             if view.keys.action(&key, false) == Some(Action::Operate) {
                 view.handle_held = false;
+                view.key_down = false;
             }
             return Ok(None);
         }
@@ -3372,7 +3381,14 @@ fn instrument_action(
     view: &mut View,
 ) {
     let chosen = match action {
-        Action::Operate => return key_stroke(deck, instrument, view, at),
+        Action::Operate => {
+            // Only presses reach here for the pump, never its repeats.
+            if view.exact_keys && instrument.kind() == Kind::Pump {
+                view.releases_lost |= view.key_down;
+                view.key_down = true;
+            }
+            return key_stroke(deck, instrument, view, at);
+        }
         Action::Secondary => {
             match instrument.kind() {
                 Kind::Stove => view.count("damper"),
@@ -3425,7 +3441,8 @@ fn key_stroke(deck: &mut Deck, instrument: &mut Instrument, view: &mut View, now
     if !repeat {
         stroke(deck, instrument, view);
         // Where releases are reported, the handle stays down until then.
-        view.handle_held = view.exact_keys && instrument.kind() == Kind::Pump;
+        view.handle_held =
+            view.exact_keys && !view.releases_lost && instrument.kind() == Kind::Pump;
     }
 }
 

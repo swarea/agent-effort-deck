@@ -36,7 +36,9 @@ seconds, a person's pace rather than a share of the cycle, so the pump's
 rate has a ceiling of a stroke per 0.4 seconds however it is worked. The
 refill runs from the press, whether or not the terminal reports releases,
 so every input method pumps alike; a reported release only returns the
-drawn handle. The stove queues a log, which
+drawn handle. If a press arrives while the handle is still down, the
+terminal is not delivering releases, and the handle springs back after
+each stroke from then on. The stove queues a log, which
 catches after three seconds, or one second when fuel is already burning,
 and then releases its fuel exponentially with a
 time constant of 25/90 of the cycle; the firebox refuses a fourth log.
