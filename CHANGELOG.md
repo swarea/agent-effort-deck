@@ -4,6 +4,14 @@
 
 The first version, not yet released.
 
+- Wide, shallow panes fit a working mechanism alongside the charge gauge.
+  Pendulum shows whether the last push added energy or braked the swing.
+  Reduced motion steadies the drawing while keeping the timing cue live.
+- Conversation scrolling follows the text you are reading as a reply
+  streams. Scroll with Page Up, Page Down, or the mouse wheel.
+- Terminal hang-up leaves the input loop on both macOS architectures.
+  Copilot waits for the active turn to settle before shutdown on a signal.
+  A final event-log line that misses its deadline reports an incomplete log.
 - Govern a GitHub Copilot CLI session with `aed run copilot`,
   `aed models copilot` and `aed choose copilot` (experimental). AED starts
   Copilot's headless server with the user's sign-in, offers the agent

@@ -151,18 +151,17 @@ means the real binary did it when driven directly, not under AED.
 | Terminals without it | Tested (120 ms repeat heuristic, which covers macOS's default repeat rate) |
 | Static Linux archive (`x86_64-unknown-linux-musl`) | Tested by `scripts/package.sh`: runs outside the checkout with an empty environment |
 | Static Linux archive (`aarch64-unknown-linux-musl`) | Cross-built and packaged; not run |
-| macOS ARM64 and x86_64 (macos-15 and macos-15-intel, CI) | `scripts/check.sh` passes natively: formatting, Clippy, 51 unit tests and the 43 terminal fixtures in a pseudo-terminal. Both build a snapshot package and run it outside the checkout. Not yet operated by hand or with a real agent. |
+| macOS ARM64 and x86_64 (macos-15 and macos-15-intel, CI) | Native pseudo-terminal fixtures and snapshot archive smoke tests passed in [the shutdown fix check](https://github.com/swarea/agent-effort-deck/actions/runs/46999743426). Interactive use and authenticated agent sessions remain unverified. |
 | Windows ARM64 MSVC | Rust 1.88 cross-target check |
 | Windows 11 x64, GNU build | Five native ConPTY fixtures passed. Covered the demo, a managed Codex fixture through an npm-style shim, process and controller lifecycle, and resume from a differently cased directory. Observed with the real Codex CLI 0.146.0 up to its account limit (see below). |
-| Windows Server 2025 x64, MSVC (CI) | `scripts/check.sh` with the native ConPTY fixtures, and a ZIP snapshot |
+| Windows Server 2025 x64, MSVC (CI) | Native ConPTY fixtures and ZIP snapshot smoke test. |
 | Operating from another pane (`aed control`) | Observed on Linux with Unix sockets. Tested on Windows with named-pipe discovery, pairing, strokes, detach and reconnect. |
 
-Closing a Windows console window, logging off or shutting down reaches
-AED as a console event, which it handles as a terminal hangup on Unix: it
-holds the close while it saves its record, ends its log and stops its
-host. This is not verified; pywinpty ends a process instead of closing
-its console, and a console started from a non-interactive session had no
-window to close.
+The Unix hang-up fixtures close the pseudo-terminal master and require
+AED to finish its event log and stop its native host. The OpenCode
+fixture checks that the interrupt reaches the server and the turn settles.
+Windows console-close, logoff, and shutdown events have an OS deadline.
+The ConPTY fixtures verify keyboard exit and forced process-job cleanup.
 
 On Windows each host is created suspended inside a job that AED itself
 belongs to, then moved into a job of its own before its first thread
@@ -683,6 +682,22 @@ the adapter.
   earlier checks gave the same results. Offline, Copilot starts no
   GitHub MCP server either way, so the effect of disabling it was not
   seen.
+
+### 2026-12-03 · macOS and Linux · orderly terminal hang-up
+
+On both macOS runners, samples placed AED in Crossterm 0.29's Mio
+reader after SIGHUP had reached AED's signal handler. A Darwin trace
+showed the system poll interrupted by the signal just before Crossterm
+entered its read loop. Another trace reported `POLLIN | POLLHUP` after a
+failed draw. Counting readable bytes with `FIONREAD` did not cover the
+closure between the two polls.
+
+The Unix input path now uses Crossterm's poll-based backend. Raw reads
+can finish when an input sequence is incomplete, and an interrupted
+system poll returns control to AED. Linux, Apple Silicon and Intel
+fixtures confirmed terminal hang-up closes the session and interrupts
+OpenCode. This is pseudo-terminal evidence. SIGKILL and a process crash
+cannot run the orderly shutdown path.
 
 ## Native host investigations
 

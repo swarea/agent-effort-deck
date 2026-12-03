@@ -17,7 +17,8 @@ no account or model. Linux and macOS use `tests/session.py` for Claude Code,
 Codex, Pi, OpenCode and Copilot CLI. Windows uses `tests/windows.py` for the demo, Codex fixture,
 controller and process lifecycle. Install `pywinpty==3.1.2` for the Windows
 fixtures. Run the script in Git Bash, or run it from PowerShell using
-`bash scripts/check.sh`. CI uses Rust 1.88 on all three platforms.
+`bash scripts/check.sh`. CI uses Rust 1.88 on Linux, macOS ARM64 and
+x86_64, and Windows.
 
 A live check needs a signed-in host CLI and uses its quota. Run it in a
 scratch directory, and record what it showed in
@@ -83,7 +84,8 @@ pseudo-terminal by `scripts/record.py` (it needs the `pyte` and `pillow`
 Python packages). Regenerate them after a visible change:
 
 ```sh
-scripts/record.py docs/pump.gif 42x26 "until:CRITICAL,wait:1.2,tap:3:0.22,until:CRITICAL,until:Sonnet,wait:0.3,tap:5:0.18,until:Sonnet → Opus,wait:3" -- target/release/aed demo --initial 30 --cycle 20 --grace 3
+scripts/record.py docs/pump.gif 66x14 "wait:1.6,tap:3:0.65,until:CRITICAL,wait:0.7,tap:1:0.5,wait:1.2" -- target/release/aed demo --initial 24 --cycle 25 --grace 3
+scripts/record.py docs/pendulum.gif 66x14 "wait:0.5,tap:7:2,wait:2" -- target/release/aed demo --instrument pendulum --initial 46 --cycle 80
 scripts/record.py docs/stove.gif 42x26 "wait:1.5,tap:1:0.3,until:+,wait:2,tap:2:0.5,wait:0.4,key: ,wait:4,key:d,wait:6" -- target/release/aed demo --instrument stove --initial 35 --cycle 30
 HOLD=$(python3 -c "print(','.join(['key: ,wait:0.035'] * 45))")
 scripts/record.py docs/clockwork.gif 42x26 "wait:1.2,$HOLD,wait:5,$HOLD,wait:5" -- target/release/aed demo --instrument clockwork --initial 45 --cycle 30

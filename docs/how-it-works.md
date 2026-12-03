@@ -187,6 +187,99 @@ also keeps its own terms: Claude Code has sessions and effort levels
 reasoning effort (`reasoningEffort`). A setting with the same name, such as `high`, is not
 assumed to mean the same thing on another model or host.
 
+## Configure AED
+
+`aed run claude`, `aed run codex`, `aed run pi`, `aed run opencode` and
+`aed run copilot` start on the effective native model.
+For a reusable multi-tier deck, add a preset to
+`$XDG_CONFIG_HOME/aed/config.toml`. The default is
+`~/.config/aed/config.toml` on Unix and `%APPDATA%\aed\config.toml` on
+Windows. AED also reads an existing Windows configuration under
+`%HOME%\.config\aed`.
+Use the advertised IDs or aliases from `aed models HOST`, in the order
+you want the deck to use them.
+
+```toml
+[deck]                  # the pace of every new managed session
+cycle = 600             # seconds a full range lasts while the agent works
+grace = 20              # seconds to recover at zero charge
+idle_drain = 10         # percent of that drain while it waits for you
+
+[presets.standard]
+host = "claude"
+tiers = ["sonnet", "haiku"]
+cycle = 300             # a preset may set its own pace
+
+[appearance]
+gauge = "auto"          # auto, horizontal, vertical
+gauge_fill = "solid"    # solid, segments
+mechanism = "drawn"     # drawn, text
+palette = "auto"       # auto, terminal, monochrome
+view = "combined"      # combined, instrument
+motion = "normal"      # normal, reduced
+
+[appearance.colors]
+charge = "#79bcc6"
+warning = "#d99452"
+
+[controls]
+mouse = true
+
+[controls.keys]         # each named action gets exactly these keys
+operate = ["space", "f2"]
+pump = ["1"]            # the instruments have no key of their own by default
+stove = ["2"]
+```
+
+The bindable actions are `operate`, `secondary`, `next-instrument`,
+`pump`, `stove`, `clockwork`, `flywheel`, `accumulator`, `pendulum`, `gauge-fill`, `compose`,
+`conversation`, `details`, `focus`, `scroll-up`, `scroll-down`,
+`scroll-end`, `approve`, `decline`, `refresh`, `interrupt` and `quit`.
+Keys are names such as `space`, `enter`, `f5`, `pageup`, a character, or
+`ctrl+` and `alt+` combinations. AED refuses a key bound to two actions,
+and Ctrl+C always closes the session. In the composer, keys that type or
+edit text stay text; an instrument key that types nothing, such as F2,
+still works the instrument. Hints on screen follow the bindings.
+
+`aed choose claude`, `aed choose codex`, `aed choose pi`,
+`aed choose opencode` or `aed choose copilot` opens an optional numbered catalog. Enter model numbers in the order you want to govern them.
+`--save NAME` appends a new preset while retaining your existing
+preferences. The selector shows what the host advertises; whether your
+account can run a model is known only once the host accepts it.
+
+`aed presets` lists the policies. Start one with
+`aed run claude --preset standard`. A preset sets the tier order and,
+with `instrument = "stove"`, the instrument a new session starts with.
+You select the native environment separately with `--host-home`.
+On resume, AED keeps the saved tiers unless you pass `--preset` or
+`--tiers`. An alias is resolved against the current catalog when you
+select a policy. Use a resolved ID when you want to pin a model.
+
+A look is a named set of appearance settings laid over your own for one
+session or pane: `aed run claude --look quiet`, `aed control --look
+compact`. AED comes with `workshop`, `compact` and `quiet`, and
+`aed looks` lists them with your own:
+
+```toml
+[looks.night]
+about = "dim colors for late work"
+palette = "terminal"
+motion = "reduced"
+```
+
+A look changes presentation only, never tiers, instruments or the deck.
+Try one with `aed demo --look NAME`, or press **F7** in any pane to
+step through them; `aed keys` lists every action and its keys.
+
+The file is optional. Presentation flags such as `--gauge horizontal`,
+`--instrument-only`, and `--palette monochrome` override the file and
+any look for that invocation, and **F6** switches the gauge fill during a run. The
+`auto` palette uses the terminal's available colors, including custom
+semantic colors on 256-color and truecolor terminals.
+The `terminal` palette uses the standard terminal colors. `NO_COLOR`
+takes precedence over both. Appearance and control settings leave the
+deck policy and native agent settings intact.
+
 ## Claude Code
 
 AED starts `claude -p` with stream-json input and output, a new session ID
@@ -556,11 +649,10 @@ types for the same CLI version. `connect` reports Copilot's version.
 - **Interruption.** AED sends `session.abort`; Copilot settles pending
   permission requests and reports `session.idle` with `aborted`.
 - **Closing.** When AED closes in order it interrupts a running turn
-  (`session.abort`) and asks the server to shut down
-  (`runtime.shutdown`) before it closes the server's input; Copilot
-  handles them in that order. Unless a signal is ending AED, it waits up
-  to three seconds for the turn to settle. Whether Copilot would resume
-  a turn cut off otherwise has not been checked.
+  (`session.abort`) and waits up to three seconds for the main session
+  to become idle. It then asks the server to shut down
+  (`runtime.shutdown`) and closes the server's input. The bounded wait
+  applies to keyboard exit, terminal hang-up, and SIGTERM.
 - **Observation.** Each model call reports `assistant.usage` with the
   model and `reasoningEffort` Copilot used, the provider's own model name
   (`responseModel`) and token counts. For the agent's own calls
@@ -655,8 +747,10 @@ behind that about 20,000 lines are waiting, further lines are dropped and
 a `log_gap` line records how many, where they were; `scripts/trace.py`
 reports such a log as incomplete.
 
-When the session closes, the record and the log together get at most ten
-seconds. If the final record could not be written in that time, or its
+When the session closes, AED queues the final record and starts native
+host shutdown while the record is being written. The record and log
+share a ten-second deadline from the start of shutdown. If the final
+record could not be written in that time, or its
 write failed, AED says so after restoring the terminal, and the saved
 deck may be older than the one on screen. A record still being written
 keeps the session's lock until AED exits, so another AED cannot open the

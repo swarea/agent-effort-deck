@@ -28,7 +28,7 @@ jobs:
         run: >-
           python -m pip install --only-binary=:all: pywinpty==3.1.2
       - run: bash scripts/check.sh
-      - if: runner.os == 'macOS'
+      - if: runner.os != 'Windows'
         run: scripts/package.sh --snapshot
       - if: runner.os == 'Windows'
         run: python scripts/package.py --snapshot
