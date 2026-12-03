@@ -46,8 +46,6 @@ Select a preview to see it in motion.
   <a href="docs/pump.gif"><img src="docs/pump.png" width="170" alt="Pump with a filled chamber"></a>
   <a href="docs/stove.gif"><img src="docs/stove.png" width="170" alt="Stove burning two logs"></a>
   <a href="docs/clockwork.gif"><img src="docs/clockwork.png" width="170" alt="Clockwork with a wound spring"></a>
-</p>
-<p align="center">
   <a href="docs/flywheel.gif"><img src="docs/flywheel.png" width="170" alt="Flywheel generating charge"></a>
   <a href="docs/accumulator.gif"><img src="docs/accumulator.png" width="170" alt="Accumulator holding a reserve"></a>
   <a href="docs/pendulum.gif"><img src="docs/pendulum.png" width="170" alt="Pendulum between timed pushes"></a>
