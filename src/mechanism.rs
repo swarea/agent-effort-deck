@@ -176,7 +176,7 @@ fn flywheel(
     };
     // What a tap would add now: more the faster the rotor turns.
     let mut row2 = if stored > 0.5 {
-        Line::new(Tone::Quiet, format!("{stored:.0} in the rotor · "))
+        Line::new(Tone::Quiet, format!("rotor {stored:.0} · "))
     } else {
         Line::default()
     };
@@ -230,7 +230,7 @@ fn clockwork(
     let picture = (0..3 * scale)
         .map(|row| {
             let mut drawing = spring.row(row);
-            drawing.push(' ');
+            drawing.push(if row == 3 * scale / 2 { '─' } else { ' ' });
             drawing.push_str(&balance.row(row));
             (tone, drawing)
         })
@@ -381,7 +381,7 @@ fn pump(stroke_percent: f64, chamber_fill: f64, scene: &Scene, scale: usize) -> 
     let room = chamber - 1 - travel;
     let fluid = ((chamber_fill * room as f64).round() as usize).min(room);
     middle.add(Tone::Quiet, "░".repeat(room - fluid));
-    middle.add(Tone::Plain, "▓".repeat(fluid));
+    middle.add(Tone::Charge, "▓".repeat(fluid));
     middle.add(Tone::Quiet, "┣");
     middle.add(
         if pressed > 0.2 {
@@ -391,11 +391,13 @@ fn pump(stroke_percent: f64, chamber_fill: f64, scene: &Scene, scale: usize) -> 
         },
         "━▶",
     );
-    let wall = format!("{}{}", " ".repeat(rod), "─".repeat(chamber + 2));
+    let wall = |left, right| format!("{}{left}{}{right}", " ".repeat(rod), "─".repeat(chamber));
+    let roof = wall('╭', '╮');
+    let floor = wall('╰', '╯');
     let row0 = if chamber_fill < 0.995 {
         Line::new(
             Tone::Quiet,
-            format!("+{:.1} refilling", stroke_percent * chamber_fill),
+            format!("refill +{:.1}", stroke_percent * chamber_fill),
         )
     } else {
         Line::new(Tone::Quiet, format!("+{stroke_percent:.0} a stroke"))
@@ -417,17 +419,14 @@ fn pump(stroke_percent: f64, chamber_fill: f64, scene: &Scene, scale: usize) -> 
                 spent,
             );
             line.add(Tone::Quiet, left);
-            (
-                line,
-                Line::new(Tone::Quiet, format!("one holds ~{holds:.0}s now")),
-            )
+            (line, Line::new(Tone::Quiet, format!("stroke ~{holds:.0}s")))
         }
         _ => (Line::default(), Line::default()),
     };
     let mut rows = vec![
-        Line::new(Tone::Quiet, wall.clone()),
+        Line::new(Tone::Quiet, roof),
         middle,
-        Line::new(Tone::Quiet, wall),
+        Line::new(Tone::Quiet, floor),
     ];
     for (line, readout) in rows.iter_mut().zip([row0, row1, row2]) {
         let pad = (rod + chamber + 5).saturating_sub(line.width());
@@ -543,8 +542,8 @@ fn pendulum(
     );
     frame.line(pivot, bob);
     frame.circle(bob, 1.2 * s);
-    frame.set(pivot.0 - 1.0, pivot.1);
-    frame.set(pivot.0 + 1.0, pivot.1);
+    frame.line((pivot.0 - 2.0 * s, pivot.1), (pivot.0 + 2.0 * s, pivot.1));
+    frame.set(bob.0, bob.1);
     let (wide, narrow) = bar(amplitude, 10);
     let mut row0 = Line::new(Tone::Accent, wide);
     row0.add(Tone::Quiet, narrow);
@@ -611,7 +610,7 @@ fn accumulator(
         if flowing { "━▶" } else { "  " },
     );
     let row0 = match next_gain {
-        Some(gain) => Line::new(Tone::Quiet, format!("+{gain:.0} a stroke")),
+        Some(gain) => Line::new(Tone::Quiet, format!("stroke +{gain:.0}")),
         None => Line::new(Tone::Accent, "tank full"),
     };
     let row1 = Line::new(Tone::Quiet, format!("{stored_percent:.0} held"));
@@ -625,17 +624,28 @@ fn accumulator(
     } else if stored_percent > 0.05 {
         Line::new(
             Tone::Quiet,
-            format!("leaks {:.1}/s", stored_percent / leak_seconds),
+            format!("leak {:.1}/s", stored_percent / leak_seconds),
         )
     } else {
         Line::new(Tone::Quiet, "shut")
     };
-    let mut rows = vec![
-        Line::new(Tone::Quiet, format!("┌{}┐", "─".repeat(inside))),
-        middle,
-        Line::new(Tone::Quiet, format!("└{}┘", "─".repeat(inside))),
-    ];
-    for (line, readout) in rows.iter_mut().zip([row0, row1, row2]) {
+    let mut rows = vec![Line::new(Tone::Quiet, format!("╭{}╮", "─".repeat(inside)))];
+    let tank_side = || {
+        let mut line = Line::new(Tone::Quiet, "│");
+        line.add(Tone::Accent, "▓".repeat(filled));
+        line.add(Tone::Quiet, format!("{}│", "░".repeat(inside - filled)));
+        line
+    };
+    if scale == 2 {
+        rows.push(tank_side());
+    }
+    rows.push(middle);
+    if scale == 2 {
+        rows.push(tank_side());
+    }
+    rows.push(Line::new(Tone::Quiet, format!("╰{}╯", "─".repeat(inside))));
+    let first = (rows.len() - 3) / 2;
+    for (line, readout) in rows[first..].iter_mut().zip([row0, row1, row2]) {
         let pad = (inside + 9).saturating_sub(line.width());
         line.add(Tone::Plain, " ".repeat(pad));
         line.append(readout);
@@ -725,10 +735,8 @@ mod tests {
             }
             let lines = draw(&instrument, &scene(), 1);
             assert_eq!(lines.len(), ROWS);
-            // Drawings stay within the narrowest width they are shown at;
-            // only readouts beyond that may be clipped.
             for line in &lines {
-                assert!(line.width() <= 48, "{kind:?}");
+                assert!(line.width() <= MIN_WIDTH, "{kind:?} {}", line.width());
             }
             let large = draw(&instrument, &scene(), 2);
             assert!(large.len() >= ROWS && large.len() <= 2 * ROWS, "{kind:?}");

@@ -238,6 +238,36 @@ fn appearance_option<'a>(
     Ok(true)
 }
 
+/// Apply a presentation flag to the launched appearance and every F7 preview.
+fn appearance_override<'a>(
+    arg: &str,
+    args: &mut (impl Iterator<Item = &'a String> + Clone),
+    appearance: &mut config::Appearance,
+    mouse: &mut bool,
+    looks: &mut [(String, config::Appearance)],
+) -> Result<bool> {
+    let values = args.clone();
+    if !appearance_option(arg, args, appearance, mouse)? {
+        return Ok(false);
+    }
+    for (_, preview) in looks {
+        appearance_option(arg, &mut values.clone(), preview, mouse)?;
+    }
+    Ok(true)
+}
+
+fn configured_looks(config: &config::Config) -> Vec<(String, config::Appearance)> {
+    config
+        .all_looks()
+        .into_iter()
+        .map(|(name, look)| {
+            let mut appearance = config.appearance.clone();
+            look.apply(&mut appearance);
+            (name, appearance)
+        })
+        .collect()
+}
+
 /// The user's appearance with the look chosen by --look laid over it.
 /// Individual flags still override both, wherever they appear.
 fn with_look(args: &[String], config: &config::Config) -> Result<config::Appearance> {
@@ -272,15 +302,7 @@ fn parse_options(args: &[String], host: Option<Host>) -> Result<Options> {
         lock: None,
         events: None,
         appearance: with_look(args, &config)?,
-        looks: config
-            .all_looks()
-            .into_iter()
-            .map(|(name, look)| {
-                let mut appearance = config.appearance.clone();
-                look.apply(&mut appearance);
-                (name, appearance)
-            })
-            .collect(),
+        looks: configured_looks(&config),
         mouse: config.controls.mouse,
         keys: config.controls.keys.clone(),
         json: false,
@@ -298,7 +320,13 @@ fn parse_options(args: &[String], host: Option<Host>) -> Result<Options> {
             options.resume = Some(id);
             continue;
         }
-        if appearance_option(arg, &mut args, &mut options.appearance, &mut options.mouse)? {
+        if appearance_override(
+            arg,
+            &mut args,
+            &mut options.appearance,
+            &mut options.mouse,
+            &mut options.looks,
+        )? {
             continue;
         }
         let mut value = || {
@@ -462,8 +490,9 @@ fn run() -> Result<i32> {
             let mut mouse = config.controls.mouse;
             let mut selector = None;
             let mut rest = args[1..].iter();
+            let mut looks = configured_looks(&config);
             while let Some(arg) = rest.next() {
-                if appearance_option(arg, &mut rest, &mut appearance, &mut mouse)? {
+                if appearance_override(arg, &mut rest, &mut appearance, &mut mouse, &mut looks)? {
                     continue;
                 }
                 ensure!(
@@ -472,15 +501,6 @@ fn run() -> Result<i32> {
                 );
                 selector = Some(arg.as_str());
             }
-            let looks: Vec<(String, config::Appearance)> = config
-                .all_looks()
-                .into_iter()
-                .map(|(name, look)| {
-                    let mut over = config.appearance.clone();
-                    look.apply(&mut over);
-                    (name, over)
-                })
-                .collect();
             return control::run(selector, &appearance, &looks, mouse, &config.controls.keys);
         }
         Some("keys") => {
@@ -522,7 +542,16 @@ fn run() -> Result<i32> {
                     .replace(char::is_control, " ");
                 println!("{name:<12} {source:<9} {about}");
             }
-            println!("Preview one with aed demo --look NAME, or press F7 in any pane to try each.");
+            let keys = input::Keymap::new(&config.controls.keys)?;
+            let cycle = keys
+                .label(input::Action::NextLook)
+                .map_or(String::new(), |key| {
+                    format!(" Press {key} in a pane to cycle looks.")
+                });
+            println!("Preview with aed demo --look NAME.{cycle}");
+            println!(
+                "Set your starting appearance in [appearance] and add looks under [looks.NAME]."
+            );
             return Ok(0);
         }
         Some("presets") => {

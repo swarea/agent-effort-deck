@@ -441,9 +441,9 @@ impl Tone {
             // Mid-luminance colours that read on dark and light backgrounds.
             Self::Quiet => Color::AnsiValue(244),
             Self::Bright => Color::Reset,
-            Self::Charge => Color::AnsiValue(37),
-            Self::Warning => Color::AnsiValue(167),
-            Self::Accent => Color::AnsiValue(172),
+            Self::Charge => Color::AnsiValue(30),
+            Self::Warning => Color::AnsiValue(131),
+            Self::Accent => Color::AnsiValue(136),
         }
     }
 }
@@ -550,6 +550,10 @@ fn clean(text: &str) -> String {
 }
 
 pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
+    wrap_rows(text, width, false)
+}
+
+fn wrap_rows(text: &str, width: usize, prose: bool) -> Vec<String> {
     let cleaned = clean(text);
     let mut rows = Vec::new();
     for mut row in cleaned.trim_end_matches('\n').split('\n') {
@@ -566,6 +570,22 @@ pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
                 rows.push("·".into());
                 row = &row[ch.len()..];
                 continue;
+            }
+            if prose {
+                let next = &row[slice.len()..];
+                if next.starts_with(char::is_whitespace) {
+                    rows.push(slice.trim_end().into());
+                    row = next.trim_start();
+                    continue;
+                }
+                if let Some(break_at) = slice
+                    .rfind(char::is_whitespace)
+                    .filter(|&at| !slice[..at].trim().is_empty())
+                {
+                    rows.push(slice[..break_at].trim_end().into());
+                    row = row[break_at..].trim_start();
+                    continue;
+                }
             }
             rows.push(slice.into());
             row = &row[slice.len()..];
@@ -994,6 +1014,84 @@ fn swing(instrument: &Instrument, motion: bool) -> Option<Line> {
     Some(line)
 }
 
+/// Keep both ends of a native identifier when the pane has room for only
+/// one line. The suffix often distinguishes variants of the same model.
+fn fit(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return text.to_owned();
+    }
+    if width <= 1 {
+        return "…".repeat(width);
+    }
+    let (start, used) = prefix(text, (width - 1) / 2);
+    let mut end = text.len();
+    let mut cells = width - 1 - used;
+    for (at, glyph) in text.grapheme_indices(true).rev() {
+        let size = glyph.width();
+        if size > cells {
+            break;
+        }
+        cells -= size;
+        end = at;
+    }
+    format!("{start}…{}", &text[end..])
+}
+
+fn horizontal_meter(
+    width: usize,
+    charge: f64,
+    efforts: &[String],
+    active: &str,
+    tone: Tone,
+    fill_style: GaugeFill,
+    show_scale: bool,
+) -> Vec<Line> {
+    let cells = width.min(60);
+    let fill = charge * cells as f64 / 100.0;
+    let mut bar = Line::default();
+    for cell in 0..cells {
+        let level = ((fill - cell as f64) * 8.0).round().clamp(0.0, 8.0) as usize;
+        let glyph = if fill_style == GaugeFill::Segments && cell % 5 == 4 {
+            " "
+        } else if level == 0 {
+            "▁"
+        } else if fill_style == GaugeFill::Segments {
+            "▅"
+        } else {
+            ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉", "█"][level]
+        };
+        bar.add(if level > 0 { tone } else { Tone::Quiet }, glyph);
+    }
+    let mut rows = vec![bar];
+    if show_scale && efforts.len() > 1 {
+        let mut scale = Line::default();
+        for (index, effort) in efforts.iter().enumerate() {
+            let column = |index| {
+                (effort_threshold(index, efforts.len()) * cells as f64 / 100.0).floor() as usize
+            };
+            let left = column(index);
+            let right = if index + 1 == efforts.len() {
+                cells
+            } else {
+                column(index + 1)
+            };
+            if right <= left {
+                continue;
+            }
+            let selected = effort == active;
+            let label = clean(effort).replace('\n', " ");
+            let ink = if selected { tone } else { Tone::Quiet };
+            scale.add(Tone::Quiet, " ".repeat(left.saturating_sub(scale.width())));
+            scale.add(ink, if selected { "▲" } else { "┬" });
+            if label.width() + 3 <= right - left {
+                scale.add(ink, format!(" {label}"));
+            }
+        }
+        rows.push(scale);
+    }
+    rows
+}
+
 fn instrument(
     deck: &Deck,
     gauge: &Gauge,
@@ -1009,52 +1107,59 @@ fn instrument(
     } else {
         Tone::Warning
     };
-    let mut model = Line::new(Tone::Bright, clean(&state.target.model).replace('\n', " "));
-    model.add(
-        Tone::Quiet,
-        if state.tier_count > 1 {
-            format!("  {}/{}", state.tier, state.tier_count)
-        } else {
-            String::new()
-        },
+    let tier = if state.tier_count > 1 {
+        format!("  {}/{}", state.tier, state.tier_count)
+    } else {
+        String::new()
+    };
+    let model_name = clean(&state.target.model).replace('\n', " ");
+    let mut model = Line::new(
+        Tone::Bright,
+        fit(&model_name, width.saturating_sub(tier.width() + 2)),
     );
+    model.add(Tone::Quiet, tier);
     frame.lines.push(model);
     let efforts = &deck.tier().efforts;
+    let effort = clean(&state.target.effort).replace('\n', " ");
     let mut charge = Line::new(tone, format!("{:>3}%", state.charge_percent.ceil() as u8));
     charge.add(
         Tone::Plain,
-        format!("  {}", clean(&state.target.effort).replace('\n', " ")),
+        format!("  {}", fit(&effort, width.saturating_sub(6))),
     );
-    if efforts.len() == 1 {
+    if efforts.len() == 1 && charge.width() + 8 <= width {
         charge.add(Tone::Quiet, " · fixed");
     }
     frame.lines.push(charge);
-    let horizontal_drawing = view.mechanism == MechanismStyle::Drawn
-        && view.gauge_style != GaugeStyle::Vertical
-        && width >= 34 + mechanism::MIN_WIDTH
-        && (view.gauge_style == GaugeStyle::Horizontal || height < 19);
-    let deck_width = if horizontal_drawing { 31 } else { width };
-    let damper_below = deck_width < 36 && height >= 8 && gauge.instrument.secondary().is_some();
-    // Draw the working parts when that leaves the gauge its rows; otherwise
-    // describe them in a line.
-    let needed = (efforts.len() + 1).max(5);
-    let left_with = |rows: usize| height.saturating_sub(7 + rows + usize::from(damper_below));
-    let short_rows = 9 + usize::from(damper_below);
-    // A wide pane with an upright gauge draws the parts larger, beside it.
-    let beside = view.mechanism == MechanismStyle::Drawn
-        && view.gauge_style != GaugeStyle::Horizontal
-        && width >= 33 + mechanism::LARGE_WIDTH
-        && left_with(0) >= needed.max(2 * mechanism::ROWS + 2);
-    let drawn = !(beside || horizontal_drawing)
-        && view.mechanism == MechanismStyle::Drawn
-        && width >= mechanism::MIN_WIDTH
-        && match view.gauge_style {
-            GaugeStyle::Horizontal => height >= short_rows,
-            GaugeStyle::Vertical => left_with(mechanism::ROWS) >= needed + 2,
-            GaugeStyle::Auto => {
-                left_with(mechanism::ROWS) >= needed + 2
-                    || (left_with(1) < needed && height >= short_rows)
-            }
+
+    let secondary = gauge.instrument.secondary().is_some();
+    let art = view.mechanism == MechanismStyle::Drawn;
+    let side = if art && width >= mechanism::LARGE_WIDTH + 32 && height >= 11 {
+        Some((2, mechanism::LARGE_WIDTH))
+    } else if art && width >= mechanism::MIN_WIDTH + 32 && height >= 7 {
+        Some((1, mechanism::MIN_WIDTH))
+    } else {
+        None
+    };
+    let deck_width = side.map_or(width, |(_, art_width)| (width - art_width - 3).min(39));
+    let damper_below = (side.is_some() || deck_width < 36) && height >= 7 && secondary;
+    let available = height.saturating_sub(5 + usize::from(damper_below));
+    let inline_art = art && side.is_none() && width >= mechanism::MIN_WIDTH;
+    let needed = efforts
+        .len()
+        .max(if view.gauge_style == GaugeStyle::Vertical {
+            4
+        } else {
+            7
+        });
+    let want_vertical = view.gauge_style != GaugeStyle::Horizontal && deck_width >= 20;
+    let vertical_with = |rows: usize| available.saturating_sub(rows + 2) >= needed;
+    let vertical = want_vertical
+        && (vertical_with(if inline_art { mechanism::ROWS } else { 0 }) || vertical_with(1));
+    let drawn = inline_art
+        && if vertical {
+            vertical_with(mechanism::ROWS)
+        } else {
+            available > mechanism::ROWS
         };
     let scene = || mechanism::Scene {
         clock: gauge.clock,
@@ -1070,13 +1175,12 @@ fn instrument(
                 .last_stroke
                 .is_some_and(|at| at.elapsed() < HELD_AT_MOST),
     };
-    let large = beside.then(|| mechanism::draw(gauge.instrument, &scene(), 2));
-    let mechanism: Vec<Line> = if beside || horizontal_drawing {
+    let mechanism: Vec<Line> = if side.is_some() {
         Vec::new()
     } else if drawn {
         mechanism::draw(gauge.instrument, &scene(), 1)
     } else {
-        let drain = 100.0 / deck.tuning().cycle_seconds * gauge.drain;
+        let drain = scene().drain_per_second;
         firebox(gauge.instrument, drain)
             .or_else(|| spring(gauge.instrument))
             .or_else(|| flywheel(gauge.instrument, gauge.motion, drain))
@@ -1085,26 +1189,11 @@ fn instrument(
             .into_iter()
             .collect()
     };
-    let extra = mechanism.len() + usize::from(damper_below);
-    // The gauge needs a row per effort label and a little room to move.
-    let gauge_rows = height.saturating_sub(7 + extra);
-    let min_width = if view.gauge_style == GaugeStyle::Vertical {
-        18
-    } else {
-        25
-    };
-    let min_rows = if view.gauge_style == GaugeStyle::Vertical {
-        3
-    } else {
-        5
-    };
-    if !horizontal_drawing
-        && view.gauge_style != GaugeStyle::Horizontal
-        && width >= min_width
-        && gauge_rows >= (efforts.len() + 1).max(min_rows)
-    {
-        let rows = gauge_rows.min(22);
-        let gauge_width = if width >= 39 { 13 } else { 8 };
+    if vertical {
+        let rows = available
+            .saturating_sub(2 + mechanism.len())
+            .clamp(1, needed.max(25));
+        let gauge_width = (deck_width / 3).clamp(6, 16);
         let mut labels = vec![None; rows];
         for (i, label) in efforts.iter().enumerate().filter(|_| efforts.len() > 1) {
             let boundary = effort_threshold(i, efforts.len());
@@ -1118,7 +1207,6 @@ fn instrument(
         } else {
             Tone::Warning
         };
-        let top = frame.lines.len();
         frame
             .lines
             .push(Line::new(edge, format!("  ┌{}┐", "─".repeat(gauge_width))));
@@ -1145,53 +1233,35 @@ fn instrument(
                     bar.repeat(gauge_width),
                 );
             }
-            line.add(edge, "│");
             if let Some(label) = label {
                 let selected = label == &state.target.effort;
+                let ink = if selected { tone } else { Tone::Quiet };
+                line.add(ink, if selected { "├─▸ " } else { "├─  " });
                 line.add(
-                    if selected { tone } else { Tone::Quiet },
-                    format!(
-                        "{}{}",
-                        if selected { "── ▸ " } else { "──   " },
-                        clean(label).replace('\n', " ")
+                    ink,
+                    fit(
+                        &clean(label).replace('\n', " "),
+                        deck_width.saturating_sub(line.width()),
                     ),
                 );
+            } else {
+                line.add(edge, "│");
             }
             frame.lines.push(line);
         }
         frame
             .lines
             .push(Line::new(edge, format!("  └{}┘", "─".repeat(gauge_width))));
-        // The large drawing stands beside the gauge, past its effort labels,
-        // centred on the gauge's height.
-        if let Some(large) = large {
-            let column = gauge_width + 20;
-            let first = top + (rows + 2).saturating_sub(large.len()) / 2;
-            for (offset, drawing) in large.into_iter().enumerate() {
-                if let Some(line) = frame.lines.get_mut(first + offset) {
-                    *line = std::mem::take(line).between(column, drawing);
-                }
-            }
-        }
     } else {
-        let cells = deck_width.clamp(1, 48);
-        let fill = (state.charge_percent * cells as f64 / 100.0).round() as usize;
-        let mut bar = Line::default();
-        if view.gauge_fill == GaugeFill::Segments {
-            for i in 0..cells {
-                if i % 5 == 4 {
-                    bar.add(Tone::Quiet, " ");
-                } else if i < fill {
-                    bar.add(tone, "━");
-                } else {
-                    bar.add(Tone::Quiet, "─");
-                }
-            }
-        } else {
-            bar.add(tone, "━".repeat(fill));
-            bar.add(Tone::Quiet, "─".repeat(cells - fill));
-        }
-        frame.lines.push(bar);
+        frame.lines.extend(horizontal_meter(
+            deck_width,
+            state.charge_percent,
+            efforts,
+            &state.target.effort,
+            tone,
+            view.gauge_fill,
+            available > 1 + mechanism.len(),
+        ));
     }
     match state.condition {
         Condition::Critical { seconds_left } => {
@@ -1205,7 +1275,7 @@ fn instrument(
             let pulse = gauge.motion && seconds_left.fract() < 0.5;
             frame.lines.push(Line::new(
                 if pulse { Tone::Bright } else { Tone::Warning },
-                if width >= 30 {
+                if deck_width >= 32 {
                     format!("CRITICAL   {warning} IN {seconds_left:.1}s")
                 } else {
                     format!("CRITICAL  {seconds_left:.1}s")
@@ -1375,14 +1445,11 @@ fn instrument(
             format!(" [ {key} {turn} ]   {action} ")
         }
     };
-    let row = frame.lines.len();
-    let start = control.width().min(width);
-    frame.controls.pump = Some((row, 0, start));
     let control_tone = match gauge.instrument.next_gain() {
         Some(gain) if gauge.instrument.kind() == Kind::Pendulum && gain < -0.5 => Tone::Warning,
         _ => Tone::Charge,
     };
-    let mut line = Line::new(control_tone, control);
+    let mut controls = vec![Line::new(control_tone, control)];
     if let Some(label) = gauge.instrument.secondary() {
         let damper = format!(
             "[ {} ] {label}",
@@ -1392,27 +1459,50 @@ fn instrument(
                 .to_uppercase()
         );
         if damper_below {
-            frame.controls.secondary = Some((row + 1, 0, damper.width().min(width)));
-            frame.lines.push(line);
-            frame.lines.push(Line::new(Tone::Accent, damper));
+            controls.push(Line::new(Tone::Accent, damper));
         } else {
-            frame.controls.secondary = Some((row, start, (start + damper.width()).min(width)));
-            line.add(Tone::Accent, damper);
-            frame.lines.push(line);
+            let left = controls[0].width().min(width);
+            frame.controls.secondary =
+                Some((frame.lines.len(), left, (left + damper.width()).min(width)));
+            controls[0].add(Tone::Accent, damper);
         }
-    } else {
-        frame.lines.push(line);
     }
-    if horizontal_drawing {
-        // Use the spare columns in a shallow pane while the instrument
-        // keeps the same short path from the charge readout to its controls.
-        for (index, drawing) in mechanism::draw(gauge.instrument, &scene(), 1)
+    let (row, column, room) = if let Some((scale, art_width)) = side {
+        let picture = mechanism::draw(gauge.instrument, &scene(), scale);
+        let stack_height = picture.len() + controls.len();
+        // Align the shallow instrument with its meter; centre the large
+        // mechanism beside the upright column and put its controls below it.
+        let top = if vertical {
+            2 + frame.lines.len().saturating_sub(2 + stack_height) / 2
+        } else {
+            2
+        };
+        let row = top + picture.len();
+        let column = deck_width + 3;
+        frame
+            .lines
+            .resize_with(frame.lines.len().max(row + controls.len()), Line::default);
+        for (index, line) in picture
             .into_iter()
+            .chain(controls.iter().cloned())
             .enumerate()
         {
-            let line = &mut frame.lines[index + 1];
-            *line = std::mem::take(line).between(deck_width + 3, drawing);
+            let target = &mut frame.lines[top + index];
+            *target = std::mem::take(target).between(column, line);
         }
+        (row, column, art_width)
+    } else {
+        let row = frame.lines.len();
+        frame.lines.extend(controls.iter().cloned());
+        (row, 0, width)
+    };
+    let primary_width = frame
+        .controls
+        .secondary
+        .map_or(controls[0].width(), |(_, left, _)| left);
+    frame.controls.pump = Some((row, column, column + primary_width.min(room)));
+    if let Some(line) = controls.get(1) {
+        frame.controls.secondary = Some((row + 1, column, column + line.width().min(room)));
     }
     frame
 }
@@ -1470,7 +1560,7 @@ fn response(
         },
         format!("LIVE · {} · {state}", agent.name()),
     ));
-    if view.response_view || host.pending || host.observed_mismatch {
+    if host.pending || host.observed_mismatch {
         frame.lines.push(host_label(agent, deck));
     }
     if view.response_view
@@ -1714,7 +1804,8 @@ fn conversation(
             };
             let tone = if current { tone } else { Tone::Quiet };
             let room = width.saturating_sub(prefix.width()).max(1);
-            for (index, row) in wrap(body, room).into_iter().enumerate() {
+            let prose = !code && !fence && matches!(prefix, "" | PROMPT_MARK);
+            for (index, row) in wrap_rows(body, room, prose).into_iter().enumerate() {
                 let lead = if index == 0 || code || prefix.is_empty() {
                     prefix
                 } else {
@@ -1937,10 +2028,8 @@ fn layout(
             ));
             response(&mut frame, agent, deck, view, width, room - 1);
         } else {
-            let instrument_width = if side_by_side && width >= 119 {
-                65
-            } else if side_by_side {
-                37
+            let instrument_width = if side_by_side {
+                (width * 45 / 100).clamp(37, 88).min(width - 43)
             } else {
                 width
             };
@@ -2072,7 +2161,7 @@ fn layout(
             .keys
             .composing_label(Action::Operate)
             .map_or(String::new(), |key| format!("{key} Supply   "));
-        let shortcuts = if view.remote {
+        let mut shortcuts = if view.remote {
             // Esc and Q are the controller's own way out.
             let detach = hints(view, &[(&[Action::Quit], "Detach")]);
             let detach = if detach.is_empty() {
@@ -2124,6 +2213,13 @@ fn layout(
                 ],
             )
         };
+        if agent.is_some() && (!view.composing && !view.provider_view) {
+            let look = hints(view, &[(&[Action::NextLook], "Look")]);
+            if !look.is_empty() && shortcuts.width() + 3 + look.width() <= width {
+                shortcuts.push_str("   ");
+                shortcuts.push_str(&look);
+            }
+        }
         frame.lines.push(match &view.control_pane {
             ControlPane::Pairing(code) => Line::new(
                 Tone::Accent,
@@ -3565,6 +3661,15 @@ mod tests {
         assert_eq!(text[partial + 1], "■ turn interrupted");
         assert!(text.contains(&"│ return sorted(values)[middle]".to_owned()));
         assert!(first < current);
+    }
+
+    #[test]
+    fn conversation_wraps_prose_at_words_and_keeps_code_indentation() {
+        assert_eq!(
+            wrap_rows("check the boundary case", 13, true),
+            ["check the", "boundary case"]
+        );
+        assert_eq!(wrap("    let value = 12;", 13), ["    let value", " = 12;"]);
     }
 
     #[test]

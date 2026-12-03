@@ -88,7 +88,7 @@ pub fn builtin_looks() -> Vec<(&'static str, Look)> {
         (
             "compact",
             Look {
-                about: Some("one-line gauge and mechanism for small panes".into()),
+                about: Some("horizontal meter and a text readout for small panes".into()),
                 gauge: Some(GaugeStyle::Horizontal),
                 mechanism: Some(MechanismStyle::Text),
                 view: Some(View::Instrument),
@@ -98,7 +98,7 @@ pub fn builtin_looks() -> Vec<(&'static str, Look)> {
         (
             "quiet",
             Look {
-                about: Some("terminal colours only, no movement, mechanism in words".into()),
+                about: Some("monochrome, reduced motion and a text readout".into()),
                 palette: Some(Palette::Monochrome),
                 motion: Some(Motion::Reduced),
                 mechanism: Some(MechanismStyle::Text),

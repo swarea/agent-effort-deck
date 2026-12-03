@@ -213,6 +213,27 @@ def fixture():
         assert not sys.stdin.read()
         return
 
+    if os.getenv("AED_TEST_CODEX_DOCS"):
+        turn = next_request("turn/start")
+        result(turn, turn={"id": "turn-1"})
+        for delta in ("The parser handles empty lines. I’ll check the boundary case.\n",
+                      "\n```rust\nassert_eq!(parse_line(\"\"), None);\n```"):
+            note("item/agentMessage/delta", turnId="turn-1", itemId="message-1", delta=delta)
+            time.sleep(0.45)
+        approval = "docs-approval"
+        message(id=approval, method="item/commandExecution/requestApproval", params={
+            "threadId": "thread-1", "turnId": "turn-1", "itemId": "docs-test",
+            "kind": "command", "command": "cargo test parse_line", "cwd": "/example",
+            "availableDecisions": ["accept", "decline"],
+        })
+        reply = json.loads(next(source))
+        assert reply["id"] == approval
+        note("item/completed", turnId="turn-1", item={"type": "agentMessage",
+             "text": "The parser test covers an empty line and preserves valid entries."})
+        note("turn/completed", turn={"id": "turn-1", "status": "completed"})
+        assert not sys.stdin.read()
+        return
+
     turn = next_request("turn/start")
     assert turn["params"]["threadId"] == "thread-1"
     assert (turn["params"]["model"], turn["params"]["effort"]) == ("model-a", "plain")
@@ -1557,6 +1578,24 @@ class Terminal:
                              f"(closed: {self.closed}); threads {self.threads()!r}; "
                              f"tail {ANSI.sub(b'', self.raw[-1200:])!r}")
 
+    def position(self, needle):
+        """Coordinates of an ASCII label in AED's most recent drawing."""
+        self.expect(needle)
+        moves = list(re.finditer(rb"\x1b\[(\d+);(\d+)H", self.raw[self.checked:]))
+        data = self.raw[self.checked:]
+        for index in reversed(range(len(moves))):
+            move = moves[index]
+            end = moves[index + 1].start() if index + 1 < len(moves) else len(data)
+            line = ANSI.sub(b"", data[move.end():end]).decode()
+            if needle in line:
+                row, column = map(int, move.groups())
+                return column + line.index(needle), row
+        raise AssertionError(f"no drawing position for {needle!r}")
+
+    def click(self, needle):
+        column, row = self.position(needle)
+        self.send(f"\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m".encode())
+
     def prompt(self, text):
         self.checked = len(self.raw)
         self.send(b"\r")
@@ -1676,25 +1715,33 @@ class SessionTests(unittest.TestCase):
         terminal.send(b"\x1b[200~  \x1b[201~")  # A paste is not a series of strokes.
         terminal.send(b" ")
         terminal.expect("56%")
-        # At 44×22 the control sits on row 20, after a 12-row gauge.
         time.sleep(PUMP_REFILL)
-        terminal.send(b"\x1b[<0;5;20M")
+        upright = terminal.position("[ SPACE")
+        terminal.click("[ SPACE")
         terminal.expect("62%")
-        terminal.resize(9, 42)
-        terminal.expect("━")
+        terminal.checked = len(terminal.raw)
+        terminal.resize(14, 66)
+        terminal.expect("▁")
+        shallow = terminal.position("[ SPACE")
+        self.assertGreater(shallow[0], upright[0])
+        # The old upright hit target must not work after layout changes.
+        terminal.send(f"\x1b[<0;{upright[0]};{upright[1]}M".encode())
+        time.sleep(PUMP_REFILL)
+        terminal.click("[ SPACE")
+        terminal.expect("68%")
         terminal.resize(5, 17)
         terminal.expect("Space Pump")
         os.kill(terminal.pid, signal.SIGTERM)
         terminal.finish(128 + signal.SIGTERM)
-        self.assertEqual(self.read_events()[-1]["state"]["strokes"], 2)
+        self.assertEqual(self.read_events()[-1]["state"]["strokes"], 3)
         # The log opens with a header and scripts/trace.py reads it.
         header = json.loads(self.event_path.read_text().splitlines()[0])
         self.assertEqual((header["event"], header["schema"], header["mode"]), ("run", 1, "simulation"))
         summary = json.loads(subprocess.check_output(
             [sys.executable, str(Path(__file__).parent.parent / "scripts" / "trace.py"),
              str(self.event_path), "--json"]))
-        self.assertEqual(summary["operator_actions"], 2)
-        self.assertEqual(summary["operator_actions_by_activity"], {"simulation": 2})
+        self.assertEqual(summary["operator_actions"], 3)
+        self.assertEqual(summary["operator_actions_by_activity"], {"simulation": 3})
 
     def test_held_key_is_one_stroke(self):
         terminal = self.open("demo", "--initial", "50", "--cycle", "3600", "--events",
@@ -1749,10 +1796,11 @@ class SessionTests(unittest.TestCase):
                              "--mechanism", "text",
                              "--events", str(self.event_path), rows=12, columns=40, env=self.env)
         terminal.expect("WIND")
-        terminal.send(b"\x1b[<0;4;6M")  # Wind on mouse down.
+        column, row = terminal.position("[ SPACE")
+        terminal.send(f"\x1b[<0;{column};{row}M".encode())  # Wind on mouse down.
         terminal.expect("runs")
         time.sleep(0.10)  # A fresh drag would now advance the ratchet.
-        terminal.send(b"\x1b[O\x1b[<32;8;6M")  # Focus loss followed by a stale drag.
+        terminal.send(f"\x1b[O\x1b[<32;8;{row}M".encode())  # Focus loss followed by a stale drag.
         terminal.send(b"q")
         terminal.finish(0)
         self.assertEqual(self.read_events()[-1]["state"]["strokes"], 1)
@@ -1794,10 +1842,18 @@ class SessionTests(unittest.TestCase):
             terminal = self.open("demo", "--instrument", "stove", *args, rows=22, columns=42,
                                  env=self.env)
             terminal.expect("empty")
-            terminal.send(b"q")
-            terminal.finish(0)
             vertical = "┌" in ANSI.sub(b"", terminal.raw).decode()
             self.assertEqual(vertical, "--gauge" in args, args)
+            if vertical:
+                terminal.checked = len(terminal.raw)
+                terminal.send(b"\x1b[18~")
+                terminal.expect("LOOK  workshop")
+                terminal.checked = len(terminal.raw)
+                terminal.send(b"\x1b[18~")
+                terminal.expect("LOOK  compact")
+                terminal.expect("┌")
+            terminal.send(b"q")
+            terminal.finish(0)
         unknown = subprocess.run([BIN, "demo", "--json", "--look", "noon"],
                                  env={**os.environ, **self.env}, capture_output=True, text=True)
         self.assertIn('unknown look "noon"', unknown.stderr)
@@ -1809,7 +1865,7 @@ class SessionTests(unittest.TestCase):
         terminal.expect("LOOK  workshop")
         terminal.send(b"\x1b[18~")
         terminal.expect("LOOK  compact")
-        # The compact look draws a one-line gauge and describes the stove.
+        # The compact look draws a horizontal meter and describes the stove.
         terminal.expect("FIREBOX [")
         terminal.send(b"q")
         terminal.finish(0)
@@ -1856,10 +1912,11 @@ class SessionTests(unittest.TestCase):
                              "--mechanism", "text",
                              "--events", str(self.event_path), rows=12, columns=40, env=self.env)
         terminal.expect("SPIN")
-        terminal.send(b"\x1b[<0;2;6M\x1b[<32;25;6M")
+        column, row = terminal.position("[ SPACE")
+        terminal.send(f"\x1b[<0;{column};{row}M\x1b[<32;25;{row}M".encode())
         terminal.expect("GENERATING")
         self.wait_for(lambda: self.read_events()[-1]["state"]["instrument_load"] > 0.6)
-        terminal.send(b"\x1b[<32;12;6M\x1b[O\x1b[<32;25;6M")
+        terminal.send(f"\x1b[<32;12;{row}M\x1b[O\x1b[<32;25;{row}M".encode())
         self.wait_for(lambda: self.read_events()[-1]["state"]["instrument_load"] < 0.55)
         terminal.send(b"q")
         terminal.finish(0)
@@ -2490,6 +2547,7 @@ class SessionTests(unittest.TestCase):
                     time.sleep(PUMP_REFILL)
                     terminal.send(b" ")
                     terminal.expect(shown)
+                terminal.send(b"\t")  # Give the full notice the conversation width.
                 terminal.expect(notice)
                 terminal.send(b"q")
                 terminal.finish(0)
