@@ -339,6 +339,12 @@ impl Pipe {
             }
         }
     }
+
+    /// Once the session has left its interactive loop, allow bounded waits
+    /// for the host's shutdown protocol even if a signal ended the session.
+    pub fn begin_close(&mut self) {
+        self.shutdown = None;
+    }
 }
 
 /// Reads one message framed by a `Content-Length` header block. `started`

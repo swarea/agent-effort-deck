@@ -775,6 +775,11 @@ def opencode_fixture():
     def interrupted():
         """Settles a turn AED interrupted, as OpenCode does for a user interrupt."""
         wait(lambda: state["interrupted"])
+        if record := os.getenv("AED_TEST_OPENCODE_INTERRUPTED"):
+            # Leave time for the HTTP response to reach AED before publishing
+            # the terminal event. Closing after the response alone races this.
+            time.sleep(0.15)
+            Path(record + ".settled").write_text("settled")
         with lock:
             state["running"] = False
         emit("session.execution.interrupted", sessionID=state["session"]["id"], reason="user")
@@ -1239,6 +1244,10 @@ def copilot_fixture():
         assert re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
                             params["sessionId"]), params
         Path(os.environ["AED_TEST_SESSION_FILE"]).write_text(params["sessionId"])
+        if scenario == "wrong-session":
+            answer(request, {"sessionId": "another-session"})
+            assert read() == {"eof": True}
+            return
         if scenario == "default":
             # Without --tiers, the model Copilot selects for a new session.
             assert "model" not in params and "inference" not in params, params
@@ -1278,8 +1287,12 @@ def copilot_fixture():
         emit("user.message", content="long task", interactionId="i-1", turnId="0")
         emit("assistant.turn_start", turnId="0", interactionId="i-1")
         abort = expect("session.abort")
-        emit("session.idle", aborted=True, mode="interactive")
         answer(abort, {"success": True})
+        emit("session.idle", agent="background", aborted=True, mode="interactive")
+        # The RPC acknowledgment and an unrelated idle both precede the end
+        # of the governed turn. Shutdown must wait for that end.
+        nothing(0.2)
+        emit("session.idle", aborted=True, mode="interactive")
         answer(expect("runtime.shutdown"))
         assert read() == {"eof": True}
         Path(os.environ["AED_TEST_COPILOT_CLOSED"]).write_text("interrupted")
@@ -1808,7 +1821,7 @@ class SessionTests(unittest.TestCase):
         terminal = self.open("demo", "--initial", "50", "--cycle", "3600", "--events",
                              str(self.event_path), rows=22, columns=42, env=self.env)
         terminal.expect("[ J ↑ ]   PUMP")
-        terminal.expect("F7 Look   X Quit")
+        terminal.expect("F5 Switch   X Quit   F7 Look")
         terminal.send(b" q")  # Unbound now: neither strokes nor quits.
         terminal.send(b"j")
         self.wait_for(lambda: self.read_events()[-1]["state"]["strokes"] == 1)
@@ -2524,6 +2537,7 @@ class SessionTests(unittest.TestCase):
                 terminal.pid = None
                 self.assertEqual(os.waitstatus_to_exitcode(ended[1]), code, ending)
             self.assertEqual(record.read_text(), "interrupted", ending)
+            self.assertEqual(record.with_suffix(".settled").read_text(), "settled", ending)
 
     def test_opencode_governs_turns_it_starts_by_itself(self):
         terminal = self.open("run", "opencode", "--cycle", "3600", "--events", str(self.event_path),
@@ -2636,6 +2650,9 @@ class SessionTests(unittest.TestCase):
         terminal = self.open("run", "copilot", env={**self.env, "AED_TEST_COPILOT": "plaintext"})
         terminal.expect("Copilot CLI: Error: fixture cannot start")
         terminal.finish(1, restored=False)
+        terminal = self.open("run", "copilot", env={**self.env, "AED_TEST_COPILOT": "wrong-session"})
+        terminal.expect("Copilot CLI created a different session from the one requested")
+        terminal.finish(1, restored=False)
 
     def copilot_switch(self, scenario, notice):
         """A downgrade due while idle, with Copilot answering it as `scenario` does."""
@@ -2664,18 +2681,24 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(hosts[-1]["unguarded_switches"], 0)
 
     def test_copilot_interrupts_a_running_turn_before_it_closes(self):
-        record = Path(self.tmp, "copilot-closed")
-        terminal = self.open("run", "copilot", "--tiers", "fixture-big",
-                             env={**self.env, "AED_TEST_COPILOT": "closing",
-                                  "AED_TEST_COPILOT_CLOSED": str(record)})
-        terminal.expect("LIVE · COPILOT")
-        terminal.prompt("long task")
-        terminal.expect("long task")
-        time.sleep(0.3)
-        terminal.send(b"\x03")
-        terminal.finish(130)
-        self.wait_for(record.exists)
-        self.assertEqual(record.read_text(), "interrupted")
+        for ending, code in (("ctrl-c", 130), ("sigterm", 143), ("hangup", 129)):
+            with self.subTest(ending=ending):
+                record = Path(self.tmp, f"copilot-closed-{ending}")
+                terminal = self.open("run", "copilot", "--tiers", "fixture-big",
+                                     env={**self.env, "AED_TEST_COPILOT": "closing",
+                                          "AED_TEST_COPILOT_CLOSED": str(record)})
+                terminal.expect("LIVE · COPILOT")
+                terminal.prompt("long task")
+                terminal.expect("Esc Interrupt")
+                if ending == "ctrl-c":
+                    terminal.send(b"\x03")
+                elif ending == "sigterm":
+                    os.kill(terminal.pid, signal.SIGTERM)
+                else:
+                    terminal.hang_up()
+                terminal.finish(code, restored=ending != "hangup")
+                self.assertTrue(record.exists(), ending)
+                self.assertEqual(record.read_text(), "interrupted")
 
     def test_copilot_refuses_a_session_that_keeps_delegation(self):
         terminal = self.open("run", "copilot", "--tiers", "fixture-big",
@@ -2820,7 +2843,8 @@ class SessionTests(unittest.TestCase):
         return shown_code
 
     def test_another_pane_operates_the_instrument_after_pairing(self):
-        owner = self.open("run", "codex", "--events", str(self.event_path), env=self.env)
+        owner = self.open("run", "codex", "--instrument-only",
+                          "--events", str(self.event_path), env=self.env)
         owner.expect("LIVE")
         sessions = Path(self.tmp, "state", "aed", "sessions")
         sockets = Path(self.tmp, "run", "aed")

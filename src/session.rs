@@ -279,6 +279,7 @@ pub struct Session {
     /// messages and the tools it started.
     output: String,
     output_revision: u64,
+    output_offset: usize,
     message_start: usize,
     turn_start: usize,
     pub turn_result: Option<String>,
@@ -340,6 +341,7 @@ impl Session {
                 keep_from += 1;
             }
             self.output.drain(..keep_from);
+            self.output_offset += keep_from;
             self.message_start = self.message_start.saturating_sub(keep_from);
             self.turn_start = self.turn_start.saturating_sub(keep_from);
         }
@@ -347,6 +349,10 @@ impl Session {
 
     pub fn output(&self) -> (&str, u64) {
         (&self.output, self.output_revision)
+    }
+
+    pub fn output_offset(&self) -> usize {
+        self.output_offset
     }
 
     /// Where the current turn begins in `output`.

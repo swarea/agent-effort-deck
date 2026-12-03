@@ -152,8 +152,7 @@ impl Log {
         thread::spawn(move || {
             let mut error = None;
             for line in queue {
-                // One write per line, so a reader tailing the log never
-                // sees half a line.
+                // Keep every queued line in order, including gap markers.
                 if error.is_none()
                     && let Err(failure) = file.write_all(&line)
                 {
@@ -207,7 +206,8 @@ impl Log {
         Ok(())
     }
 
-    /// False when the queue stayed full.
+    /// False when an ordinary line can be dropped. A required line that
+    /// misses its deadline leaves the log incomplete.
     fn send(&self, mut line: Vec<u8>, deadline: Option<Instant>) -> Result<bool> {
         let lines = self.lines.as_ref().expect("open log");
         loop {
@@ -217,11 +217,15 @@ impl Log {
                     return Err(anyhow!("the event log writer stopped"));
                 }
                 Err(mpsc::TrySendError::Full(back)) => {
-                    if deadline.is_none_or(|deadline| Instant::now() >= deadline) {
+                    let Some(deadline) = deadline else {
                         return Ok(false);
+                    };
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err(anyhow!("the event log queue stayed full at exit"));
                     }
                     line = back;
-                    thread::sleep(Duration::from_millis(10));
+                    thread::sleep(left.min(Duration::from_millis(10)));
                 }
             }
         }
@@ -335,6 +339,7 @@ mod tests {
             log.write(line(n)).unwrap();
         }
         assert!(log.dropped() > 0);
+        assert!(log.write_waiting(line(98), Instant::now()).is_err());
         let drain = thread::spawn(move || {
             let mut text = String::new();
             std::io::Read::read_to_string(&mut reader, &mut text).unwrap();
@@ -345,25 +350,26 @@ mod tests {
         let dropped = log.dropped();
         log.finish(Instant::now() + Duration::from_secs(5)).unwrap();
         let text = drain.join().unwrap();
-        let firsts: Vec<&str> = text
-            .lines()
-            .map(|line| line.split(' ').next().unwrap_or(line))
-            .collect();
         // The writer may catch up between drops and mark more than one gap;
-        // together they account for every dropped line.
-        let gaps: Vec<u64> = text
-            .lines()
-            .filter_map(|line| line.strip_prefix(r#"{"event":"log_gap","dropped_lines":"#))
-            .map(|count| count.trim_end_matches('}').parse().unwrap())
-            .collect();
-        assert!(!gaps.is_empty(), "gap line");
-        assert_eq!(gaps.iter().sum::<u64>(), dropped);
-        // Kept lines in order, then the gap where the others were, then the end.
-        let at = firsts
-            .iter()
-            .position(|line| line.starts_with("{"))
-            .expect("gap line");
-        assert_eq!(firsts.last(), Some(&"99"));
-        assert!(firsts[..at].windows(2).all(|pair| pair[0] < pair[1]));
+        // they must account for the missing lines at the right positions.
+        let mut next = 0;
+        let mut missing = 0;
+        let mut lines = text.lines();
+        assert!(lines.next_back().unwrap().starts_with("99 "));
+        for line in lines {
+            if let Some(count) = line.strip_prefix(r#"{"event":"log_gap","dropped_lines":"#) {
+                let count: u64 = count.trim_end_matches('}').parse().unwrap();
+                next += count;
+                missing += count;
+            } else {
+                assert_eq!(
+                    line.split_once(' ').unwrap().0.parse::<u64>().unwrap(),
+                    next
+                );
+                next += 1;
+            }
+        }
+        assert_eq!(missing, dropped);
+        assert_eq!(next, 8);
     }
 }

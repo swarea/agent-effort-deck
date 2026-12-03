@@ -477,7 +477,7 @@ impl Live {
             None if names.is_empty() => {
                 // The model Copilot selects for a new session, with the
                 // user's own settings.
-                server.rpc("session.create", params)?;
+                create(&mut server, &session_id, params)?;
                 let model = current(&read_current(&mut server, &session_id)?).context(
                     "Copilot CLI selected no model; choose --tiers from aed models copilot",
                 )?;
@@ -494,7 +494,7 @@ impl Live {
                 let target = deck.target();
                 params["model"] = json!(target.model);
                 params["inference"] = json!({"reasoningEffort": target.effort});
-                server.rpc("session.create", params)?;
+                create(&mut server, &session_id, params)?;
                 deck
             }
         };
@@ -1081,6 +1081,15 @@ impl Live {
 }
 
 /// Reads the session's current model and effort during startup.
+fn create(server: &mut Server, session_id: &str, params: Value) -> Result<()> {
+    let reply = server.rpc("session.create", params)?;
+    ensure!(
+        reply["sessionId"] == session_id,
+        "Copilot CLI created a different session from the one requested"
+    );
+    Ok(())
+}
+
 fn read_current(server: &mut Server, session_id: &str) -> Result<Value> {
     server.rpc("session.model.getCurrent", json!({"sessionId": session_id}))
 }
@@ -1344,11 +1353,13 @@ impl Drop for Live {
     /// Ends a running turn as a user would, waits briefly for Copilot to
     /// settle it, and asks the server to shut down before its input closes.
     fn drop(&mut self) {
+        self.server.pipe.begin_close();
         let deadline = Instant::now() + SETTLE;
         if self.running() && self.call("session.abort", json!({})).is_ok() {
             while let Ok(message) = self.server.pipe.next_until(deadline, "settling") {
                 if message["params"]["event"]["type"] == "session.idle"
                     && message["params"]["sessionId"] == self.session_id.as_str()
+                    && message["params"]["event"]["agentId"].is_null()
                 {
                     break;
                 }

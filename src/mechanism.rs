@@ -518,8 +518,8 @@ pub fn draw(instrument: &Instrument, scene: &Scene, scale: usize) -> Vec<Line> {
     }
 }
 
-/// The bob hangs from its pivot at its real place in the swing: where it
-/// is decides what a push does, so it moves even with reduced motion.
+/// The bob hangs from its pivot. With reduced motion it stays centered
+/// and the timing readout still tells the operator what a push would do.
 fn pendulum(
     amplitude: f64,
     phase: f64,
@@ -532,7 +532,11 @@ fn pendulum(
     let pivot = (6.0 * s - 0.5, 0.5);
     let length = 9.0 * s;
     // The widest swing reaches about 50 degrees either side.
-    let angle = 0.87 * amplitude * (phase * TAU).sin();
+    let angle = if scene.motion {
+        0.87 * amplitude * (phase * TAU).sin()
+    } else {
+        0.0
+    };
     let bob = (
         pivot.0 + angle.sin() * length,
         pivot.1 + angle.cos() * length,
@@ -641,16 +645,15 @@ fn accumulator(
 
 /// How often a drawing in motion needs a new frame, in milliseconds.
 pub fn frame_interval(instrument: &Instrument, scene: &Scene) -> Option<u64> {
-    if !scene.motion {
-        return None;
-    }
     match instrument {
+        // The timing cue is a reading even with motion turned off.
+        Instrument::Pendulum { amplitude, .. } => (*amplitude > 0.01).then_some(40),
+        _ if !scene.motion => None,
         Instrument::Pump { .. } => scene
             .since_stroke
             .is_some_and(|since| since < PUMP_REFILL_SECONDS + 0.1)
             .then_some(40),
         Instrument::Flywheel { speed, .. } => (*speed > 0.02).then_some(40),
-        Instrument::Pendulum { amplitude, .. } => (*amplitude > 0.01).then_some(40),
         Instrument::Stove {
             output_per_second, ..
         }

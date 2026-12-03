@@ -638,9 +638,9 @@ struct View {
     provider_scroll: usize,
     response_view: bool,
     conversation: ConversationRows,
-    scroll: usize,
     approval_scroll: usize,
     last_stroke: Option<Instant>,
+    pendulum_push: Option<(Instant, f64)>,
     last_key: Option<Instant>,
     exact_keys: bool,
     full_at: Option<Instant>,
@@ -791,6 +791,8 @@ struct Controls {
     /// The instrument's second control, such as the stove's damper.
     secondary: Option<(usize, usize, usize)>,
     approval: Option<(Value, bool)>,
+    /// First column of the conversation, when it is visible.
+    conversation_left: Option<u16>,
 }
 
 impl Controls {
@@ -950,7 +952,7 @@ fn flywheel(instrument: &Instrument, motion: bool, drain: f64) -> Option<Line> {
 
 /// The swing in one line: the bob at its place along a track, then what a
 /// push now would do.
-fn swing(instrument: &Instrument) -> Option<Line> {
+fn swing(instrument: &Instrument, motion: bool) -> Option<Line> {
     let Instrument::Pendulum {
         amplitude, phase, ..
     } = instrument
@@ -970,16 +972,18 @@ fn swing(instrument: &Instrument) -> Option<Line> {
             .collect()
     };
     let mut line = Line::new(Tone::Quiet, "SWING  ");
-    line.add(Tone::Quiet, track(0, bob));
     let moving = *amplitude > 0.01;
-    if moving && cos < 0.0 {
-        line.add(Tone::Bright, "←●");
-    } else if moving {
-        line.add(Tone::Bright, "●→");
-    } else {
-        line.add(Tone::Bright, "●");
+    if motion {
+        line.add(Tone::Quiet, track(0, bob));
+        if moving && cos < 0.0 {
+            line.add(Tone::Bright, "←●");
+        } else if moving {
+            line.add(Tone::Bright, "●→");
+        } else {
+            line.add(Tone::Bright, "●");
+        }
+        line.add(Tone::Quiet, track(bob + 1, cells));
     }
-    line.add(Tone::Quiet, track(bob + 1, cells));
     line.add(Tone::Accent, format!(" {:>3.0}%", amplitude * 100.0));
     match instrument.next_gain() {
         Some(gain) if gain >= 0.5 => line.add(Tone::Accent, format!("  push +{gain:.0}")),
@@ -1025,7 +1029,12 @@ fn instrument(
         charge.add(Tone::Quiet, " · fixed");
     }
     frame.lines.push(charge);
-    let damper_below = width < 36 && height >= 8 && gauge.instrument.secondary().is_some();
+    let horizontal_drawing = view.mechanism == MechanismStyle::Drawn
+        && view.gauge_style != GaugeStyle::Vertical
+        && width >= 34 + mechanism::MIN_WIDTH
+        && (view.gauge_style == GaugeStyle::Horizontal || height < 19);
+    let deck_width = if horizontal_drawing { 31 } else { width };
+    let damper_below = deck_width < 36 && height >= 8 && gauge.instrument.secondary().is_some();
     // Draw the working parts when that leaves the gauge its rows; otherwise
     // describe them in a line.
     let needed = (efforts.len() + 1).max(5);
@@ -1036,7 +1045,7 @@ fn instrument(
         && view.gauge_style != GaugeStyle::Horizontal
         && width >= 33 + mechanism::LARGE_WIDTH
         && left_with(0) >= needed.max(2 * mechanism::ROWS + 2);
-    let drawn = !beside
+    let drawn = !(beside || horizontal_drawing)
         && view.mechanism == MechanismStyle::Drawn
         && width >= mechanism::MIN_WIDTH
         && match view.gauge_style {
@@ -1062,31 +1071,17 @@ fn instrument(
                 .is_some_and(|at| at.elapsed() < HELD_AT_MOST),
     };
     let large = beside.then(|| mechanism::draw(gauge.instrument, &scene(), 2));
-    let mechanism: Vec<Line> = if beside {
+    let mechanism: Vec<Line> = if beside || horizontal_drawing {
         Vec::new()
     } else if drawn {
-        let scene = mechanism::Scene {
-            clock: gauge.clock,
-            motion: gauge.motion,
-            since_stroke: gauge
-                .last_stroke
-                .map(|stroke| stroke.elapsed().as_secs_f64()),
-            drain_per_second: 100.0 / deck.tuning().cycle_seconds * gauge.drain,
-            contact: view.crank.is_some() && gauge.instrument.kind() == Kind::Flywheel,
-            held: view.handle_held
-                && gauge.instrument.kind() == Kind::Pump
-                && gauge
-                    .last_stroke
-                    .is_some_and(|at| at.elapsed() < HELD_AT_MOST),
-        };
-        mechanism::draw(gauge.instrument, &scene, 1)
+        mechanism::draw(gauge.instrument, &scene(), 1)
     } else {
         let drain = 100.0 / deck.tuning().cycle_seconds * gauge.drain;
         firebox(gauge.instrument, drain)
             .or_else(|| spring(gauge.instrument))
             .or_else(|| flywheel(gauge.instrument, gauge.motion, drain))
             .or_else(|| tank(gauge.instrument, drain))
-            .or_else(|| swing(gauge.instrument))
+            .or_else(|| swing(gauge.instrument, gauge.motion))
             .into_iter()
             .collect()
     };
@@ -1103,7 +1098,8 @@ fn instrument(
     } else {
         5
     };
-    if view.gauge_style != GaugeStyle::Horizontal
+    if !horizontal_drawing
+        && view.gauge_style != GaugeStyle::Horizontal
         && width >= min_width
         && gauge_rows >= (efforts.len() + 1).max(min_rows)
     {
@@ -1178,7 +1174,7 @@ fn instrument(
             }
         }
     } else {
-        let cells = width.clamp(1, 48);
+        let cells = deck_width.clamp(1, 48);
         let fill = (state.charge_percent * cells as f64 / 100.0).round() as usize;
         let mut bar = Line::default();
         if view.gauge_fill == GaugeFill::Segments {
@@ -1235,6 +1231,9 @@ fn instrument(
             let full = view
                 .full_at
                 .is_some_and(|at| at.elapsed() < Duration::from_millis(900));
+            let push = view
+                .pendulum_push
+                .filter(|(at, _)| at.elapsed() < Duration::from_millis(700));
             let status = if full {
                 match gauge.instrument.kind() {
                     Kind::Clockwork => "FULLY WOUND".into(),
@@ -1242,6 +1241,14 @@ fn instrument(
                     Kind::Accumulator => "TANK FULL".into(),
                     Kind::Pendulum => "WIDEST SWING".into(),
                     _ => "FIREBOX FULL".into(),
+                }
+            } else if let Some((_, gain)) = push {
+                if gain >= 0.5 {
+                    format!("SWING GAINED  +{gain:.0}")
+                } else if gain <= -0.5 {
+                    format!("SWING BRAKED  −{:.0}", -gain)
+                } else {
+                    "SWING HELD".into()
                 }
             } else if animate {
                 match gauge.instrument.kind() {
@@ -1277,7 +1284,9 @@ fn instrument(
                 "DRAINING".into()
             };
             frame.lines.push(Line::new(
-                if animate || full {
+                if push.is_some_and(|(_, gain)| gain <= -0.5) && !full {
+                    Tone::Warning
+                } else if animate || full || push.is_some() {
                     Tone::Charge
                 } else {
                     Tone::Quiet
@@ -1343,13 +1352,14 @@ fn instrument(
         (Kind::Pendulum, _) => {
             let cue = match gauge.instrument.next_gain() {
                 Some(gain) if gain < -0.5 => "◀",
-                Some(_) => "▶",
+                Some(gain) if gain >= 0.5 => "▶",
+                Some(_) => "·",
                 None => "■",
             };
             format!(" [ {key} {cue} ]   {action} ")
         }
         (Kind::Flywheel, _) => {
-            if width >= 34 {
+            if deck_width >= 34 {
                 format!(" [ {key} ] SPIN   ← drag → ")
             } else {
                 format!(" [ {key} ] SPIN ")
@@ -1368,7 +1378,11 @@ fn instrument(
     let row = frame.lines.len();
     let start = control.width().min(width);
     frame.controls.pump = Some((row, 0, start));
-    let mut line = Line::new(Tone::Charge, control);
+    let control_tone = match gauge.instrument.next_gain() {
+        Some(gain) if gauge.instrument.kind() == Kind::Pendulum && gain < -0.5 => Tone::Warning,
+        _ => Tone::Charge,
+    };
+    let mut line = Line::new(control_tone, control);
     if let Some(label) = gauge.instrument.secondary() {
         let damper = format!(
             "[ {} ] {label}",
@@ -1388,6 +1402,17 @@ fn instrument(
         }
     } else {
         frame.lines.push(line);
+    }
+    if horizontal_drawing {
+        // Use the spare columns in a shallow pane while the instrument
+        // keeps the same short path from the charge readout to its controls.
+        for (index, drawing) in mechanism::draw(gauge.instrument, &scene(), 1)
+            .into_iter()
+            .enumerate()
+        {
+            let line = &mut frame.lines[index + 1];
+            *line = std::mem::take(line).between(deck_width + 3, drawing);
+        }
     }
     frame
 }
@@ -1425,6 +1450,7 @@ fn response(
     width: usize,
     height: usize,
 ) {
+    frame.controls.conversation_left = Some(0);
     let first_row = frame.lines.len();
     let host = agent.state(deck);
     let state = match host.phase {
@@ -1444,7 +1470,7 @@ fn response(
         },
         format!("LIVE · {} · {state}", agent.name()),
     ));
-    if host.pending || host.observed_mismatch {
+    if view.response_view || host.pending || host.observed_mismatch {
         frame.lines.push(host_label(agent, deck));
     }
     if view.response_view
@@ -1564,24 +1590,19 @@ fn response(
     let keep_footer = room.min(footer.len());
     let output_rows = room - keep_footer;
     if output_rows > 0 {
-        let rows = view.conversation.get(agent.ui(), width);
-        let scroll = view.scroll.min(rows.len().saturating_sub(output_rows));
-        let end = rows.len().saturating_sub(scroll);
-        let start = end.saturating_sub(output_rows);
-        let shown = end - start;
-        frame.lines.extend(rows[start..end].iter().cloned());
-        for _ in shown..output_rows {
+        let (rows, newer) = view.conversation.window(agent.ui(), width, output_rows);
+        frame.lines.extend(rows.iter().map(|row| row.line.clone()));
+        for _ in rows.len()..output_rows {
             frame.lines.push(Line::default());
         }
-        // Scrolled back, the last row says how much newer output is below.
-        if scroll > 0
+        if newer > 0
             && let Some(last) = frame.lines.last_mut()
         {
             *last = Line::new(
                 Tone::Accent,
                 format!(
-                    "↓ {scroll} newer {}   {}",
-                    if scroll == 1 { "line" } else { "lines" },
+                    "↓ {newer} newer {}   {}",
+                    if newer == 1 { "line" } else { "lines" },
                     hints(view, &[(&[Action::ScrollEnd], "Latest")])
                 ),
             );
@@ -1597,43 +1618,87 @@ fn response(
 struct ConversationRows {
     width: usize,
     revision: u64,
-    rows: Vec<Line>,
+    rows: Vec<ConversationRow>,
+    height: usize,
+    anchor: Option<(usize, usize)>,
 }
 
 impl ConversationRows {
-    fn get(&mut self, ui: &crate::session::Session, width: usize) -> &[Line] {
+    fn window(
+        &mut self,
+        ui: &crate::session::Session,
+        width: usize,
+        height: usize,
+    ) -> (&[ConversationRow], usize) {
         let (output, revision) = ui.output();
         if self.width != width || self.revision != revision {
-            self.rows = conversation(output, ui.turn_start(), width);
+            self.rows = conversation(output, ui.turn_start(), width, ui.output_offset());
             self.width = width;
             self.revision = revision;
         }
-        &self.rows
+        self.height = height;
+        let len = self.rows.len();
+        let end = self.end();
+        let newer = len - end;
+        let visible = height.saturating_sub(usize::from(newer > 0));
+        (&self.rows[end.saturating_sub(visible)..end], newer)
     }
+
+    fn end(&self) -> usize {
+        let len = self.rows.len();
+        self.anchor.map_or(len, |anchor| {
+            self.rows
+                .partition_point(|row| row.position <= anchor)
+                .max(self.height.saturating_sub(1).max(1).min(len))
+        })
+    }
+
+    fn scroll(&mut self, by: isize) {
+        let end = self.end().saturating_add_signed(by);
+        let first = self.height.saturating_sub(1).max(1);
+        self.anchor = if end >= self.rows.len() {
+            None
+        } else {
+            self.rows.get(end.max(first) - 1).map(|row| row.position)
+        };
+    }
+}
+
+struct ConversationRow {
+    /// Stable byte offset of the source line, followed by its wrapped row.
+    position: (usize, usize),
+    line: Line,
 }
 
 /// The conversation as display rows: earlier turns dimmed, the current
 /// turn in full, the operator's prompts bright, tool lines quiet and
 /// fenced code set off with a bar and left unwrapped where it fits.
-fn conversation(output: &str, turn_start: usize, width: usize) -> Vec<Line> {
+fn conversation(
+    output: &str,
+    turn_start: usize,
+    width: usize,
+    offset: usize,
+) -> Vec<ConversationRow> {
     use crate::session::{APPROVED_MARK, DECLINED_MARK, END_MARK, PROMPT_MARK, TOOL_MARK};
     let mut split = turn_start.min(output.len());
     while !output.is_char_boundary(split) {
         split -= 1;
     }
     let mut rows = Vec::new();
-    for (text, current) in [(&output[..split], false), (&output[split..], true)] {
+    for (text, current, start) in [
+        (&output[..split], false, 0),
+        (&output[split..], true, split),
+    ] {
         let mut code = false;
-        let lines: Vec<&str> = text.split('\n').collect();
-        // A trailing newline ends the text rather than opening a row.
-        let count = lines.len() - usize::from(text.ends_with('\n'));
-        for line in &lines[..count] {
+        let mut position = offset + start;
+        for entry in text.split_inclusive('\n') {
+            let line = entry.strip_suffix('\n').unwrap_or(entry);
             let fence = line.trim_start().starts_with("```");
             let (tone, prefix, body) = if fence {
                 code = !code;
-                (Tone::Quiet, "", *line)
+                (Tone::Quiet, "", line)
             } else if code {
-                (Tone::Plain, "│ ", *line)
+                (Tone::Plain, "│ ", line)
             } else if let Some(body) = line.strip_prefix(PROMPT_MARK) {
                 (Tone::Bright, PROMPT_MARK, body)
             } else if let Some(body) = line.strip_prefix(TOOL_MARK) {
@@ -1645,27 +1710,24 @@ fn conversation(output: &str, turn_start: usize, width: usize) -> Vec<Line> {
             } else if let Some(body) = line.strip_prefix(END_MARK) {
                 (Tone::Warning, END_MARK, body)
             } else {
-                (Tone::Plain, "", *line)
+                (Tone::Plain, "", line)
             };
             let tone = if current { tone } else { Tone::Quiet };
             let room = width.saturating_sub(prefix.width()).max(1);
-            let wrapped = wrap(body, room);
-            if wrapped.is_empty() {
-                rows.push(Line::new(tone, prefix));
-            }
-            for (index, row) in wrapped.into_iter().enumerate() {
-                let lead = if index == 0 || code { prefix } else { "  " };
-                let mut line = Line::new(
-                    if code { Tone::Quiet } else { tone },
-                    if code || lead != prefix || prefix.is_empty() {
-                        lead.to_owned()
-                    } else {
-                        prefix.to_owned()
-                    },
-                );
+            for (index, row) in wrap(body, room).into_iter().enumerate() {
+                let lead = if index == 0 || code || prefix.is_empty() {
+                    prefix
+                } else {
+                    "  "
+                };
+                let mut line = Line::new(if code { Tone::Quiet } else { tone }, lead);
                 line.add(tone, row);
-                rows.push(line);
+                rows.push(ConversationRow {
+                    position: (position, index),
+                    line,
+                });
             }
+            position += entry.len();
         }
     }
     rows
@@ -1875,7 +1937,13 @@ fn layout(
             ));
             response(&mut frame, agent, deck, view, width, room - 1);
         } else {
-            let instrument_width = if side_by_side { 37 } else { width };
+            let instrument_width = if side_by_side && width >= 119 {
+                65
+            } else if side_by_side {
+                37
+            } else {
+                width
+            };
             let reserve = if agent.is_some() && !side_by_side {
                 if view.instrument_focus {
                     let mechanism_rows = match gauge.instrument.kind() {
@@ -1913,14 +1981,15 @@ fn layout(
                     agent.expect("split view requires a live agent"),
                     deck,
                     view,
-                    width - 40,
+                    width - instrument_width - 3,
                     room,
                 );
+                frame.controls.conversation_left = Some((instrument_width + 3) as u16);
                 let mut left = instrument.lines.into_iter();
                 let mut right = right.lines.into_iter();
                 for _ in 0..room {
                     let mut line = left.next().unwrap_or_default();
-                    line = line.between(37, Line::new(Tone::Quiet, "│  "));
+                    line = line.between(instrument_width, Line::new(Tone::Quiet, "│  "));
                     line.0.extend(right.next().unwrap_or_default().0);
                     frame.lines.push(line);
                 }
@@ -2014,7 +2083,12 @@ fn layout(
             let switch = hints(view, &[(&[Action::NextInstrument], "Switch")]);
             format!("{switch}   {detach}").trim_start().to_owned()
         } else if agent.is_some() {
-            if view.provider_view && !view.composing {
+            if frame.controls.approval.is_some() {
+                hints(
+                    view,
+                    &[(&[Action::Interrupt], "Interrupt"), (SCROLL, "Scroll")],
+                )
+            } else if view.provider_view && !view.composing {
                 hints(
                     view,
                     &[
@@ -2043,7 +2117,11 @@ fn layout(
         } else {
             hints(
                 view,
-                &[(&[Action::NextLook], "Look"), (&[Action::Quit], "Quit")],
+                &[
+                    (&[Action::NextInstrument], "Switch"),
+                    (&[Action::Quit], "Quit"),
+                    (&[Action::NextLook], "Look"),
+                ],
             )
         };
         frame.lines.push(match &view.control_pane {
@@ -2403,7 +2481,7 @@ pub fn run(
                     remote_controls = Controls::default();
                     // The instrument now has a pane of its own; this one
                     // follows the conversation until Tab brings it back.
-                    if agent.is_some() && !view.instrument_focus && !view.response_view {
+                    if agent.is_some() && !view.response_view {
                         view.response_view = true;
                         view.conversation_for_remote = true;
                     }
@@ -2598,7 +2676,8 @@ pub fn run(
                 &instrument,
                 &crate::mechanism::Scene {
                     clock: gauge.clock,
-                    motion: gauge.motion || remote_motion,
+                    motion: gauge.motion
+                        || (view.control_pane == ControlPane::Paired && remote_motion),
                     since_stroke: gauge.last_stroke.map(|at| at.elapsed().as_secs_f64()),
                     drain_per_second: 0.0,
                     contact: false,
@@ -2654,12 +2733,8 @@ pub fn run(
     // The record and the event log share one bound on the time a slow disk
     // can keep the terminal after the session closes.
     let closing_by = Instant::now() + Duration::from_secs(10);
-    keeper.closing_by = Some(closing_by);
-    if let Some(agent) = &mut agent
-        && let Some(problem) = keeper.keep(&deck, &instrument, idle_drain, agent.as_mut(), true)
-    {
-        // The terminal is restored, so this reaches the operator.
-        let _ = writeln!(io::stderr(), "aed: {problem}");
+    if let Some(agent) = &mut agent {
+        keeper.keep(&deck, &instrument, idle_drain, agent.as_mut(), true);
     }
     let final_record = recording.as_ref().map(|recording| {
         let gauge = Gauge {
@@ -2675,6 +2750,9 @@ pub fn run(
         )
     });
     drop(agent);
+    if let Some(problem) = keeper.finish(closing_by) {
+        let _ = writeln!(io::stderr(), "aed: {problem}");
+    }
     if let Some((sample, elapsed)) = final_record {
         let code = result.as_ref().copied().unwrap_or(1);
         let recording = recording.expect("final record");
@@ -2704,8 +2782,6 @@ struct Keeper {
     saver: Option<crate::writer::Saver>,
     /// Saves are failing; the next attempt waits until then.
     retry_at: Option<Instant>,
-    /// When the session is closing, the final save waits until then.
-    closing_by: Option<Instant>,
     environment: Option<store::NativeEnvironment>,
 }
 
@@ -2743,7 +2819,6 @@ impl Keeper {
             session: None,
             saver: None,
             retry_at: None,
-            closing_by: None,
             environment,
         })
     }
@@ -2765,11 +2840,13 @@ impl Keeper {
         idle_drain: f64,
         agent: &mut Live,
         now: bool,
-    ) -> Option<String> {
+    ) {
         let state = agent.state(deck);
         // The lock marks a running instance from launch; the record waits
         // until the native session can be resumed.
-        self.lock.as_ref()?;
+        if self.lock.is_none() {
+            return;
+        }
         // Saves that failed are retried, after a pause, until one succeeds;
         // the writer's news is read on every pass, not only when a save is due.
         if let Some(saver) = &self.saver {
@@ -2786,7 +2863,9 @@ impl Keeper {
                 agent.ui_mut().notice = "The session deck is being saved again.".into();
             }
         }
-        let native_id = state.native_id.clone()?;
+        let Some(native_id) = state.native_id.clone() else {
+            return;
+        };
         let live = serde_json::json!({
             "host": &state,
             "resource_request": agent.ui().request_status(),
@@ -2813,11 +2892,11 @@ impl Keeper {
             *last != value && (now || at.elapsed() >= Duration::from_secs(2))
         });
         if !(due || now) {
-            return None;
+            return;
         }
         let saver = self.saver.get_or_insert_with(crate::writer::Saver::new);
         if !now && self.retry_at.is_some_and(|at| Instant::now() < at) {
-            return None;
+            return;
         }
         let record = store::Record {
             updated_unix: store::now_unix(),
@@ -2827,12 +2906,10 @@ impl Keeper {
         // call, and the final one waits for the disk until the deadline.
         saver.submit(record);
         self.last = Some((Instant::now(), value));
-        if !now {
-            return None;
-        }
-        let deadline = self
-            .closing_by
-            .unwrap_or_else(|| Instant::now() + Duration::from_secs(10));
+    }
+
+    fn finish(&self, deadline: Instant) -> Option<String> {
+        let saver = self.saver.as_ref()?;
         if !saver.flush(deadline) {
             return Some(
                 "the final session state was still being written when AED closed; \
@@ -2950,9 +3027,31 @@ fn dispatch(
 ) -> Result<Option<i32>> {
     if matches!(input, Event::FocusLost | Event::Resize(..)) {
         view.crank = None;
+        view.handle_held = false;
         return Ok(None);
     }
     if let Event::Mouse(mouse) = input {
+        if matches!(
+            mouse.kind,
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+        ) {
+            let step = if mouse.kind == MouseEventKind::ScrollUp {
+                -3
+            } else {
+                3
+            };
+            if controls.approval.is_some() {
+                view.approval_scroll = view.approval_scroll.saturating_add_signed(step);
+            } else if view.provider_view {
+                view.provider_scroll = view.provider_scroll.saturating_add_signed(step);
+            } else if controls
+                .conversation_left
+                .is_some_and(|left| mouse.column >= left)
+            {
+                view.conversation.scroll(step);
+            }
+            return Ok(None);
+        }
         operate_mouse(mouse, at, deck, instrument, view, controls);
         return Ok(None);
     }
@@ -3092,7 +3191,7 @@ fn dispatch(
                 view.caret = 0;
                 // The instrument returns to view unless another pane has it.
                 view.response_view = view.conversation_for_remote;
-                view.scroll = 0;
+                view.conversation.anchor = None;
             }
             KeyCode::Up | KeyCode::Down if key.modifiers.contains(KeyModifiers::ALT) => {
                 view.recall(key.code == KeyCode::Up);
@@ -3141,9 +3240,9 @@ fn dispatch(
         Some(Action::Compose) if agent.as_deref().is_some_and(|live| live.ready()) => {
             view.composing = true
         }
-        Some(Action::ScrollUp) => view.scroll = view.scroll.saturating_add(5),
-        Some(Action::ScrollDown) => view.scroll = view.scroll.saturating_sub(5),
-        Some(Action::ScrollEnd) => view.scroll = 0,
+        Some(Action::ScrollUp) => view.conversation.scroll(-5),
+        Some(Action::ScrollDown) => view.conversation.scroll(5),
+        Some(Action::ScrollEnd) => view.conversation.anchor = None,
         _ => {}
     }
     Ok(None)
@@ -3275,6 +3374,7 @@ fn release_on_switch(before: Kind, instrument: &Instrument, local: &mut View, re
             view.crank = None;
             view.trail.clear();
             view.last_key = None;
+            view.pendulum_push = None;
         }
     }
 }
@@ -3310,9 +3410,16 @@ fn switch_instrument(
 }
 
 fn stroke(deck: &mut Deck, instrument: &mut Instrument, view: &mut View) {
+    let push = if instrument.kind() == Kind::Pendulum {
+        instrument.next_gain()
+    } else {
+        None
+    };
     match instrument.actuate(deck) {
         Response::Accepted => {
-            view.last_stroke = Some(Instant::now());
+            let now = Instant::now();
+            view.last_stroke = Some(now);
+            view.pendulum_push = push.map(|gain| (now, gain));
             view.strokes += 1;
             view.count(match instrument.kind() {
                 Kind::Pump => "stroke",
@@ -3423,10 +3530,10 @@ mod tests {
         ui.append_output("Partly don");
         ui.end_turn("interrupted");
         let mut conversation = ConversationRows::default();
-        let rows = conversation.get(&ui, 40);
+        let (rows, _) = conversation.window(&ui, 40, 100);
         let text: Vec<String> = rows
             .iter()
-            .map(|line| line.0.iter().map(|(_, text)| text.as_str()).collect())
+            .map(|row| row.line.0.iter().map(|(_, text)| text.as_str()).collect())
             .collect();
         for row in &text {
             println!("{row}");
@@ -3436,10 +3543,17 @@ mod tests {
             .iter()
             .position(|row| row == "› fix the median")
             .unwrap();
-        assert!(rows[first].0.iter().all(|(tone, _)| *tone == Tone::Quiet));
+        assert!(
+            rows[first]
+                .line
+                .0
+                .iter()
+                .all(|(tone, _)| *tone == Tone::Quiet)
+        );
         let current = text.iter().position(|row| row == "› now the mean").unwrap();
         assert!(
             rows[current]
+                .line
                 .0
                 .iter()
                 .any(|(tone, _)| *tone == Tone::Bright)
@@ -3451,6 +3565,26 @@ mod tests {
         assert_eq!(text[partial + 1], "■ turn interrupted");
         assert!(text.contains(&"│ return sorted(values)[middle]".to_owned()));
         assert!(first < current);
+    }
+
+    #[test]
+    fn reading_older_output_stays_put_as_more_lines_stream() {
+        let mut ui = crate::session::Session::default();
+        for n in 0..16 {
+            ui.append_output(&format!("line {n}\n"));
+        }
+        let mut conversation = ConversationRows::default();
+        conversation.window(&ui, 40, 5);
+        conversation.scroll(-5);
+        let (rows, newer) = conversation.window(&ui, 40, 5);
+        let anchor = rows.last().unwrap().position;
+        assert_eq!(newer, 5);
+        ui.append_output("new line\nanother line\n");
+        let (rows, newer) = conversation.window(&ui, 40, 5);
+        assert_eq!(rows.last().unwrap().position, anchor);
+        assert_eq!(newer, 7);
+        conversation.scroll(10);
+        assert_eq!(conversation.window(&ui, 40, 5).1, 0);
     }
 
     #[test]
