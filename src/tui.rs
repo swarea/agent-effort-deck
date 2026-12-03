@@ -1131,7 +1131,6 @@ fn instrument(
     }
     frame.lines.push(charge);
 
-    let secondary = gauge.instrument.secondary().is_some();
     let art = view.mechanism == MechanismStyle::Drawn;
     let side = if art && width >= mechanism::LARGE_WIDTH + 32 && height >= 11 {
         Some((2, mechanism::LARGE_WIDTH))
@@ -1141,7 +1140,60 @@ fn instrument(
         None
     };
     let deck_width = side.map_or(width, |(_, art_width)| (width - art_width - 3).min(39));
-    let damper_below = (side.is_some() || deck_width < 36) && height >= 7 && secondary;
+    let action = gauge.instrument.action();
+    // The key the operator actually presses, which the pump's handle and
+    // the clockwork's key decorate.
+    let key = view
+        .keys
+        .label(Action::Operate)
+        .unwrap_or_else(|| "·".into())
+        .to_uppercase();
+    let control = match (gauge.instrument.kind(), animate) {
+        (Kind::Pump, true) => format!(" [ {key} ↓ ]   {action} "),
+        (Kind::Pump, false) => format!(" [ {key} ↑ ]   {action} "),
+        // Equal widths keep the damper where a click on it will land.
+        (Kind::Stove, true) => format!(" [ {key} ▼ ] {action} "),
+        (Kind::Stove, false) => format!(" [ {key} ▽ ] {action} "),
+        (Kind::Accumulator, true) => format!(" [ {key} ▲ ] {action} "),
+        (Kind::Accumulator, false) => format!(" [ {key} △ ] {action} "),
+        // The cue says whether a push now goes with the swing or against it.
+        (Kind::Pendulum, _) => {
+            let cue = match gauge.instrument.next_gain() {
+                Some(gain) if gain < -0.5 => "◀",
+                Some(gain) if gain >= 0.5 => "▶",
+                Some(_) => "·",
+                None => "■",
+            };
+            format!(" [ {key} {cue} ]   {action} ")
+        }
+        (Kind::Flywheel, _) => {
+            if deck_width >= 34 {
+                format!(" [ {key} ] SPIN   ← drag → ")
+            } else {
+                format!(" [ {key} ] SPIN ")
+            }
+        }
+        (Kind::Clockwork, _) => {
+            // The key turns a quarter with each turn of winding.
+            let turns = match gauge.instrument {
+                Instrument::Clockwork { turns, .. } => *turns,
+                _ => 0,
+            };
+            let turn = ["◴", "◷", "◶", "◵"][(turns % 4) as usize];
+            format!(" [ {key} {turn} ]   {action} ")
+        }
+    };
+    let damper = gauge.instrument.secondary().map(|label| {
+        let key = view.keys.label(Action::Secondary);
+        format!(
+            "[ {} ] {label}",
+            key.unwrap_or_else(|| "·".into()).to_uppercase()
+        )
+    });
+    // A secondary control shares the row only when both fit there.
+    let damper_below = damper.as_ref().is_some_and(|damper| {
+        height >= 7 && (side.is_some() || control.width() + damper.width() > width)
+    });
     let available = height.saturating_sub(5 + usize::from(damper_below));
     let inline_art = art && side.is_none() && width >= mechanism::MIN_WIDTH;
     let needed = efforts
@@ -1402,62 +1454,12 @@ fn instrument(
         }
     }
     frame.lines.extend(mechanism);
-    let action = gauge.instrument.action();
-    // The key the operator actually presses, which the pump's handle and
-    // the clockwork's key decorate.
-    let key = view
-        .keys
-        .label(Action::Operate)
-        .unwrap_or_else(|| "·".into())
-        .to_uppercase();
-    let control = match (gauge.instrument.kind(), animate) {
-        (Kind::Pump, true) => format!(" [ {key} ↓ ]   {action} "),
-        (Kind::Pump, false) => format!(" [ {key} ↑ ]   {action} "),
-        // Equal widths keep the damper where a click on it will land.
-        (Kind::Stove, true) => format!(" [ {key} ▼ ] {action} "),
-        (Kind::Stove, false) => format!(" [ {key} ▽ ] {action} "),
-        (Kind::Accumulator, true) => format!(" [ {key} ▲ ] {action} "),
-        (Kind::Accumulator, false) => format!(" [ {key} △ ] {action} "),
-        // The cue says whether a push now goes with the swing or against it.
-        (Kind::Pendulum, _) => {
-            let cue = match gauge.instrument.next_gain() {
-                Some(gain) if gain < -0.5 => "◀",
-                Some(gain) if gain >= 0.5 => "▶",
-                Some(_) => "·",
-                None => "■",
-            };
-            format!(" [ {key} {cue} ]   {action} ")
-        }
-        (Kind::Flywheel, _) => {
-            if deck_width >= 34 {
-                format!(" [ {key} ] SPIN   ← drag → ")
-            } else {
-                format!(" [ {key} ] SPIN ")
-            }
-        }
-        (Kind::Clockwork, _) => {
-            // The key turns a quarter with each turn of winding.
-            let turns = match gauge.instrument {
-                Instrument::Clockwork { turns, .. } => *turns,
-                _ => 0,
-            };
-            let turn = ["◴", "◷", "◶", "◵"][(turns % 4) as usize];
-            format!(" [ {key} {turn} ]   {action} ")
-        }
-    };
     let control_tone = match gauge.instrument.next_gain() {
         Some(gain) if gauge.instrument.kind() == Kind::Pendulum && gain < -0.5 => Tone::Warning,
         _ => Tone::Charge,
     };
     let mut controls = vec![Line::new(control_tone, control)];
-    if let Some(label) = gauge.instrument.secondary() {
-        let damper = format!(
-            "[ {} ] {label}",
-            view.keys
-                .label(Action::Secondary)
-                .unwrap_or_else(|| "·".into())
-                .to_uppercase()
-        );
+    if let Some(damper) = damper {
         if damper_below {
             controls.push(Line::new(Tone::Accent, damper));
         } else {

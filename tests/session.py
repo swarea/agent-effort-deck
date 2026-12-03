@@ -2002,6 +2002,15 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(events[-1]["state"]["strokes"], 3)
         self.assertEqual(events[-1]["state"]["instrument"], "STOVE")
 
+    def test_damper_moves_below_when_its_row_is_full(self):
+        # The two controls do not fit one row here, so the damper takes its own.
+        terminal = self.open("demo", "--instrument", "stove", "--look", "compact",
+                             rows=11, columns=38)
+        terminal.click("DAMPER SHUT")
+        terminal.expect("DAMPER OPEN")
+        terminal.send(b"q")
+        terminal.finish(0)
+
     def test_partial_keyboard_support_keeps_the_repeat_filter(self):
         # A terminal that answers the query but grants no key event types
         # sends autorepeat as plain presses; a hold must stay one stroke.
