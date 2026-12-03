@@ -4,6 +4,14 @@
 
 The first version, not yet released.
 
+- Tall panes show a scaled upright charge vessel. Shallow panes use a
+  filled horizontal meter with effort marks and can move the controls
+  alongside the mechanism. Wide panes use larger working parts.
+- F7 previews respect explicit presentation flags. Conversation prose
+  wraps at words while code retains indentation.
+- Use the recording manifest to reproduce demo, look, conversation,
+  and paired-controller captures as PNGs or GIFs.
+
 - Wide, shallow panes fit a working mechanism alongside the charge gauge.
   Pendulum shows whether the last push added energy or braked the swing.
   Reduced motion steadies the drawing while keeping the timing cue live.

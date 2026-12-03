@@ -699,6 +699,15 @@ fixtures confirmed terminal hang-up closes the session and interrupts
 OpenCode. This is pseudo-terminal evidence. SIGKILL and a process crash
 cannot run the orderly shutdown path.
 
+### 2026-12-03 · Codex CLI 0.173.0 · combined view
+
+On Linux under WSL2, an authenticated AED session completed a read-only
+parser review with `gpt-6.2-sol` at the host-confirmed `xhigh` setting.
+AED displayed streamed text, command activity, and the turn result while
+the Clockwork supplied the deck. A separate short turn from a pasted
+parser example produced the [combined-view capture](live.png). The host
+reported usage under its native token field names.
+
 ## Native host investigations
 
 ### 2026-12-02 · OpenCode 1.2.27 · native Windows 11

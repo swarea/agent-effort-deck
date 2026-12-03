@@ -12,7 +12,7 @@
 
 Work a pump, feed a stove, or time a push to a pendulum while your coding agent works. AED turns your input into charge. As charge runs down, the deck lowers reasoning effort, then moves to the next model in the order you set. It makes those changes through the agent’s native interface and shows what the host confirms.
 
-![Pump demo. The piston moves as strokes lift the charge. A timed stroke recovers the deck during its grace period.](docs/pump.gif)
+<p align="center"><img src="docs/pump.gif" width="400" alt="Upright Pump recovering from critical charge, dropping from Opus to Sonnet, then pumping back up to Opus."></p>
 
 ## Try it
 
@@ -34,13 +34,30 @@ Try a reserve with `aed demo --instrument accumulator --initial 45 --cycle 60 --
 | Instrument | How it plays |
 | --- | --- |
 | **Pump** | One stroke gives charge immediately. Let the chamber refill between strokes. |
-| **Stove** | Add logs in advance. Open the damper with **D** for a hotter, shorter burn. [Watch the stove](docs/stove.gif) |
-| **Clockwork** | Hold **Space** or drag the key to wind. The spring releases steadily and slows working drain. [Watch the clockwork](docs/clockwork.gif) |
-| **Flywheel** | Tap or swipe right to build speed. A fast rotor supplies more charge, then coasts. Swipe left to brake. [Watch the flywheel](docs/flywheel.gif) |
+| **Stove** | Add logs in advance. Open the damper with **D** for a hotter, shorter burn. |
+| **Clockwork** | Hold **Space** or drag the key to wind. The spring releases steadily and slows working drain. |
+| **Flywheel** | Tap or swipe right to build speed. A fast rotor supplies more charge, then coasts. Swipe left to brake. |
 | **Accumulator** | Pump into a reserve, then open the valve with **D** when the deck needs charge. |
-| **Pendulum** | Push with the swing as it crosses the center to build momentum. The timing cue previews a push, and the status shows whether it gained or lost energy. [Watch the pendulum](docs/pendulum.gif) |
+| **Pendulum** | Push with the swing as it crosses the center to build momentum. The timing cue previews a push, and the status shows whether it gained or lost energy. |
 
-**F5** asks before switching away from an instrument that holds a supply. Each mechanism responds to its own state. In a shallow pane with spare width, the mechanism sits beside a horizontal charge gauge. Use `--compact` for a horizontal gauge, `--monochrome` for the terminal’s foreground color, or `--reduced-motion` to steady the drawings and keep the Pendulum timing cue.
+Select a preview to see it in motion.
+
+<p align="center">
+  <a href="docs/pump.gif"><img src="docs/pump.png" width="170" alt="Pump with a filled chamber"></a>
+  <a href="docs/stove.gif"><img src="docs/stove.png" width="170" alt="Stove burning two logs"></a>
+  <a href="docs/clockwork.gif"><img src="docs/clockwork.png" width="170" alt="Clockwork with a wound spring"></a>
+</p>
+<p align="center">
+  <a href="docs/flywheel.gif"><img src="docs/flywheel.png" width="170" alt="Flywheel generating charge"></a>
+  <a href="docs/accumulator.gif"><img src="docs/accumulator.png" width="170" alt="Accumulator holding a reserve"></a>
+  <a href="docs/pendulum.gif"><img src="docs/pendulum.png" width="170" alt="Pendulum between timed pushes"></a>
+</p>
+
+**F5** asks before switching away from an instrument that holds a supply. The adaptive layout gives tall panes an upright gauge and makes room for the mechanism and its controls beside the meter in shallow, wide panes.
+
+![Pump in a shallow pane with a horizontal charge meter and a scale marked with effort levels.](docs/horizontal.png)
+
+Press **F7** to cycle looks, or run `aed looks` and preview one with `aed demo --look workshop`. [Appearance and layout examples](docs/how-it-works.md#appearance)
 
 ## Run an agent
 
@@ -74,7 +91,18 @@ Use advertised IDs from `aed models HOST`. Pi and OpenCode use `provider/id`. Ad
 
 List your sessions with `aed sessions` and reopen one with `aed run HOST --resume`. Use the same directory and native home. Pass `--host-home DIRECTORY` to select an existing native configuration directory. [Session continuity](docs/how-it-works.md#continuity)
 
-[Watch a live Claude Code session move from Sonnet to Haiku](docs/live.gif)
+![A live Codex turn beside a wound Clockwork. Codex suggests a boundary test for a small Python parser.](docs/live.png)
+
+The combined view above is from an authenticated Codex session. [Watch Claude Code move from Sonnet to Haiku](docs/live.gif)
+
+<details>
+<summary>See the two-pane controller</summary>
+
+![A Codex fixture transcript and approved command on the left, with a paired Accumulator holding charge on the right.](docs/controller.png)
+
+The paired panes use a credential-free Codex fixture. [Another combined view with fixture output](docs/combined.png)
+
+</details>
 
 ## Set the pace
 

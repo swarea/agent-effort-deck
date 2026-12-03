@@ -79,24 +79,37 @@ and compare runs only within one host.
 
 ## Recordings
 
-The recordings in `docs/` are real AED output, rendered from a
-pseudo-terminal by `scripts/record.py` (it needs the `pyte` and `pillow`
-Python packages). Regenerate them after a visible change:
+`scripts/record.py` captures AED from a Unix pseudo-terminal with Python
+3.11+, Pillow, and pyte. Install DejaVu Sans Mono or supply a monospaced
+font with `--font` and optionally `--bold-font`.
 
 ```sh
-scripts/record.py docs/pump.gif 66x14 "wait:1.6,tap:3:0.65,until:CRITICAL,wait:0.7,tap:1:0.5,wait:1.2" -- target/release/aed demo --initial 24 --cycle 25 --grace 3
-scripts/record.py docs/pendulum.gif 66x14 "wait:0.5,tap:7:2,wait:2" -- target/release/aed demo --instrument pendulum --initial 46 --cycle 80
-scripts/record.py docs/stove.gif 42x26 "wait:1.5,tap:1:0.3,until:+,wait:2,tap:2:0.5,wait:0.4,key: ,wait:4,key:d,wait:6" -- target/release/aed demo --instrument stove --initial 35 --cycle 30
-HOLD=$(python3 -c "print(','.join(['key: ,wait:0.035'] * 45))")
-scripts/record.py docs/clockwork.gif 42x26 "wait:1.2,$HOLD,wait:5,$HOLD,wait:5" -- target/release/aed demo --instrument clockwork --initial 45 --cycle 30
-scripts/record.py docs/flywheel.gif 42x24 "tap:7:0.18,until:GENERATING,wait:6" -- target/release/aed demo --instrument flywheel --initial 26 --cycle 70
-scripts/record.py docs/compact.gif 40x16 "tap:2:0.25,wait:1.2,key:d,wait:4" -- target/release/aed demo --instrument stove --initial 47 --cycle 80 --grace 10 --compact --monochrome
+cargo build --locked --release
+python scripts/record.py --list
+python scripts/record.py pump horizontal
+python scripts/record.py instruments looks sessions
+python scripts/record.py --all
 ```
 
-`docs/live.gif` is a real Claude Code session on a small sample project,
-recorded the same way with `aed run claude --tiers sonnet,haiku --initial 6
---cycle 40 --grace 3`. It uses the recorder's account and quota; re-record
-it only when the session view changes.
+[The recording manifest](scripts/recordings.toml) holds the terminal sizes,
+rendering profiles, and input scripts. A scenario names its AED arguments,
+its output file, and actions such as `see` (wait for visible text), `tap`,
+`hold`, `mouse`, `resize`, and `pair`. The file extension selects a PNG
+still or a GIF. `--all` covers the public demos and fixture captures. The
+optional `resize` scenario is for checking layout transitions.
+
+Use the same scenario, dimensions, and palette for visual comparisons.
+```sh
+python scripts/record.py --aed /path/to/earlier/aed --size 66x14 --output-dir before pump-still
+python scripts/record.py --size 66x14 --output-dir after pump-still
+```
+
+The fixture captures reuse the Codex protocol fixture in `tests/session.py`.
+`docs/live.gif` is an authenticated Claude Code session and uses quota
+when re-recorded. Use an ad hoc capture with `--output`, repeated
+`--step` JSON arrays, and `--command` followed by AED and its arguments.
+Review live output for account information, private prompts, and local
+paths before publishing it.
 
 ## Packaging
 

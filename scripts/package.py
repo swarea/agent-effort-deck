@@ -26,7 +26,7 @@ def output(*command):
 def contents(executable, target):
     paths = [Path("README.md"), Path("LICENSE"), Path("CHANGELOG.md"),
              Path("docs/assets/mark.png")]
-    paths += [path.relative_to(ROOT) for pattern in ("*.md", "*.gif")
+    paths += [path.relative_to(ROOT) for pattern in ("*.md", "*.gif", "*.png")
               for path in (ROOT / "docs").glob(pattern)]
     files = {path.as_posix(): (ROOT / path).read_bytes() for path in paths}
     files[executable.name] = executable.read_bytes()

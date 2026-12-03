@@ -1,0 +1,197 @@
+[render]
+font = "DejaVuSansMono.ttf"
+bold_font = "DejaVuSansMono-Bold.ttf"
+font_size = 15
+cell = [9, 18]
+margin = 11
+background = "#12191e"
+foreground = "#eaf0f2"
+fps = 10
+
+[profiles.upright]
+size = "42x26"
+
+[profiles.narrow]
+size = "32x22"
+
+[profiles.shallow]
+size = "66x12"
+
+[profiles.compact]
+size = "38x11"
+
+[profiles.wide]
+size = "100x25"
+
+[profiles.conversation]
+size = "90x19"
+
+[profiles.paired]
+size = "59x17"
+
+[profiles.paper]
+size = "42x21"
+background = "#f3f0e8"
+foreground = "#262d32"
+
+[scenarios.pump]
+group = "animations"
+profile = "upright"
+output = "pump.gif"
+args = ["demo", "--initial", "16", "--cycle", "22", "--grace", "3", "--stroke", "22"]
+steps = [
+  ["see", "CRITICAL"], ["wait", 0.5], ["key", "space"], ["wait", 0.9],
+  ["see", "CRITICAL"], ["see", "^Sonnet"], ["tap", "space", 4, 0.48],
+  ["see", "Sonnet → Opus"], ["wait", 1.4],
+]
+
+[scenarios.stove]
+group = "animations"
+profile = "upright"
+output = "stove.gif"
+args = ["demo", "--instrument", "stove", "--initial", "35", "--cycle", "40"]
+steps = [["see", "ADD LOG"], ["tap", "space", 3, 0.45], ["wait", 3.3], ["key", "d"], ["wait", 3]]
+
+[scenarios.clockwork]
+group = "animations"
+profile = "upright"
+output = "clockwork.gif"
+args = ["demo", "--instrument", "clockwork", "--initial", "47", "--cycle", "45"]
+steps = [["see", "WIND"], ["hold", 1.5], ["see", "runs"], ["wait", 2], ["hold", 1.7], ["wait", 3]]
+
+[scenarios.flywheel]
+group = "animations"
+profile = "upright"
+output = "flywheel.gif"
+args = ["demo", "--instrument", "flywheel", "--initial", "35", "--cycle", "70"]
+steps = [["see", "SPIN"], ["tap", "space", 7, 0.22], ["see", "GENERATING"], ["wait", 3]]
+
+[scenarios.accumulator]
+group = "animations"
+profile = "upright"
+output = "accumulator.gif"
+args = ["demo", "--instrument", "accumulator", "--initial", "28", "--cycle", "38", "--grace", "5"]
+steps = [["see", "VALVE SHUT"], ["tap", "space", 6, 0.26], ["see", "CRITICAL"], ["key", "d"],
+         ["see", "DISCHARGING"], ["wait", 2], ["key", "d"], ["wait", 1.5]]
+
+[scenarios.pendulum]
+group = "animations"
+profile = "upright"
+output = "pendulum.gif"
+args = ["demo", "--instrument", "pendulum", "--initial", "48", "--cycle", "80"]
+steps = [["see", "PUSH"], ["tap", "space", 6, 2.0], ["wait", 0.8]]
+
+[scenarios.pump-still]
+group = "instruments"
+profile = "narrow"
+output = "pump.png"
+args = ["demo", "--initial", "68", "--cycle", "90"]
+steps = [["see", "PUMP"]]
+
+[scenarios.stove-still]
+group = "instruments"
+profile = "narrow"
+output = "stove.png"
+args = ["demo", "--instrument", "stove", "--initial", "63", "--cycle", "90"]
+steps = [["see", "ADD LOG"], ["tap", "space", 2, 0.35], ["wait", 3.1]]
+
+[scenarios.clockwork-still]
+group = "instruments"
+profile = "narrow"
+output = "clockwork.png"
+args = ["demo", "--instrument", "clockwork", "--initial", "69", "--cycle", "90"]
+steps = [["see", "WIND"], ["hold", 1.2], ["see", "runs"]]
+
+[scenarios.flywheel-still]
+group = "instruments"
+profile = "narrow"
+output = "flywheel.png"
+args = ["demo", "--instrument", "flywheel", "--initial", "63", "--cycle", "90"]
+steps = [["see", "SPIN"], ["tap", "space", 6, 0.22], ["wait", 0.24]]
+
+[scenarios.accumulator-still]
+group = "instruments"
+profile = "narrow"
+output = "accumulator.png"
+args = ["demo", "--instrument", "accumulator", "--initial", "66", "--cycle", "90"]
+steps = [["see", "VALVE SHUT"], ["tap", "space", 7, 0.2], ["wait", 0.2]]
+
+[scenarios.pendulum-still]
+group = "instruments"
+profile = "narrow"
+output = "pendulum.png"
+args = ["demo", "--instrument", "pendulum", "--initial", "66", "--cycle", "90"]
+steps = [["see", "PUSH"], ["tap", "space", 3, 2.0], ["wait", 0.38]]
+
+[scenarios.horizontal]
+group = "looks"
+profile = "shallow"
+output = "horizontal.png"
+args = ["demo", "--initial", "67", "--cycle", "90"]
+steps = [["see", "PUMP"]]
+
+[scenarios.workshop]
+group = "looks"
+profile = "wide"
+output = "workshop.png"
+args = ["demo", "--instrument", "flywheel", "--look", "workshop", "--initial", "64"]
+steps = [["see", "SPIN"], ["tap", "space", 6, 0.22]]
+
+[scenarios.compact]
+group = "looks"
+profile = "compact"
+output = "compact.png"
+args = ["demo", "--instrument", "stove", "--look", "compact", "--initial", "62"]
+steps = [["see", "ADD LOG"], ["tap", "space", 2, 0.35], ["wait", 3.1]]
+
+[scenarios.quiet]
+group = "looks"
+profile = "narrow"
+output = "quiet.png"
+args = ["demo", "--instrument", "accumulator", "--look", "quiet", "--initial", "65"]
+steps = [["see", "VALVE SHUT"], ["tap", "space", 5, 0.24]]
+
+[scenarios.custom]
+group = "looks"
+profile = "paper"
+output = "custom.png"
+args = ["demo", "--instrument", "clockwork", "--look", "paper", "--initial", "64"]
+config = '''
+[looks.paper]
+gauge = "vertical"
+gauge_fill = "segments"
+motion = "reduced"
+[looks.paper.colors]
+charge = "#216962"
+accent = "#785017"
+warning = "#952f29"
+'''
+steps = [["see", "WIND"], ["hold", 0.8], ["see", "runs"]]
+
+[scenarios.combined]
+group = "sessions"
+profile = "conversation"
+output = "combined.png"
+fixture = true
+args = ["run", "codex", "--instrument", "clockwork", "--cycle", "150", "--initial", "68"]
+steps = [["see", "LIVE"], ["hold", 0.8], ["prompt", "Check the parser for an empty input line."],
+         ["see", "APPROVAL"], ["key", "y"], ["see", "Turn complete."]]
+
+[scenarios.controller]
+group = "sessions"
+profile = "paired"
+output = "controller.png"
+fixture = true
+args = ["run", "codex", "--instrument", "accumulator", "--cycle", "160", "--initial", "59"]
+steps = [["see", "LIVE"], ["pane", "controller", "35x17", "control"], ["see", "Enter the code"],
+         ["pair", "main"], ["see", "Q Detach"], ["tap", "space", 5, 0.22],
+         ["focus", "main"], ["prompt", "Check the parser for an empty input line."], ["see", "APPROVAL"],
+         ["key", "y"], ["see", "Turn complete."]]
+
+[scenarios.resize]
+group = "development"
+profile = "upright"
+output = "resize.gif"
+args = ["demo", "--instrument", "pump", "--initial", "65", "--cycle", "80"]
+steps = [["see", "PUMP"], ["wait", 0.6], ["resize", "66x14"], ["key", "space"], ["wait", 0.9],
+         ["resize", "100x30"], ["key", "f7"], ["wait", 1.2], ["resize", "32x28"], ["wait", 1.2]]

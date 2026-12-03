@@ -280,6 +280,27 @@ The `terminal` palette uses the standard terminal colors. `NO_COLOR`
 takes precedence over both. Appearance and control settings leave the
 deck policy and native agent settings intact.
 
+### Appearance
+
+| Look | Arrangement |
+| --- | --- |
+| Default | Upright charge vessel in tall panes, with a horizontal meter where height is limited. Drawings sit beside the meter when there is room for their full readout. [Upright](pump.png) · [Horizontal](horizontal.png) |
+| Workshop | Upright segments with drawn mechanisms. [Wide Workshop](workshop.png) |
+| Compact | Horizontal meter with a text readout in a small pane. [Compact Stove](compact.png) |
+| Quiet | Monochrome and reduced motion, with the mechanism described in text. [Quiet Accumulator](quiet.png) |
+
+The orientation and fill are independent. For example,
+`aed demo --gauge horizontal --gauge-fill segments --mechanism drawn`
+pairs horizontal segments with the drawing. The ticks mark the starts of
+the effort ranges and the arrow identifies the selected effort. The
+charge readout names the active effort even when the scale has room only
+for ticks.
+
+Use `aed looks` to list built-in and custom looks. The **F7** preview
+cycles in the current pane, then returns to its launching appearance.
+Explicit CLI presentation flags stay in effect through previews. A
+controller has its own appearance. [Custom light-terminal example](custom.png)
+
 ## Claude Code
 
 AED starts `claude -p` with stream-json input and output, a new session ID
