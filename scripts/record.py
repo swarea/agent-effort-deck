@@ -230,6 +230,15 @@ class Recording:
                 if pane.fd in ready:
                     pane.read()
 
+    def press(self, key):
+        """A key pressed and let go. The capture terminal grants kitty key event
+        types, so it reports the release of a character key as that protocol does."""
+        self.pane.send(KEYS.get(key, key.encode()))
+        self.run(0.08)
+        character = " " if key == "space" else key
+        if len(character) == 1:
+            self.pane.send(f"\x1b[{ord(character)};1:3u".encode())
+
     def step(self, step, command, cwd, env):
         action, *args = step
         if action == "wait":
@@ -238,13 +247,12 @@ class Recording:
             self.run(args[1] if len(args) > 1 else 10, re.compile(args[0]))
         elif action == "key":
             for key in args:
-                self.pane.send(KEYS.get(key, key.encode()))
-                self.run(0.08)
+                self.press(key)
         elif action == "tap":
             key, count, gap = args
             for _ in range(count):
-                self.pane.send(KEYS.get(key, key.encode()))
-                self.run(gap)
+                self.press(key)
+                self.run(max(0, gap - 0.08))
         elif action == "hold":
             seconds = args[0]
             self.pane.send(KEYS["space-down"])
