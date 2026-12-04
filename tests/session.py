@@ -1591,8 +1591,8 @@ class Terminal:
                              f"(closed: {self.closed}); threads {self.threads()!r}; "
                              f"tail {ANSI.sub(b'', self.raw[-1200:])!r}")
 
-    def position(self, needle, *, leading_ink=False):
-        """Coordinates of a label or the first glyph on its rendered row."""
+    def position(self, needle):
+        """Coordinates of a label or glyph in AED's most recent drawing."""
         self.expect(needle)
         moves = list(re.finditer(rb"\x1b\[(\d+);(\d+)H", self.raw[self.checked:]))
         data = self.raw[self.checked:]
@@ -1602,8 +1602,7 @@ class Terminal:
             line = ANSI.sub(b"", data[move.end():end]).decode()
             if needle in line:
                 row, column = map(int, move.groups())
-                offset = len(line) - len(line.lstrip()) if leading_ink else line.index(needle)
-                return column + offset, row
+                return column + line.index(needle), row
         raise AssertionError(f"no drawing position for {needle!r}")
 
     def click(self, needle):
@@ -1789,25 +1788,25 @@ class SessionTests(unittest.TestCase):
 
     def test_pump_handle_springs_back_when_releases_never_arrive(self):
         # Granted event types, but the releases are lost, as behind some
-        # multiplexers. In the inline drawing the handle leads the middle row.
+        # multiplexers. Track the handle in the standard upright layout.
         terminal = self.open("demo", "--initial", "50", "--cycle", "3600",
                              rows=26, columns=42, kitty="full")
         terminal.expect("50%")
-        rest = terminal.position("pace ", leading_ink=True)[0]
-        pistons = []
+        rest = terminal.position("╋")[0]
+        handles = []
         for shown in ("56%", "62%"):
             terminal.checked = len(terminal.raw)
             terminal.send(b"\x1b[32u")  # A press with no release after it.
             terminal.expect(shown)
             time.sleep(0.6)  # Longer than the spring-back of a released handle.
-            pistons.append(terminal.position("pace ", leading_ink=True)[0])
+            handles.append(terminal.position("╋")[0])
             time.sleep(PUMP_REFILL)
         terminal.send(b"q")
         terminal.finish(0)
         # The first press holds the handle down, awaiting its release; the
         # second shows the release is not coming and the handle springs back.
-        self.assertGreater(pistons[0], rest)
-        self.assertEqual(pistons[1], rest)
+        self.assertGreater(handles[0], rest)
+        self.assertEqual(handles[1], rest)
 
     def test_clockwork_winds_while_held(self):
         terminal = self.open("demo", "--instrument", "clockwork", "--initial", "50",

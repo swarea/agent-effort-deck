@@ -4,9 +4,7 @@
 
 The first version, not yet released.
 
-- Give each mechanism a distinct outline and make room for larger
-  drawings in tall and wide panes. Keep the Accumulator's flow rate
-  visible in narrow panes.
+- Keep the Accumulator's flow rate visible in narrow panes.
 - The Accumulator valve adds a metered position for sustained flow, alongside
   full discharge and holding a reserve.
 - Build presets with selected effort levels and pace in `aed choose`. Resume

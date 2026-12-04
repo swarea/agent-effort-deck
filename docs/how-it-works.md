@@ -314,11 +314,10 @@ cycles in the current pane, then returns to its launching appearance.
 Explicit CLI presentation flags stay in effect through previews. A
 controller has its own appearance. [Custom light-terminal example](custom.png)
 
-Drawn mechanisms use fine contours for the cases and moving parts.
-Fill shows what is stored or moving through them. The Pump's seal
-stays put as the piston moves through the chamber, and the Flywheel's
-spokes turn within its rim. When space permits, the drawings use
-six rows for details such as the liquid level in the Accumulator.
+Drawn mechanisms show their working parts and contents. The Pump's
+piston moves against the fluid in its chamber, the Flywheel's spokes
+turn within its rim, and the Accumulator shows its reserve and valve
+position. A wide pane can give the mechanism more space beside the meter.
 The Pendulum timing cue stays live with reduced motion. Use
 `--mechanism text` for a text readout.
 

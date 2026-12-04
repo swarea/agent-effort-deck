@@ -134,42 +134,42 @@ from = "pump-still"
 group = "gallery"
 profile = "gallery"
 output = "assets/instruments/pump.png"
-crop = [40, 2, 26, 6]
+crop = [37, 2, 26, 3]
 
 [scenarios.stove-preview]
 from = "stove-still"
 group = "gallery"
 profile = "gallery"
 output = "assets/instruments/stove.png"
-crop = [40, 2, 22, 6]
+crop = [37, 2, 25, 5]
 
 [scenarios.clockwork-preview]
 from = "clockwork-still"
 group = "gallery"
 profile = "gallery"
 output = "assets/instruments/clockwork.png"
-crop = [40, 2, 25, 6]
+crop = [37, 2, 17, 6]
 
 [scenarios.flywheel-preview]
 from = "flywheel-still"
 group = "gallery"
 profile = "gallery"
 output = "assets/instruments/flywheel.png"
-crop = [40, 2, 13, 6]
+crop = [37, 2, 12, 6]
 
 [scenarios.accumulator-preview]
 from = "accumulator-still"
 group = "gallery"
 profile = "gallery"
 output = "assets/instruments/accumulator.png"
-crop = [40, 2, 23, 6]
+crop = [37, 2, 26, 5]
 
 [scenarios.pendulum-preview]
 from = "pendulum-still"
 group = "gallery"
 profile = "gallery"
 output = "assets/instruments/pendulum.png"
-crop = [40, 2, 18, 6]
+crop = [39, 2, 10, 6]
 
 [scenarios.horizontal]
 group = "looks"

@@ -40,13 +40,13 @@ Select an instrument to see it in motion.
 Charge the deck with each stroke. Let the chamber refill.
 </td>
 <td valign="top">
-<a href="docs/stove.gif"><strong>Stove</strong><br><img src="docs/assets/instruments/stove.png" width="142" alt="Stove firebox with burning fuel"></a><br>
+<a href="docs/stove.gif"><strong>Stove</strong><br><img src="docs/assets/instruments/stove.png" width="149" alt="Stove firebox with burning fuel"></a><br>
 Add logs in advance. <strong>D</strong> opens the damper for a hotter, shorter burn.
 </td>
 </tr>
 <tr>
 <td valign="top">
-<a href="docs/clockwork.gif"><strong>Clockwork</strong><br><img src="docs/assets/instruments/clockwork.png" width="160" alt="Clockwork key, spring and balance"></a><br>
+<a href="docs/clockwork.gif"><strong>Clockwork</strong><br><img src="docs/assets/instruments/clockwork.png" width="113" alt="Clockwork mainspring and rocking balance"></a><br>
 Hold <strong>Space</strong> or drag the key to wind. The spring releases steadily.
 </td>
 <td valign="top">
@@ -56,11 +56,11 @@ Tap or swipe right to spin up. Swipe left to brake.
 </tr>
 <tr>
 <td valign="top">
-<a href="docs/accumulator.gif"><strong>Accumulator</strong><br><img src="docs/assets/instruments/accumulator.png" width="148" alt="Accumulator with a partly filled tank"></a><br>
+<a href="docs/accumulator.gif"><strong>Accumulator</strong><br><img src="docs/assets/instruments/accumulator.png" width="155" alt="Accumulator reservoir and valve"></a><br>
 Pump into the reservoir. <strong>D</strong> cycles through open, metered, and shut.
 </td>
 <td valign="top">
-<a href="docs/pendulum.gif"><strong>Pendulum</strong><br><img src="docs/assets/instruments/pendulum.png" width="119" alt="Pendulum arm and bob mid-swing"></a><br>
+<a href="docs/pendulum.gif"><strong>Pendulum</strong><br><img src="docs/assets/instruments/pendulum.png" width="73" alt="Pendulum arm and bob mid-swing"></a><br>
 Push with the swing as it crosses the center. The timing cue previews the gain.
 </td>
 </tr>
