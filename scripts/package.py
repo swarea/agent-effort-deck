@@ -28,6 +28,7 @@ def contents(executable, target):
              Path("docs/assets/mark.png")]
     paths += [path.relative_to(ROOT) for pattern in ("*.md", "*.gif", "*.png")
               for path in (ROOT / "docs").glob(pattern)]
+    paths += [path.relative_to(ROOT) for path in (ROOT / "docs/assets/instruments").glob("*.png")]
     files = {path.as_posix(): (ROOT / path).read_bytes() for path in paths}
     files[executable.name] = executable.read_bytes()
     files["THIRD-PARTY-LICENSES.txt"] = subprocess.check_output(
@@ -73,7 +74,9 @@ def verify(archive, name, checksum, files, executable, version, runnable):
             sys.exit(f"package: unexpected contents: {sorted(actual ^ set(files))}")
         for doc in [root / "README.md", root / "CHANGELOG.md", *(root / "docs").glob("*.md")]:
             text = doc.read_text(encoding="utf-8")
-            for link in re.findall(r"\]\(([^)\s]+)\)", text) + re.findall(r'src="([^"]+)"', text):
+            links = re.findall(r"\]\(([^)\s]+)\)", text)
+            links += re.findall(r'(?:href|src)="([^"]+)"', text)
+            for link in links:
                 path = link.split("#")[0]
                 if path and "://" not in path and not (doc.parent / path).exists():
                     sys.exit(f"package: broken link {doc.relative_to(root)} -> {link}")
