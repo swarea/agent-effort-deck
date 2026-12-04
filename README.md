@@ -31,25 +31,40 @@ The demo needs no credentials. Press **Space** to operate the mechanism, **F5** 
 
 Try a reserve with `aed demo --instrument accumulator --initial 45 --cycle 60 --grace 8`. With the valve shut, press **Space** a few times. The tank fills as the deck drains. When **CRITICAL** appears, press **D** for a burst. Press it again for a steadier flow, and once more to hold what's left.
 
-| Instrument | How it plays |
-| --- | --- |
-| **Pump** | One stroke gives charge immediately. Let the chamber refill between strokes. |
-| **Stove** | Add logs in advance. Open the damper with **D** for a hotter, shorter burn. |
-| **Clockwork** | Hold **Space** or drag the key to wind. The spring releases steadily and slows working drain. |
-| **Flywheel** | Tap or swipe right to build speed. A fast rotor supplies more charge, then coasts. Swipe left to brake. |
-| **Accumulator** | Pump into a reserve. **D** cycles the valve through open, metered, and shut. |
-| **Pendulum** | Push with the swing as it crosses the center to build momentum. The timing cue previews a push, and the status shows whether it gained or lost energy. |
+Select an instrument to see it in motion.
 
-Select a preview to see it in motion.
-
-<p align="center">
-  <a href="docs/pump.gif"><img src="docs/pump.png" width="170" alt="Pump with a filled chamber"></a>
-  <a href="docs/stove.gif"><img src="docs/stove.png" width="170" alt="Stove burning two logs"></a>
-  <a href="docs/clockwork.gif"><img src="docs/clockwork.png" width="170" alt="Clockwork with a wound spring"></a>
-  <a href="docs/flywheel.gif"><img src="docs/flywheel.png" width="170" alt="Flywheel generating charge"></a>
-  <a href="docs/accumulator.gif"><img src="docs/accumulator.png" width="170" alt="Accumulator holding a reserve"></a>
-  <a href="docs/pendulum.gif"><img src="docs/pendulum.png" width="170" alt="Pendulum between timed pushes"></a>
-</p>
+<table>
+<tr>
+<td valign="top">
+<a href="docs/pump.gif"><strong>Pump</strong><br><img src="docs/assets/instruments/pump.png" width="165" alt="Pump rod, cylinder and chamber"></a><br>
+Charge the deck with each stroke. Let the chamber refill.
+</td>
+<td valign="top">
+<a href="docs/stove.gif"><strong>Stove</strong><br><img src="docs/assets/instruments/stove.png" width="142" alt="Stove firebox with burning fuel"></a><br>
+Add logs in advance. <strong>D</strong> opens the damper for a hotter, shorter burn.
+</td>
+</tr>
+<tr>
+<td valign="top">
+<a href="docs/clockwork.gif"><strong>Clockwork</strong><br><img src="docs/assets/instruments/clockwork.png" width="160" alt="Clockwork key, spring and balance"></a><br>
+Hold <strong>Space</strong> or drag the key to wind. The spring releases steadily.
+</td>
+<td valign="top">
+<a href="docs/flywheel.gif"><strong>Flywheel</strong><br><img src="docs/assets/instruments/flywheel.png" width="84" alt="Flywheel rim, spokes and axle"></a><br>
+Tap or swipe right to spin up. Swipe left to brake.
+</td>
+</tr>
+<tr>
+<td valign="top">
+<a href="docs/accumulator.gif"><strong>Accumulator</strong><br><img src="docs/assets/instruments/accumulator.png" width="148" alt="Accumulator with a partly filled tank"></a><br>
+Pump into the reservoir. <strong>D</strong> cycles through open, metered, and shut.
+</td>
+<td valign="top">
+<a href="docs/pendulum.gif"><strong>Pendulum</strong><br><img src="docs/assets/instruments/pendulum.png" width="119" alt="Pendulum arm and bob mid-swing"></a><br>
+Push with the swing as it crosses the center. The timing cue previews the gain.
+</td>
+</tr>
+</table>
 
 **F5** asks before switching away from an instrument that holds a supply. The adaptive layout gives tall panes an upright gauge and makes room for the mechanism and its controls beside the meter in shallow, wide panes.
 
@@ -91,16 +106,16 @@ Use advertised IDs from `aed models HOST`. Pi and OpenCode use `provider/id`. Ad
 
 List your sessions with `aed sessions` and reopen one with `aed run HOST --resume`. Use the same directory and native home. Pass `--host-home DIRECTORY` to select an existing native configuration directory. [Session continuity](docs/how-it-works.md#continuity)
 
-![A live Codex turn beside a wound Clockwork. Codex suggests a boundary test for a small Python parser.](docs/live.png)
+![A Clockwork beside a Codex fixture conversation about a parser boundary case.](docs/combined.png)
 
-The combined view above is from an authenticated Codex session. [Watch Claude Code move from Sonnet to Haiku](docs/live.gif)
+The combined view uses a credential-free Codex fixture. [Authenticated Codex session](docs/live.png) · [Watch Claude Code move from Sonnet to Haiku](docs/live.gif)
 
 <details>
 <summary>See the two-pane controller</summary>
 
 ![A Codex fixture transcript and approved command on the left, with a paired Accumulator holding charge on the right.](docs/controller.png)
 
-The paired panes use a credential-free Codex fixture. [Another combined view with fixture output](docs/combined.png)
+The paired panes use a credential-free Codex fixture.
 
 </details>
 

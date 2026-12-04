@@ -1221,11 +1221,18 @@ fn instrument(
         });
     let want_vertical = view.gauge_style != GaugeStyle::Horizontal && deck_width >= 20;
     let vertical_with = |rows: usize| available.saturating_sub(rows + 2) >= needed;
+    let inline_scale =
+        if inline_art && width >= mechanism::LARGE_WIDTH && vertical_with(mechanism::LARGE_ROWS) {
+            2
+        } else {
+            1
+        };
+    let inline_rows = mechanism::ROWS * inline_scale;
     let vertical = want_vertical
-        && (vertical_with(if inline_art { mechanism::ROWS } else { 0 }) || vertical_with(1));
+        && (vertical_with(if inline_art { inline_rows } else { 0 }) || vertical_with(1));
     let drawn = inline_art
         && if vertical {
-            vertical_with(mechanism::ROWS)
+            vertical_with(inline_rows)
         } else {
             available > mechanism::ROWS
         };
@@ -1246,7 +1253,7 @@ fn instrument(
     let mechanism: Vec<Line> = if side.is_some() {
         Vec::new()
     } else if drawn {
-        mechanism::draw(gauge.instrument, &scene(), 1)
+        mechanism::draw(gauge.instrument, &scene(), inline_scale)
     } else {
         let drain = scene().drain_per_second;
         firebox(gauge.instrument, drain)

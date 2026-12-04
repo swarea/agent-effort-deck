@@ -23,6 +23,10 @@ size = "38x11"
 [profiles.wide]
 size = "100x25"
 
+[profiles.gallery]
+size = "82x13"
+args = ["--gauge", "horizontal"]
+
 [profiles.conversation]
 size = "90x19"
 
@@ -123,6 +127,49 @@ profile = "narrow"
 output = "pendulum.png"
 args = ["demo", "--instrument", "pendulum", "--initial", "66", "--cycle", "90"]
 steps = [["see", "PUSH"], ["tap", "space", 3, 2.0], ["wait", 0.38]]
+
+# Crops use zero-based columns and rows, then width and height in cells.
+[scenarios.pump-preview]
+from = "pump-still"
+group = "gallery"
+profile = "gallery"
+output = "assets/instruments/pump.png"
+crop = [40, 2, 26, 6]
+
+[scenarios.stove-preview]
+from = "stove-still"
+group = "gallery"
+profile = "gallery"
+output = "assets/instruments/stove.png"
+crop = [40, 2, 22, 6]
+
+[scenarios.clockwork-preview]
+from = "clockwork-still"
+group = "gallery"
+profile = "gallery"
+output = "assets/instruments/clockwork.png"
+crop = [40, 2, 25, 6]
+
+[scenarios.flywheel-preview]
+from = "flywheel-still"
+group = "gallery"
+profile = "gallery"
+output = "assets/instruments/flywheel.png"
+crop = [40, 2, 13, 6]
+
+[scenarios.accumulator-preview]
+from = "accumulator-still"
+group = "gallery"
+profile = "gallery"
+output = "assets/instruments/accumulator.png"
+crop = [40, 2, 23, 6]
+
+[scenarios.pendulum-preview]
+from = "pendulum-still"
+group = "gallery"
+profile = "gallery"
+output = "assets/instruments/pendulum.png"
+crop = [40, 2, 18, 6]
 
 [scenarios.horizontal]
 group = "looks"

@@ -18,7 +18,9 @@ use std::f64::consts::TAU;
 /// Rows a drawing occupies at its small scale.
 pub const ROWS: usize = 3;
 /// Columns a large drawing needs beside its gauge, readouts included.
-pub const LARGE_WIDTH: usize = 44;
+pub const LARGE_WIDTH: usize = 41;
+/// Rows for a mechanism with room for a longer throw or a larger dial.
+pub const LARGE_ROWS: usize = 6;
 /// Columns a drawing needs, readouts included, to be worth showing.
 pub const MIN_WIDTH: usize = 30;
 
@@ -69,6 +71,24 @@ impl Canvas {
         self.cells[(y / 4) * self.columns + x / 2] |= BITS[x % 2][y % 4];
     }
 
+    fn line(&mut self, from: (f64, f64), to: (f64, f64)) {
+        let dx = to.0 - from.0;
+        let dy = to.1 - from.1;
+        let steps = (dx.hypot(dy) * 2.0).ceil().max(1.0) as usize;
+        for step in 0..=steps {
+            let t = step as f64 / steps as f64;
+            self.set(from.0 + dx * t, from.1 + dy * t);
+        }
+    }
+
+    fn ellipse(&mut self, (x, y): (f64, f64), (rx, ry): (f64, f64)) {
+        let steps = (TAU * rx.max(ry) * 2.0).ceil() as usize;
+        for step in 0..steps {
+            let (sin, cos) = (TAU * step as f64 / steps as f64).sin_cos();
+            self.set(x + rx * cos, y + ry * sin);
+        }
+    }
+
     /// One row of cells; blank cells are spaces, so fonts that draw the
     /// empty Braille pattern visibly still show nothing.
     fn row(&self, row: usize) -> String {
@@ -83,65 +103,6 @@ impl Canvas {
             })
             .collect()
     }
-}
-
-/// Sample filled shapes on the Braille grid. Solid areas use quadrant blocks
-/// and sparse areas retain their dot positions. At a boundary use the most
-/// common ink so the silhouette sits on the terminal's own background.
-fn filled_picture(
-    columns: usize,
-    rows: usize,
-    scale: f64,
-    sample: impl Fn(f64, f64) -> Option<Tone>,
-) -> Vec<Line> {
-    const QUADRANTS: [char; 16] = [
-        ' ', '▘', '▝', '▀', '▖', '▌', '▞', '▛', '▗', '▚', '▐', '▜', '▄', '▙', '▟', '█',
-    ];
-    const BRAILLE: [u8; 8] = [1, 2, 8, 16, 4, 64, 32, 128];
-    (0..rows)
-        .map(|row| {
-            let mut line = Line::default();
-            let mut ink = Tone::Plain;
-            let mut run = String::new();
-            for column in 0..columns {
-                let x = column as f64 * 2.0 + 0.5;
-                let y = row as f64 * 4.0 + 0.5;
-                let dots: [Option<Tone>; 8] = std::array::from_fn(|i| {
-                    let dx = (i / 2 % 2) as f64;
-                    let dy = (i / 4 * 2 + i % 2) as f64;
-                    sample((x + dx) / scale, (y + dy) / scale)
-                });
-                let tone = dots
-                    .iter()
-                    .flatten()
-                    .max_by_key(|tone| dots.iter().filter(|dot| dot.as_ref() == Some(tone)).count())
-                    .copied()
-                    .unwrap_or(Tone::Plain);
-                if tone != ink && !run.is_empty() {
-                    line.add(ink, std::mem::take(&mut run));
-                }
-                ink = tone;
-                let glyph = match dots.iter().flatten().count() {
-                    0 => ' ',
-                    1..=3 => {
-                        let mask = dots.iter().zip(BRAILLE).fold(0, |mask, (dot, bit)| {
-                            mask | if dot.is_some() { bit } else { 0 }
-                        });
-                        char::from_u32(0x2800 + u32::from(mask)).expect("Braille cell")
-                    }
-                    _ => {
-                        let mask = dots.chunks_exact(2).enumerate().fold(0, |mask, (i, pair)| {
-                            mask | (usize::from(pair.iter().any(Option::is_some)) << i)
-                        });
-                        QUADRANTS[mask]
-                    }
-                };
-                run.push(glyph);
-            }
-            line.add(ink, run);
-            line
-        })
-        .collect()
 }
 
 /// A repeatable flicker in [0, 1) for a column at a moment.
@@ -185,39 +146,50 @@ fn flywheel(
     scene: &Scene,
     scale: usize,
 ) -> Vec<Line> {
+    let tall = scale == 2;
+    let (columns, rows) = if tall { (13, LARGE_ROWS) } else { (7, ROWS) };
+    // Put the axle inside a cell. A radius of five dots fits the small
+    // rim with room for its spokes at every angle.
+    let centre = if tall { (11.0, 11.0) } else { (6.0, 6.0) };
+    let radius = if tall { 10.5 } else { 5.0 };
+    let mut face = Canvas::new(columns, rows);
+    face.ellipse(centre, (radius, radius));
     let angle = if scene.motion { turn * TAU } else { 0.0 };
-    let spokes: [(f64, f64); 3] =
-        std::array::from_fn(|index| (angle + index as f64 * TAU / 3.0).sin_cos());
-    let rotor = filled_picture(10 * scale, 3 * scale, scale as f64, |x, y| {
-        // The front face and the offset rear rim give the rotor depth.
-        // Elliptical projection foreshortens the face along its axle.
-        let u = (x - 9.0) / 5.7;
-        let v = (y - 6.0) / 5.8;
-        let face = u * u + v * v;
-        if (0.55..=1.0).contains(&face) {
-            return Some(if scene.contact {
-                Tone::Accent
-            } else if y < 6.0 {
-                Tone::Bright
-            } else {
-                Tone::Quiet
-            });
+    let axle = if tall { 1.8 } else { 0.7 };
+    for index in 0..3 {
+        let (sin, cos) = (angle + index as f64 * TAU / 3.0).sin_cos();
+        face.line(
+            (centre.0 + axle * cos, centre.1 + axle * sin),
+            (centre.0 + radius * cos, centre.1 + radius * sin),
+        );
+    }
+    face.ellipse(centre, (axle, axle));
+    let mut rim = Canvas::new(columns, rows);
+    if tall {
+        // Only the exposed side of the rear rim is visible from this angle.
+        for step in 0..=48 {
+            let angle = (step as f64 / 48.0 - 0.5) * std::f64::consts::PI;
+            let (sin, cos) = angle.sin_cos();
+            rim.set(centre.0 + 3.0 + radius * cos, centre.1 + 0.5 + radius * sin);
         }
-        if face < 0.105 {
-            return Some(Tone::Accent);
-        }
-        if face < 0.55
-            && spokes.iter().any(|&(sin, cos)| {
-                let along = u * cos + v * sin;
-                let across = (u * sin - v * cos).abs();
-                along > 0.0 && across < 0.15 - 0.08 * along
-            })
-        {
-            return Some(Tone::Bright);
-        }
-        let back = (u - 0.41).powi(2) + (v - 0.12).powi(2);
-        (x > 9.0 && (0.63..=1.0).contains(&back)).then_some(Tone::Quiet)
-    });
+    }
+    let ink = if scene.contact {
+        Tone::Accent
+    } else {
+        Tone::Bright
+    };
+    let rotor = (0..rows)
+        .map(|row| {
+            let mut line = Line::default();
+            let front = face.row(row);
+            let back = rim.row(row);
+            // Contiguous spans cost less to print on each turn of the wheel.
+            let edge = front.trim_end().chars().count();
+            line.add(ink, front.chars().take(edge).collect::<String>());
+            line.add(Tone::Quiet, back.chars().skip(edge).collect::<String>());
+            line
+        })
+        .collect();
     let (fast, slow) = bar(speed, 10);
     let mut row0 = Line::new(Tone::Accent, fast);
     row0.add(Tone::Quiet, slow);
@@ -272,14 +244,26 @@ fn clockwork(
         0.0
     };
     let tone = if running { Tone::Bright } else { Tone::Quiet };
-    let balance = hanging_weight(7, scale, swing, (tone, Tone::Accent));
-    let picture = balance
-        .into_iter()
-        .enumerate()
-        .map(|(row, weight)| {
-            let mut line = Line::new(tone, spring.row(row));
-            line.add(tone, if row == 3 * scale / 2 { '─' } else { ' ' });
-            line.append(weight);
+    let mut balance = Canvas::new(5 * scale, 3 * scale);
+    let axle = (4.0 * s, 6.0 * s - 0.5);
+    let (sin, cos) = swing.sin_cos();
+    let end = (3.5 * s * cos, 3.5 * s * sin);
+    balance.line(
+        (axle.0 - end.0, axle.1 - end.1),
+        (axle.0 + end.0, axle.1 + end.1),
+    );
+    balance.ellipse(axle, (2.8 * s, 2.8 * s));
+    balance.set(axle.0, axle.1);
+    let picture = (0..3 * scale)
+        .map(|row| {
+            let centre = row == (3 * scale - 1) / 2;
+            let mut line = Line::new(Tone::Quiet, if centre { "╞═" } else { "  " });
+            line.add(tone, spring.row(row));
+            line.add(Tone::Quiet, if centre { "─" } else { " " });
+            line.add(
+                if running { Tone::Accent } else { Tone::Quiet },
+                balance.row(row),
+            );
             line
         })
         .collect();
@@ -331,55 +315,81 @@ fn stove(
     // log burning with the damper shut is a steady, middling flame.
     let steady = LOG_PERCENT / burn_seconds;
     let heat = (output / (steady * 2.0)).clamp(0.0, 1.0);
-    let tongues: [(f64, f64); 3] = std::array::from_fn(|slot| {
-        let fluctuation = if scene.motion {
+    let height = if scale == 2 { LARGE_ROWS } else { ROWS };
+    let slot_width = if scale == 2 { 6 } else { 3 };
+    let inside = slot_width * 3;
+    let flame_rows = height - 2;
+    let base = (flame_rows * 4 - 1) as f64;
+    let mut flames = Canvas::new(inside, flame_rows);
+    for slot in 0..burning.min(3) {
+        let centre = (slot * slot_width * 2 + slot_width) as f64 - 0.5;
+        let share = (logs - slot as f64).clamp(0.0, 1.0);
+        if fuel - slot as f64 * LOG_PERCENT <= EMBERS_BELOW {
+            flames.set(centre - 1.0, base);
+            flames.set(centre + 1.0, base);
+            continue;
+        }
+
+        let variation = if scene.motion {
             flicker(slot, scene.clock)
         } else {
             0.5
         };
-        (8.0 * heat * (0.8 + 0.2 * fluctuation), 0.5 + fluctuation)
-    });
-    let flames = filled_picture(12 * scale, 2 * scale, scale as f64, |x, y| {
-        let slot = x as usize / 8;
-        let (height, lean) = tongues[slot];
-        if slot >= burning || height <= 0.0 {
-            return None;
+        let peak = (base * heat * (0.72 + 0.28 * variation) * share.sqrt()).max(1.0);
+        let lean = if damper_open { 1.4 } else { variation - 0.5 };
+        for step in 0..=(peak * 4.0).ceil() as usize {
+            let rise = step as f64 / (peak * 4.0).ceil();
+            let x = centre + lean * rise * rise;
+            let edge = (slot_width as f64 * 0.49) * (1.0 - rise).sqrt();
+            let y = base - peak * rise;
+            flames.set(x - edge, y);
+            flames.set(x + edge * 0.7, y);
         }
-        let up = (8.0 - y) / height.max(0.6);
-        let centre = slot as f64 * 8.0 + 4.0 + up * if damper_open { lean } else { 0.0 };
-        (up <= 1.0 && (x - centre).abs() < 2.2 * (1.0 - up * up)).then_some(if up < 0.38 {
-            Tone::Warning
-        } else {
-            Tone::Accent
-        })
-    });
-    let mut firebox = Line::default();
+    }
+    let mut picture = vec![Line::new(
+        Tone::Quiet,
+        format!("╭{}╮  ", "─".repeat(inside)),
+    )];
+    for row in 0..flame_rows {
+        let mut line = Line::new(Tone::Quiet, "│");
+        let fire = flames.row(row);
+        for slot in 0..3 {
+            if row + 1 == flame_rows && slot >= burning && slot < burning + kindling.len() {
+                let log = if slot_width == 3 {
+                    "┄┄ "
+                } else {
+                    " ┄┄┄┄ "
+                };
+                line.add(Tone::Quiet, log);
+            } else {
+                let part: String = fire
+                    .chars()
+                    .skip(slot * slot_width)
+                    .take(slot_width)
+                    .collect();
+                line.add(Tone::Accent, part);
+            }
+        }
+        line.add(Tone::Quiet, "│");
+        line.add(
+            Tone::Quiet,
+            if row + 1 == flame_rows {
+                if damper_open { "╱←" } else { "┤ " }
+            } else {
+                "  "
+            },
+        );
+        picture.push(line);
+    }
+    let mut grate = Line::new(Tone::Quiet, "╰");
     for slot in 0..3 {
         let share = (logs - slot as f64).clamp(0.0, 1.0);
-        firebox.add(Tone::Quiet, "▐");
-        if slot < burning && fuel - slot as f64 * LOG_PERCENT <= EMBERS_BELOW {
-            // What is left of a log glows low in the grate.
-            firebox.add(Tone::Accent, "·".repeat(4 * scale - 2));
-        } else if slot < burning {
-            let glyph = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
-                [((share * 8.0).ceil() as usize).clamp(1, 8) - 1];
-            firebox.add(Tone::Accent, glyph.repeat(4 * scale - 2));
-        } else if slot < burning + kindling.len() {
-            firebox.add(Tone::Quiet, "▒".repeat(4 * scale - 2));
-        } else {
-            firebox.add(Tone::Quiet, " ".repeat(4 * scale - 2));
-        }
-        firebox.add(Tone::Quiet, "▌");
+        let hot = (share * slot_width as f64).ceil() as usize;
+        grate.add(Tone::Accent, "═".repeat(hot));
+        grate.add(Tone::Quiet, "─".repeat(slot_width - hot));
     }
-    // Air drawn in under an open damper.
-    firebox.add(
-        Tone::Quiet,
-        if damper_open && burning > 0 {
-            "≋"
-        } else {
-            " "
-        },
-    );
+    grate.add(Tone::Quiet, "╯  ");
+    picture.push(grate);
     let stored = fuel + kindling.len() as f64 * LOG_PERCENT;
     // A fire burned down to embers still lights a new log in a second.
     let row0 = if fuel > EMBER_PERCENT && fuel <= EMBERS_BELOW {
@@ -403,14 +413,7 @@ fn stove(
         Some(wait) => Line::new(Tone::Quiet, format!("catching {:.0}s", wait.ceil())),
         None => Line::default(),
     };
-    let mut picture = flames;
-    picture.push(Line::default());
-    let mut rows = compose_lines(picture, vec![row0, row1, row2]);
-    let mut bottom = firebox;
-    bottom.add(Tone::Plain, " ");
-    bottom.append(rows.pop().unwrap_or_default());
-    rows.push(bottom);
-    rows
+    compose_lines(picture, vec![row0, row1, row2])
 }
 
 fn pump(stroke_percent: f64, chamber_fill: f64, scene: &Scene, scale: usize) -> Vec<Line> {
@@ -422,38 +425,61 @@ fn pump(stroke_percent: f64, chamber_fill: f64, scene: &Scene, scale: usize) -> 
         Some(since) if since < 0.165 => 1.0,
         _ => 0.0,
     };
-    let travel = pressed * 8.0;
-    let piston = 11.0 + travel;
-    let fluid = 23.0 - (23.0 - piston) * chamber_fill;
-    let picture = filled_picture(15 * scale, 3 * scale, scale as f64, |x, y| {
-        let from_axis = (y - 6.0).abs();
-        // The handle and rod share the piston's travel.
-        if (1.0 + travel..=3.0 + travel).contains(&x) && from_axis <= 3.4
-            || (2.0 + travel..=piston).contains(&x) && from_axis <= 1.1
-            || (piston - 0.8..=piston + 0.8).contains(&x) && from_axis <= 2.2
-        {
-            return Some(Tone::Bright);
-        }
-        // The window exposes the chamber behind the piston. The inlet at
-        // the right fills it while the handle returns.
-        if (9.0..23.0).contains(&x) && from_axis <= 2.2 {
-            return (x >= fluid).then_some(Tone::Charge);
-        }
-        let cap = x - x.clamp(10.0, 22.0);
-        if cap * cap / 9.0 + from_axis * from_axis / 24.0 <= 1.0 {
-            return Some(if y < 3.0 { Tone::Bright } else { Tone::Quiet });
-        }
-        if (24.0..=29.0).contains(&x) && from_axis <= 1.0 + (28.0 - x).max(0.0) * 0.12 {
-            return Some(if pressed > 0.2 {
-                Tone::Charge
-            } else {
-                Tone::Quiet
-            });
-        }
-        // Mounts under the barrel make the fixed part legible as the rod moves.
-        (y > 9.0 && ((10.0..=13.0).contains(&x) || (19.0..=23.0).contains(&x)))
-            .then_some(Tone::Quiet)
-    });
+    let (seal, chamber, travel) = if scale == 2 { (9, 13, 6) } else { (5, 8, 3) };
+    let throw = (pressed * travel as f64).round() as usize;
+    let piston = 1 + throw;
+    let empty = ((1.0 - chamber_fill) * (chamber - piston) as f64).round() as usize;
+    let fluid = chamber - piston - empty;
+    let rim = |left, right| {
+        Line::new(
+            Tone::Quiet,
+            format!(
+                "{}{}{}{}",
+                " ".repeat(seal),
+                left,
+                "─".repeat(chamber),
+                right
+            ),
+        )
+    };
+    let mut shaft = Line::new(
+        Tone::Bright,
+        format!("{}╋{}", " ".repeat(throw), "━".repeat(seal - throw - 1)),
+    );
+    shaft.add(Tone::Quiet, "╂");
+    shaft.add(Tone::Bright, format!("{}┃", "━".repeat(piston - 1)));
+    shaft.add(Tone::Quiet, " ".repeat(empty));
+    // The thin liquid strip leaves the glass and both seals legible.
+    shaft.add(Tone::Charge, "▂".repeat(fluid));
+    shaft.add(Tone::Quiet, "├─");
+    shaft.add(
+        if pressed > 0.2 {
+            Tone::Charge
+        } else {
+            Tone::Quiet
+        },
+        if pressed > 0.2 { '▶' } else { '▷' },
+    );
+    let mut picture = vec![rim('╭', '╮'), shaft, rim('╰', '╯')];
+    if scale == 2 {
+        let wall = |rod| {
+            let mut row = Line::new(Tone::Quiet, format!("{}│", " ".repeat(seal)));
+            row.add(Tone::Quiet, " ".repeat(piston - 1));
+            row.add(Tone::Bright, rod);
+            row.add(Tone::Quiet, format!("{}│", " ".repeat(chamber - piston)));
+            row
+        };
+        picture.insert(1, wall('│'));
+        picture.insert(3, wall('│'));
+        picture.push(Line::new(
+            Tone::Quiet,
+            format!("{}╧{}╧", " ".repeat(seal + 3), " ".repeat(chamber - 6)),
+        ));
+    }
+    let width = seal + chamber + 4;
+    for line in &mut picture {
+        line.add(Tone::Plain, " ".repeat(width.saturating_sub(line.width())));
+    }
     let row0 = if chamber_fill < 0.995 {
         Line::new(
             Tone::Quiet,
@@ -479,7 +505,12 @@ fn pump(stroke_percent: f64, chamber_fill: f64, scene: &Scene, scale: usize) -> 
                 spent,
             );
             line.add(Tone::Quiet, left);
-            (line, Line::new(Tone::Quiet, format!("stroke ~{holds:.0}s")))
+            let duration = if holds >= 60.0 {
+                format!("{:.0}m", holds / 60.0)
+            } else {
+                format!("{holds:.0}s")
+            };
+            (line, Line::new(Tone::Quiet, format!("stroke ~{duration}")))
         }
         _ => (Line::default(), Line::default()),
     };
@@ -566,25 +597,26 @@ pub fn draw(instrument: &Instrument, scene: &Scene, scale: usize) -> Vec<Line> {
     }
 }
 
-/// A rod and a solid bob with enough room for both ends of their swing.
-fn hanging_weight(
-    columns: usize,
-    scale: usize,
-    angle: f64,
-    (rod, metal): (Tone, Tone),
-) -> Vec<Line> {
-    let (sin, cos) = angle.sin_cos();
-    filled_picture(columns * scale, 3 * scale, scale as f64, |x, y| {
-        let x = x - columns as f64;
-        let y = y - 0.65;
-        let along = x * sin + y * cos;
-        let across = x * cos - y * sin;
-        if (along - 8.9).powi(2) + across * across <= 1.6_f64.powi(2) {
-            return Some(if along < 8.6 { rod } else { metal });
-        }
-        ((y.abs() < 0.35 && x.abs() < 2.5) || ((0.0..8.9).contains(&along) && across.abs() <= 0.65))
-            .then_some(rod)
-    })
+/// The pivot and centre mark stay put while the rod sweeps between them.
+/// The space around the rod includes both extremes of the swing.
+fn hanging_weight(columns: usize, scale: usize, angle: f64) -> Vec<Line> {
+    let rows = ROWS * scale;
+    let s = scale as f64;
+    let mut canvas = Canvas::new(columns * scale, rows);
+    let pivot = (columns as f64 * s - 0.5, 1.0);
+    let bob = (
+        pivot.0 + 8.0 * s * angle.sin(),
+        pivot.1 + 8.0 * s * angle.cos(),
+    );
+    canvas.line((pivot.0 - 2.0 * s, pivot.1), (pivot.0 + 2.0 * s, pivot.1));
+    canvas.line(pivot, bob);
+    canvas.ellipse(bob, (1.4 * s, 1.4 * s));
+    if scale == 2 {
+        canvas.set(pivot.0, rows as f64 * 4.0 - 1.0);
+    }
+    (0..rows)
+        .map(|row| Line::new(Tone::Bright, canvas.row(row)))
+        .collect()
 }
 
 /// With reduced motion the bob stays centered and the timing readout remains live.
@@ -620,10 +652,7 @@ fn pendulum(
         Some(_) => Line::new(Tone::Quiet, "push now ±0"),
         None => Line::new(Tone::Quiet, "widest swing"),
     };
-    compose_lines(
-        hanging_weight(9, scale, angle, (Tone::Bright, Tone::Accent)),
-        vec![row0, row1, row2],
-    )
+    compose_lines(hanging_weight(9, scale, angle), vec![row0, row1, row2])
 }
 
 /// How an output rate is shown: bright while it outpaces the drain and
@@ -646,44 +675,65 @@ fn accumulator(
     scale: usize,
 ) -> Vec<Line> {
     let flowing = valve != Valve::Shut && output_per_second > 0.005;
-    let mut tank = filled_picture(10 * scale, 3 * scale, scale as f64, |x, y| {
-        let cap = (x - x.clamp(3.5, 16.5)) / 3.25;
-        let rise = (y - 6.0) / 5.4;
-        let shell = cap * cap + rise * rise;
-        if shell > 1.0 {
-            None
-        } else if !(1.75..18.25).contains(&x) || shell >= 0.54 {
-            Some(Tone::Quiet)
-        } else if y > 10.0 - load * 8.0 {
-            Some(Tone::Accent)
+    let inside = if scale == 2 { 16 } else { 9 };
+    let rows = ROWS * scale;
+    let window = rows - 2;
+    let outlet = window.div_ceil(2) - 1;
+    let level = load * window as f64;
+    let mut tank = vec![Line::new(
+        Tone::Quiet,
+        format!("╭{}╮     ", "─".repeat(inside)),
+    )];
+    for row in 0..window {
+        let depth = (level - (window - row - 1) as f64).clamp(0.0, 1.0);
+        let mut line = Line::new(Tone::Quiet, "│");
+        let surface = if depth < 0.125 {
+            ' '
+        } else if depth < 0.375 {
+            '⠤'
+        } else if depth < 0.625 {
+            '⠒'
+        } else if depth < 0.875 {
+            '⠉'
         } else {
-            None
-        }
-    });
-    let outlet = tank.len().div_ceil(2) - 1;
-    tank[outlet].add(Tone::Quiet, "─");
-    tank[outlet].add(
-        if valve != Valve::Shut {
-            Tone::Bright
+            '⠿'
+        };
+        if scale == 1 {
+            // In a one-row window the fill travels along the vessel.
+            let filled = (load * inside as f64).round() as usize;
+            line.add(Tone::Accent, "⠶".repeat(filled));
+            line.add(Tone::Quiet, "·".repeat(inside - filled));
         } else {
-            Tone::Quiet
-        },
-        match valve {
-            Valve::Shut => "⊗",
-            Valve::Open => "○",
-            Valve::Metered => "◐",
-        },
-    );
-    tank[outlet].add(Tone::Quiet, "─");
-    tank[outlet].add(
-        if flowing { Tone::Charge } else { Tone::Quiet },
-        if flowing { "━▶" } else { "  " },
-    );
-    for (row, line) in tank.iter_mut().enumerate() {
-        if row != outlet {
-            line.add(Tone::Plain, "     ");
+            line.add(Tone::Accent, surface.to_string().repeat(inside));
         }
+        if row == outlet {
+            line.add(Tone::Quiet, "├─");
+            line.add(
+                if valve == Valve::Shut {
+                    Tone::Quiet
+                } else {
+                    Tone::Bright
+                },
+                match valve {
+                    Valve::Shut => '⊗',
+                    Valve::Open => '○',
+                    Valve::Metered => '◐',
+                },
+            );
+            line.add(Tone::Quiet, "─");
+            line.add(
+                if flowing { Tone::Charge } else { Tone::Quiet },
+                if flowing { "▶ " } else { "  " },
+            );
+        } else {
+            line.add(Tone::Quiet, "│     ");
+        }
+        tank.push(line);
     }
+    tank.push(Line::new(
+        Tone::Quiet,
+        format!("╰{}╯     ", "─".repeat(inside)),
+    ));
     let row0 = match next_gain {
         Some(gain) => Line::new(Tone::Quiet, format!("stroke +{gain:.0}")),
         None => Line::new(Tone::Accent, "tank full"),
@@ -793,10 +843,35 @@ mod tests {
                 assert!(line.width() <= MIN_WIDTH, "{kind:?} {}", line.width());
             }
             let large = draw(&instrument, &scene(), 2);
-            assert!(large.len() >= ROWS && large.len() <= 2 * ROWS, "{kind:?}");
+            assert_eq!(large.len(), LARGE_ROWS, "{kind:?}");
             for line in &large {
                 assert!(line.width() <= LARGE_WIDTH, "{kind:?} {}", line.width());
             }
+        }
+    }
+
+    #[test]
+    fn pump_seal_stays_fixed_while_the_rod_and_piston_move() {
+        for scale in [1, 2] {
+            let shaft = |held| {
+                let scene = Scene {
+                    held,
+                    since_stroke: None,
+                    ..scene()
+                };
+                pump(6.0, 0.65, &scene, scale)[scale]
+                    .spans()
+                    .iter()
+                    .map(|(_, text)| text.as_str())
+                    .collect::<String>()
+            };
+            let (idle, pressed) = (shaft(false), shaft(true));
+            let column = |line: &str, part| line.chars().position(|cell| cell == part).unwrap();
+            assert_eq!(column(&idle, '╂'), column(&pressed, '╂'));
+            assert_eq!(column(&idle, '├'), column(&pressed, '├'));
+            let travel = column(&pressed, '╋') - column(&idle, '╋');
+            assert_eq!(travel, 3 * scale);
+            assert_eq!(column(&pressed, '┃') - column(&idle, '┃'), travel);
         }
     }
 
@@ -809,13 +884,5 @@ mod tests {
         canvas.set(9.0, 9.0);
         canvas.set(-1.0, 0.0);
         assert_eq!(canvas.row(0), "\u{2801}\u{2880}");
-    }
-
-    #[test]
-    fn sparse_points_keep_braille_resolution_and_surfaces_fill_quadrants() {
-        let picture = filled_picture(2, 1, 1.0, |x, y| {
-            (x < 1.0 && y < 1.0 || x >= 2.0 && y >= 2.0).then_some(Tone::Charge)
-        });
-        assert_eq!(picture[0].spans()[0].1, "⠁▄");
     }
 }

@@ -305,9 +305,11 @@ class Recording:
         else:
             raise ValueError(f"unknown recording action {action!r}")
 
-    def save(self, output):
+    def save(self, output, crop=None):
         if not any(pane.screen_text().strip() for pane in self.panes.values()):
             raise ValueError("empty capture")
+        if crop is not None and (self.animated or len(self.panes) != 1):
+            raise ValueError("cell crops need a single-pane PNG")
         output.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=output.parent, prefix=".aed-record-") as directory:
             temporary = Path(directory) / output.name
@@ -328,12 +330,25 @@ class Recording:
                 kept[0].save(temporary, save_all=True, append_images=kept[1:],
                              duration=durations, loop=0, optimize=True)
             else:
-                self.image().save(temporary, optimize=True)
+                image = self.image()
+                if crop is not None:
+                    x, y, columns, rows = crop
+                    if (x < 0 or y < 0 or columns <= 0 or rows <= 0
+                            or x + columns > self.pane.screen.columns
+                            or y + rows > self.pane.screen.lines):
+                        raise ValueError(f"crop {crop} falls outside the terminal")
+                    w, h, m = self.renderer.cell_w, self.renderer.cell_h, self.renderer.margin
+                    pixels = image.crop((m + x * w, m + y * h,
+                                         m + (x + columns) * w, m + (y + rows) * h))
+                    image = Image.new("RGB", (columns * w + 2 * m, rows * h + 2 * m),
+                                      self.renderer.background)
+                    image.paste(pixels, (m, m))
+                image.save(temporary, optimize=True)
             os.replace(temporary, output)
         print(output, flush=True)
 
 
-def capture(output, command, steps, profile, scratch=None, fixture=False, config=None):
+def capture(output, command, steps, profile, scratch=None, fixture=False, config=None, crop=None):
     env = dict(os.environ, TERM="xterm-256color", COLORTERM="truecolor")
     env.pop("NO_COLOR", None)
     if scratch:
@@ -362,7 +377,7 @@ def capture(output, command, steps, profile, scratch=None, fixture=False, config
             if step[0] == "pane":
                 stack.callback(recording.pane.close)
         recording.run(recording.interval)
-        recording.save(output)
+        recording.save(output, crop)
 
 
 def main():
@@ -422,10 +437,14 @@ def main():
 
     for name in names:
         spec = scenarios[name]
+        if source := spec.get("from"):
+            spec = {**scenarios[source], **spec}
+        settings = profile(spec["profile"])
         with tempfile.TemporaryDirectory(prefix="aed-record-") as directory:
-            capture(args.output_dir / spec["output"], [str(args.aed.resolve()), *spec["args"]],
-                    spec["steps"], profile(spec["profile"]), Path(directory),
-                    spec.get("fixture", False), spec.get("config"))
+            capture(args.output_dir / spec["output"],
+                    [str(args.aed.resolve()), *spec["args"], *settings.get("args", [])],
+                    spec["steps"], settings, Path(directory),
+                    spec.get("fixture", False), spec.get("config"), spec.get("crop"))
 
 
 if __name__ == "__main__":

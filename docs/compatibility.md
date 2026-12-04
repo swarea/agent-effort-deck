@@ -161,10 +161,8 @@ local stand-in provider through the relay described in the dated entry.
 
 ### Terminal graphics
 
-Drawn mechanisms use Braille and the classic quadrant blocks. The test
-workstation had fonts for both. Fontconfig found no match for the
-sampled sextant (U+1FB00) or octant (U+1CD00). Use `--mechanism text`
-for a text readout.
+Drawn mechanisms use box-drawing characters, Braille, and block
+elements. Use `--mechanism text` for a text readout.
 
 A standalone Kitty graphics probe received acknowledgments for 72
 rotor frames in Kitty 0.51.1 on WSLg and in Herdr, including a resize

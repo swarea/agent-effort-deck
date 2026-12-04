@@ -99,6 +99,8 @@ still or a GIF. `--all` covers the public demos and fixture captures. The
 optional `resize` scenario is for checking layout transitions.
 
 Use the same scenario, dimensions, and palette for visual comparisons.
+The `gallery` group reuses the still scenarios at a larger pane size
+and crops the working parts in terminal cells.
 The recorder draws Braille and block glyphs on its cell grid and obtains
 other glyphs from the chosen font. Its PNGs show the application output
 at the recorded cell dimensions. Check a real terminal when changing
