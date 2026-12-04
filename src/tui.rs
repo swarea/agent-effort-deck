@@ -341,6 +341,7 @@ impl Screen {
         if changed_size {
             queue!(self.out, Clear(ClearType::All))?;
         }
+        let mut foreground = None;
         for y in 0..lines.len().max(self.previous.len()).min(size.1 as usize) {
             if changed_size || lines.get(y) != self.previous.get(y) {
                 queue!(
@@ -351,14 +352,12 @@ impl Screen {
                 if let Some(line) = lines.get(y) {
                     for (tone, text) in &line.0 {
                         if self.color {
-                            queue!(
-                                self.out,
-                                SetForegroundColor(tone.color(
-                                    self.extended_color,
-                                    self.rgb_color,
-                                    &self.colors
-                                ))
-                            )?;
+                            let color =
+                                tone.color(self.extended_color, self.rgb_color, &self.colors);
+                            if Some(color) != foreground {
+                                queue!(self.out, SetForegroundColor(color))?;
+                                foreground = Some(color);
+                            }
                         }
                         // Bright text is bold in the terminal's own colour, so it
                         // reads on light and dark backgrounds alike.
@@ -372,7 +371,7 @@ impl Screen {
                 }
             }
         }
-        if self.color {
+        if foreground.is_some_and(|color| color != Color::Reset) {
             queue!(self.out, SetForegroundColor(Color::Reset))?;
         }
         queue!(self.out, EndSynchronizedUpdate)?;
@@ -869,7 +868,7 @@ fn spring(instrument: &Instrument) -> Option<Line> {
     Some(line)
 }
 
-fn tank(instrument: &Instrument, drain: f64) -> Option<Line> {
+fn tank(instrument: &Instrument, drain: f64, width: usize) -> Option<Line> {
     let Instrument::Accumulator {
         stored_percent,
         output_per_second,
@@ -879,18 +878,14 @@ fn tank(instrument: &Instrument, drain: f64) -> Option<Line> {
         return None;
     };
     let valve = instrument.valve()?;
-    let cells = 8;
-    let filled = ((instrument.load() * cells as f64).round() as usize).min(cells);
-    let mut line = Line::new(Tone::Quiet, "TANK    [");
-    line.add(Tone::Accent, "▓".repeat(filled));
-    line.add(Tone::Quiet, format!("{}]", "·".repeat(cells - filled)));
+    let mut readout = Line::default();
     if *stored_percent > 0.05 {
-        line.add(Tone::Accent, format!("  {stored_percent:.0}"));
+        readout.add(Tone::Accent, format!("  {stored_percent:.0}"));
     }
     if valve != Valve::Shut && *output_per_second > 0.005 {
-        line.add(
+        readout.add(
             mechanism::outpaces(*output_per_second, drain),
-            format!("  out +{output_per_second:.1}%/s"),
+            format!("  +{output_per_second:.1}%/s"),
         );
     } else {
         let state = match valve {
@@ -898,8 +893,19 @@ fn tank(instrument: &Instrument, drain: f64) -> Option<Line> {
             Valve::Open => "  open",
             Valve::Metered => "  metered",
         };
-        line.add(Tone::Quiet, state);
+        readout.add(Tone::Quiet, state);
     }
+    let mut line = Line::new(Tone::Quiet, "TANK");
+    let cells = width
+        .saturating_sub("TANK    []".len() + readout.width())
+        .min(8);
+    if cells > 0 {
+        let filled = ((instrument.load() * cells as f64).round() as usize).min(cells);
+        line.add(Tone::Quiet, "    [");
+        line.add(Tone::Accent, "▓".repeat(filled));
+        line.add(Tone::Quiet, format!("{}]", "·".repeat(cells - filled)));
+    }
+    line.0.extend(readout.0);
     Some(line)
 }
 
@@ -1246,7 +1252,7 @@ fn instrument(
         firebox(gauge.instrument, drain)
             .or_else(|| spring(gauge.instrument))
             .or_else(|| flywheel(gauge.instrument, gauge.motion, drain))
-            .or_else(|| tank(gauge.instrument, drain))
+            .or_else(|| tank(gauge.instrument, drain, deck_width))
             .or_else(|| swing(gauge.instrument, gauge.motion))
             .into_iter()
             .collect()

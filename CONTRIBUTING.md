@@ -99,6 +99,10 @@ still or a GIF. `--all` covers the public demos and fixture captures. The
 optional `resize` scenario is for checking layout transitions.
 
 Use the same scenario, dimensions, and palette for visual comparisons.
+The recorder draws Braille and block glyphs on its cell grid and obtains
+other glyphs from the chosen font. Its PNGs show the application output
+at the recorded cell dimensions. Check a real terminal when changing
+glyph sets or a terminal protocol.
 ```sh
 python scripts/record.py --aed /path/to/earlier/aed --size 66x14 --output-dir before pump-still
 python scripts/record.py --size 66x14 --output-dir after pump-still

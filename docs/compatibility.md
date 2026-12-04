@@ -158,6 +158,20 @@ local stand-in provider through the relay described in the dated entry.
 | Windows ARM64 MSVC | Rust 1.88 cross-target check |
 | Windows 11 x64, GNU build | Five native ConPTY fixtures passed. Covered the demo, a managed Codex fixture through an npm-style shim, process and controller lifecycle, and resume from a differently cased directory. Observed with the real Codex CLI 0.146.0 up to its account limit (see below). |
 | Windows Server 2025 x64, MSVC (CI) | Native ConPTY fixtures and ZIP snapshot smoke test. |
+
+### Terminal graphics
+
+Drawn mechanisms use Braille and the classic quadrant blocks. The test
+workstation had fonts for both. Fontconfig found no match for the
+sampled sextant (U+1FB00) or octant (U+1CD00). Use `--mechanism text`
+for a text readout.
+
+A standalone Kitty graphics probe received acknowledgments for 72
+rotor frames in Kitty 0.51.1 on WSLg and in Herdr, including a resize
+in Herdr. The same capability query through tmux 3.4 inside Herdr
+returned terminal attributes without a Kitty reply. AED's Python
+recorder captures the character-cell renderer.
+[Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/)
 | Operating from another pane (`aed control`) | Observed on Linux with Unix sockets. Tested on Windows with named-pipe discovery, pairing, strokes, detach and reconnect. |
 
 The Unix hang-up fixtures close the pseudo-terminal master and require

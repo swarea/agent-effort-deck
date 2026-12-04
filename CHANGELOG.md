@@ -4,6 +4,8 @@
 
 The first version, not yet released.
 
+- Redraw the mechanisms with Braille detail and filled terminal blocks.
+  The Accumulator keeps its flow rate readable in narrow panes.
 - The Accumulator valve adds a metered position for sustained flow, alongside
   full discharge and holding a reserve.
 - Build presets with selected effort levels and pace in `aed choose`. Resume

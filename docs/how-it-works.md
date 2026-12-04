@@ -314,6 +314,13 @@ cycles in the current pane, then returns to its launching appearance.
 Explicit CLI presentation flags stay in effect through previews. A
 controller has its own appearance. [Custom light-terminal example](custom.png)
 
+Mechanism drawings use Braille for fine detail and quadrant blocks for
+filled parts. The Pump's chamber and handle follow the refill and return,
+the Flywheel's spokes follow its rotation, and the Accumulator's fill and
+valve show the stored charge and where it can flow. The Pendulum timing cue
+stays live with reduced motion. If the pane or its font makes the drawing
+hard to read, use `--mechanism text`.
+
 ## Claude Code
 
 AED starts `claude -p` with stream-json input and output, a new session ID

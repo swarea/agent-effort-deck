@@ -26,6 +26,7 @@ from PIL import Image, ImageColor, ImageDraw, ImageFont
 ROOT = Path(__file__).resolve().parents[1]
 BLOCKS = "▁▂▃▄▅▆▇█"
 LEFT_BLOCKS = "▏▎▍▌▋▊▉"
+QUADRANTS = " ▘▝▀▖▌▞▛▗▚▐▜▄▙▟█"
 ANSI = ("#12181c", "#bb635d", "#73af8f", "#c7a05b",
         "#719ac9", "#a887bd", "#72bbc3", "#d9e3e6",
         "#637984", "#ef8a80", "#a4d0af", "#e5c08a",
@@ -78,7 +79,16 @@ class Renderer:
                 ch = cell.data
                 if not ch or not ch.strip():
                     continue
-                if ch in BLOCKS:
+                if ch in QUADRANTS:
+                    mask = QUADRANTS.index(ch)
+                    x_edges = (left, left + w // 2, left + w)
+                    y_edges = (top, top + h // 2, top + h)
+                    for bit in range(4):
+                        if mask & (1 << bit):
+                            dx, dy = bit % 2, bit // 2
+                            draw.rectangle((x_edges[dx], y_edges[dy],
+                                            x_edges[dx + 1] - 1, y_edges[dy + 1] - 1), fill=fg)
+                elif ch in BLOCKS:
                     rows = round((BLOCKS.index(ch) + 1) * h / 8)
                     draw.rectangle((left, top + h - rows, left + w - 1, top + h - 1), fill=fg)
                 elif ch in LEFT_BLOCKS:

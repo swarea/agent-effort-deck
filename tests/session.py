@@ -1591,8 +1591,8 @@ class Terminal:
                              f"(closed: {self.closed}); threads {self.threads()!r}; "
                              f"tail {ANSI.sub(b'', self.raw[-1200:])!r}")
 
-    def position(self, needle):
-        """Coordinates of an ASCII label in AED's most recent drawing."""
+    def position(self, needle, *, leading_ink=False):
+        """Coordinates of a label or the first glyph on its rendered row."""
         self.expect(needle)
         moves = list(re.finditer(rb"\x1b\[(\d+);(\d+)H", self.raw[self.checked:]))
         data = self.raw[self.checked:]
@@ -1602,7 +1602,8 @@ class Terminal:
             line = ANSI.sub(b"", data[move.end():end]).decode()
             if needle in line:
                 row, column = map(int, move.groups())
-                return column + line.index(needle), row
+                offset = len(line) - len(line.lstrip()) if leading_ink else line.index(needle)
+                return column + offset, row
         raise AssertionError(f"no drawing position for {needle!r}")
 
     def click(self, needle):
@@ -1788,17 +1789,18 @@ class SessionTests(unittest.TestCase):
 
     def test_pump_handle_springs_back_when_releases_never_arrive(self):
         # Granted event types, but the releases are lost, as behind some
-        # multiplexers. The piston is the column of its rod's end.
-        terminal = self.open("demo", "--initial", "50", "--cycle", "3600", kitty="full")
+        # multiplexers. In the inline drawing the handle leads the middle row.
+        terminal = self.open("demo", "--initial", "50", "--cycle", "3600",
+                             rows=26, columns=42, kitty="full")
         terminal.expect("50%")
-        rest = terminal.position("╋")[0]
+        rest = terminal.position("pace ", leading_ink=True)[0]
         pistons = []
         for shown in ("56%", "62%"):
             terminal.checked = len(terminal.raw)
             terminal.send(b"\x1b[32u")  # A press with no release after it.
             terminal.expect(shown)
             time.sleep(0.6)  # Longer than the spring-back of a released handle.
-            pistons.append(terminal.position("╋")[0])
+            pistons.append(terminal.position("pace ", leading_ink=True)[0])
             time.sleep(PUMP_REFILL)
         terminal.send(b"q")
         terminal.finish(0)
@@ -1998,17 +2000,25 @@ class SessionTests(unittest.TestCase):
     def test_accumulator_valve_follows_its_drawn_control_after_resize(self):
         terminal = self.open("demo", "--instrument", "accumulator", "--events", str(self.event_path),
                              rows=14, columns=82)
+        terminal.expect("VALVE SHUT")
+        self.wait_for(lambda: self.event_path.is_file() and self.read_events())
+        for count in (1, 2, 3, 4):
+            terminal.send(b" ")
+            self.wait_for(lambda: self.read_events()[-1]["state"]["strokes"] == count)
+            time.sleep(0.15)
         terminal.click("VALVE SHUT")
         terminal.expect("VALVE OPEN")
         terminal.click("VALVE OPEN")
         terminal.expect("VALVE METERED")
         terminal.checked = len(terminal.raw)
-        terminal.resize(26, 42)
+        terminal.resize(8, 32)
+        terminal.expect("+2.0%/s")
         terminal.click("VALVE METERED")
         terminal.expect("VALVE SHUT")
         terminal.send(b"q")
         terminal.finish(0)
-        self.assertEqual(self.read_events()[-1]["state"]["operations"]["local"], {"valve": 3})
+        self.assertEqual(self.read_events()[-1]["state"]["operations"]["local"],
+                         {"charge": 4, "valve": 3})
 
     def test_pendulum_swings_from_a_push_and_shows_the_next_one(self):
         terminal = self.open("demo", "--instrument", "pendulum", "--initial", "50",
